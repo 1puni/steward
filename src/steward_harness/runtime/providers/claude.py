@@ -91,6 +91,21 @@ _ANTHROPIC_SELECTORS = (
 )
 
 
+def _result_summary(event: Mapping[str, Any]) -> str:
+    """The result event's own account, compact enough for an error message."""
+    parts = []
+    for key in ("subtype", "is_error", "num_turns", "duration_ms", "duration_api_ms", "stop_reason"):
+        if key in event:
+            parts.append(f"{key}={event[key]!r}")
+    errors = event.get("errors")
+    if isinstance(errors, list) and errors:
+        parts.append("errors=" + "; ".join(str(e) for e in errors)[:300])
+    result = event.get("result")
+    if isinstance(result, str):
+        parts.append(f"result={result[:300]!r}")
+    return ", ".join(parts) or "an empty result event"
+
+
 def _declines_turn(message: str) -> bool:
     """Whether Claude is declining this turn rather than failing at it.
 
@@ -475,9 +490,17 @@ class ClaudeInputStream:
                     if (failure := self.lifecycle.result_failure(event)) is not None:
                         raise failure
                     if not self.started:
+                        # Nothing ran: the CLI answered before any queued command
+                        # started. Report what it answered. A version that lacks
+                        # the native command queue is one cause; a turn the CLI
+                        # ended on its own (context handling, an early exit) is
+                        # another, and the operator can only tell them apart from
+                        # the result's own words.
                         raise RuntimeExecutionError(
-                            f"{self.lifecycle.provider} emitted a result without command_lifecycle "
-                            "events: this Claude Code predates the native command queue; upgrade it",
+                            f"{self.lifecycle.provider} emitted a result before any command started "
+                            f"(no command_lifecycle events): {_result_summary(event)}. Either this "
+                            "Claude Code predates the native command queue, or the turn ended without "
+                            "running; check the CLI version and the result above",
                             session_id=self.session_id,
                         )
                 if event.get("type") == "result":

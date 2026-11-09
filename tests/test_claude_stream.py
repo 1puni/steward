@@ -568,11 +568,22 @@ def bare(tmp_path, provider="glm"):
     return stream
 
 
-def test_a_cli_without_the_native_command_queue_is_named_as_too_old(tmp_path):
+def test_a_result_before_any_command_reports_the_result_itself(tmp_path):
+    """A success result with no command_lifecycle names the CLI's own words.
+
+    An old CLI is one cause; a turn the CLI ended on its own is another (the
+    2026-11-09 operator turn: five seconds, no model output). The operator
+    can only tell them apart if the error carries the result, not a verdict.
+    """
     stream = bare(tmp_path)
     emit(stream, type="system", subtype="init", model="glm")
-    with pytest.raises(RuntimeExecutionError, match="predates the native command queue"):
-        emit(stream, type="result", subtype="success", result="GLM_OK", usage={})
+    with pytest.raises(RuntimeExecutionError) as caught:
+        emit(stream, type="result", subtype="success", result="GLM_OK", num_turns=0,
+             duration_ms=4100, usage={})
+    text = str(caught.value)
+    assert "before any command started" in text
+    assert "subtype='success'" in text and "num_turns=0" in text and "GLM_OK" in text
+    assert "predates the native command queue" in text
 
 
 def test_a_failed_turn_reports_its_own_cause_before_any_identity(tmp_path):
