@@ -161,3 +161,32 @@ def test_native_task_can_query_ownership_before_closure_without_steering(tmp_pat
     assert len(observed) == 2
     assert state.tasks.get(peer).status.value == 'queued'
     assert not tuple(state.tasks.get(task).pending)
+
+
+def test_exact_task_query_finds_completed_and_cancelled_retained_accounts(tmp_path):
+    from steward_harness.task_query import ownership_answer
+    bare, clone = _repository(tmp_path)
+    state, runner, _, reconciler = harness(tmp_path / "state", bare, clone, InvestigationAdapter())
+    requester, _ = state.tasks.create(TaskSpec("app", "Reflect", "Query"), owner="telegram:17")
+    completed, _ = state.tasks.create(TaskSpec("app", "Earlier reflection", "Private account"), owner="telegram:18")
+    runner.prepare(completed)
+    reconciler.publish_repository("app")
+    cancelled, _ = state.tasks.create(TaskSpec("app", "Withdrawn", "Private cancelled body"))
+    state.tasks.cancel(cancelled, "withdrawn")
+    for peer, status in ((completed, "done"), (cancelled, "cancelled")):
+        answer = ownership_answer(state.tasks, requester,
+                                  json.dumps({"repository": "app", "text": str(peer)}), runner.repositories)
+        document = json.loads(answer.partition("\n")[2])
+        [record] = document["tasks"]
+        retained = state.tasks.get(peer)
+        assert record["status"] == status
+        assert record["account_commit"] == retained.work_sha
+        assert record["created_at"] == retained.created_at
+        assert record["updated_at"] == retained.updated_at
+        assert "Private" not in answer and "telegram:18" not in answer
+    ordinary = ownership_answer(state.tasks, requester,
+                                '{"repository":"app","text":"Earlier reflection"}', runner.repositories)
+    assert json.loads(ordinary.partition("\n")[2])["tasks"] == []
+    wrong_repo = ownership_answer(state.tasks, requester,
+                                 json.dumps({"repository": "other", "text": str(completed)}), {"app": None, "other": None})
+    assert json.loads(wrong_repo.partition("\n")[2])["tasks"] == []

@@ -313,7 +313,9 @@ not establish a deployed release.
 Repository task and procedure executions receive the same invocation-bound tool.
 `query` takes `repository` and `text` and returns a bounded ownership observation:
 at most ten unfinished matches and 7,500 JSON characters, with observation time,
-revision, ownership relation and truncation. It excludes the querying task and
+revision, ownership relation and truncation. An exact full task ID in `text`
+selects that task including completed/cancelled metadata, original dates and its
+retained account commit. It excludes the querying task and
 discloses no peer briefs or owner addresses. `notify` queues text to the task's
 bound owner; optional `close` records a wait or continuation for acceptance after
 successful native completion and writer teardown. Ordinary completion needs no call
