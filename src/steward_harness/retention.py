@@ -41,6 +41,16 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     common_args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
     if git(*common_args) != git(*common_args, cwd=repository):
         raise ValueError("checkout belongs to another repository")
+    # Status and worktree remove both trust these index flags. Native records
+    # deliberately absent from disk are safe. A provider can have written back
+    # a skipped path during an interrupted turn, including a dangling symlink.
+    for entry in git("ls-files", "-v", "-z").split("\0"):
+        if entry[:1].islower():
+            raise ValueError("index marks a path assume-unchanged")
+        if entry.startswith("S "):
+            skipped = path / entry[2:]
+            if broker.path_exists(skipped) or broker.is_symlink(skipped):
+                raise ValueError("skip-worktree path is present on disk")
     if git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         raise ValueError("dirty or untracked files")
     for marker, marker_path in git_operation_paths(git).items():

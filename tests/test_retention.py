@@ -95,13 +95,17 @@ def test_task_retention(tmp_path, boundary, caplog):
 
 @pytest.mark.parametrize("boundary", [
     "old", "recent", "running", "interrupted", "interrupted_dirty", "interrupted_unaccepted",
-    "interrupted_claimed", "pending", "completion", "dirty", "ignored", "unaccepted",
+    "interrupted_claimed", "interrupted_hidden", "absent_skipped", "assume_unchanged",
+    "pending", "completion", "dirty", "ignored", "unaccepted",
     "git_locked", "merge", "native_pending", "replayed", "replayed_then_unaccepted",
 ])
 def test_world_retention(tmp_path, boundary, caplog):
     checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
     state = checkpoint.state
     owner = state.get_or_create_conversation("telegram", "owner", provider="codex", profile="balanced")
+    if boundary in {"interrupted_hidden", "absent_skipped", "assume_unchanged"}:
+        (checkpoint.world.root / "record").write_text("accepted")
+        _commit_all(checkpoint.world.root, "accepted record")
     turn = checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
     if boundary.startswith("replayed"):
         # A concurrent writer lands first, so acceptance rebases the candidate
@@ -131,6 +135,10 @@ def test_world_retention(tmp_path, boundary, caplog):
                              base_sha=turn.base_sha)
             if boundary == "interrupted_dirty":
                 (turn.path / "partial").write_text("work in progress")
+            elif boundary == "interrupted_hidden":
+                _git("update-index", "--skip-worktree", "record", cwd=turn.path)
+                (turn.path / "record").write_text("interrupted local edit")
+                assert not _git("status", "--porcelain", cwd=turn.path)
             elif boundary == "interrupted_unaccepted":
                 (turn.path / "extra").write_text("local")
                 _commit_all(turn.path, "unaccepted world work")
@@ -143,6 +151,12 @@ def test_world_retention(tmp_path, boundary, caplog):
             prepare_turn(state, str(active.turn_id), world_root=str(checkpoint.world.root),
                 base_sha=turn.base_sha, candidate_sha=_git("rev-parse", "HEAD", cwd=turn.path),
                 output="reply", provider="codex", model="model", provider_session_id=None, profile="balanced")
+    elif boundary == "absent_skipped":
+        _git("update-index", "--skip-worktree", "record", cwd=turn.path)
+        (turn.path / "record").unlink()
+    elif boundary == "assume_unchanged":
+        _git("update-index", "--assume-unchanged", "record", cwd=turn.path)
+        (turn.path / "record").write_text("local edit hidden from Git")
     elif boundary == "completion":
         receipt = state.path.with_suffix(".world-completions") / (hashlib.sha256(str(owner.conversation_id).encode()).hexdigest() + ".json")
         receipt.parent.mkdir()
@@ -162,12 +176,14 @@ def test_world_retention(tmp_path, boundary, caplog):
         _git_path(turn.path, "MERGE_HEAD").write_text(turn.base_sha)
     _, ours, other = _owner_homes(tmp_path, str(owner.conversation_id))
     prune_world_sessions(checkpoint, 7 * 86400)
-    assert turn.path.exists() == (boundary not in {"old", "interrupted", "ignored", "replayed"})
+    assert turn.path.exists() == (boundary not in {"old", "interrupted", "absent_skipped", "ignored", "replayed"})
     assert ours.exists() and other.exists()
-    if boundary in {"old", "interrupted", "ignored", "replayed"}:
+    if boundary in {"old", "interrupted", "absent_skipped", "ignored", "replayed"}:
         assert str(turn.path) not in _git("worktree", "list", "--porcelain", cwd=checkpoint.world.root)
         prune_world_sessions(checkpoint, 7 * 86400)
         assert checkpoint.checkout(workspace_id=owner.conversation_id.workspace).path.exists()
+    if boundary == "interrupted_hidden":
+        assert (turn.path / "record").read_text() == "interrupted local edit"
     if boundary == "interrupted_dirty":
         assert (turn.path / "partial").read_text() == "work in progress"
     if boundary in {"dirty", "unaccepted", "merge", "completion", "replayed_then_unaccepted",

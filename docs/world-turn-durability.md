@@ -177,6 +177,9 @@ Retention reads turn state under the world lease. Each new turn takes that
 lease to acquire its checkout before the provider can write. Pending prepared
 turns or completion receipts prevent removal. The checkout must contain no dirty or untracked files,
 no unfinished Git operation, and no commits outside the accepted world's ancestry.
+Git's index can hide changes to tracked files. Retention keeps a checkout when
+an entry is marked `assume-unchanged` or a `skip-worktree` entry exists on disk.
+The deliberately absent record files in owner checkouts still permit retirement.
 Ignored files do not block: the repository declares them regenerable, and Git's
 `worktree remove` deletes them while still refusing modified or untracked files.
 Finished task worktrees follow the same rule, which keeps a venv or
