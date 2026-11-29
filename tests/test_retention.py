@@ -94,8 +94,8 @@ def test_task_retention(tmp_path, boundary, caplog):
 
 
 @pytest.mark.parametrize("boundary", [
-    "old", "recent", "running", "interrupted", "pending", "completion",
-    "dirty", "ignored", "unaccepted", "merge", "native_pending", "replayed", "replayed_then_unaccepted",
+    "old", "recent", "running", "interrupted", "interrupted_dirty", "interrupted_unaccepted",
+    "interrupted_claimed", "pending", "completion", "dirty", "ignored", "unaccepted", "merge", "native_pending", "replayed", "replayed_then_unaccepted",
 ])
 def test_world_retention(tmp_path, boundary, caplog):
     checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
@@ -116,10 +116,21 @@ def test_world_retention(tmp_path, boundary, caplog):
     if boundary != "recent":
         with state.connect(write=True) as connection:
             connection.execute("UPDATE turns SET completed_at=?", (old,))
-    if boundary in {"running", "interrupted", "pending"}:
+    if boundary in {"running", "pending"} or boundary.startswith("interrupted"):
         active, _ = state.start_turn(owner.conversation_id, "next", "operator", "next")
-        if boundary == "interrupted":
+        if boundary.startswith("interrupted"):
+            state.claim_turn(active.turn_id, episode_input="input", world_root=str(checkpoint.world.root),
+                             base_sha=turn.base_sha)
+            if boundary == "interrupted_dirty":
+                (turn.path / "partial").write_text("work in progress")
+            elif boundary == "interrupted_unaccepted":
+                (turn.path / "extra").write_text("local")
+                _commit_all(turn.path, "unaccepted world work")
+            if boundary != "interrupted_claimed":
+                state.release_claim(active.turn_id)
             state.interrupt_turn(active.turn_id, "interrupted")
+            with state.connect(write=True) as connection:
+                connection.execute("UPDATE turns SET completed_at=? WHERE turn_id=?", (old, str(active.turn_id)))
         if boundary == "pending":
             prepare_turn(state, str(active.turn_id), world_root=str(checkpoint.world.root),
                 base_sha=turn.base_sha, candidate_sha=_git("rev-parse", "HEAD", cwd=turn.path),
@@ -143,13 +154,16 @@ def test_world_retention(tmp_path, boundary, caplog):
         _git_path(turn.path, "MERGE_HEAD").write_text(turn.base_sha)
     _, ours, other = _owner_homes(tmp_path, str(owner.conversation_id))
     prune_world_sessions(checkpoint, 7 * 86400)
-    assert turn.path.exists() == (boundary not in {"old", "ignored", "replayed"})
+    assert turn.path.exists() == (boundary not in {"old", "interrupted", "ignored", "replayed"})
     assert ours.exists() and other.exists()
-    if boundary in {"old", "ignored", "replayed"}:
+    if boundary in {"old", "interrupted", "ignored", "replayed"}:
         assert str(turn.path) not in _git("worktree", "list", "--porcelain", cwd=checkpoint.world.root)
         prune_world_sessions(checkpoint, 7 * 86400)
         assert checkpoint.checkout(workspace_id=owner.conversation_id.workspace).path.exists()
-    if boundary in {"dirty", "unaccepted", "merge", "completion", "replayed_then_unaccepted"}:
+    if boundary == "interrupted_dirty":
+        assert (turn.path / "partial").read_text() == "work in progress"
+    if boundary in {"dirty", "unaccepted", "merge", "completion", "replayed_then_unaccepted",
+                    "interrupted_dirty", "interrupted_unaccepted", "interrupted_claimed"}:
         assert "retained world workspace" in caplog.text
 
 

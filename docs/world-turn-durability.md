@@ -152,12 +152,12 @@ unrelated operator work is not permission to reset the world.
 
 An hourly controller pass retires owner checkouts after
 `controller.world_session_idle_seconds` (default 3600, one hour) since the
-latest completed turn. Each checkout is a full copy of the world's files and
+latest completed or interrupted turn. Each checkout is a full copy of the world's files and
 recreating one takes seconds (about 30 s for gg's 3.6 GB world), so an hour
 keeps a conversation in use warm. The default was a day while that world was
 1.1 GB; at 3.6 GB a day of owners held 62 GB of identical files, most of them
-for rhythms that would not run again until the next day. Owners without a
-completed latest turn stay materialized.
+for rhythms that would not run again until the next day. Owners with a running turn stay materialized. The custody checks below also
+protect the partial work and pending claims of interrupted turns.
 
 The idle period is not what bounds the disk. Every owner active within it holds
 its own copy, so a world that grows multiplies by the day's owners (twenty

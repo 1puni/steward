@@ -124,7 +124,7 @@ def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
                     "SELECT * FROM turns WHERE conversation_id=? AND execution_turn_id IS NULL "
                     "ORDER BY started_at DESC, turn_id DESC LIMIT 1", (owner,),
                 ).fetchone()
-                if latest is None or latest["state"] != "completed":
+                if latest is None or latest["state"] not in {"completed", "interrupted"}:
                     continue
                 if datetime.fromisoformat(latest["completed_at"]) >= cutoff and not _crowded(checkpoint):
                     continue
