@@ -713,6 +713,8 @@ class StewardDaemon:
         # touches OS identity, and `broker.status()` reads only that, so asking
         # twice asks the same question of the same object.
         state.interrupt_abandoned_turns()
+        if frozen := state.freeze_result_replies():
+            log.info("froze the reply of %d result receipts retained by an earlier release", frozen)
         tasks.reconcile_worktrees()
         desk_events = EventLog(self.config.desk.events_file) if self.config.desk else None
         if desk is not None and desk_events is not None:

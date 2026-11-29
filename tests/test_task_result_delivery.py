@@ -410,12 +410,8 @@ def test_unprepared_legacy_rhythm_receipt_does_not_send_final_markers(tmp_path, 
         }), message="Retain writing procedure")
     service._state.save_result_receipt(dict(owner=str(owner), task_id=str(task_id),
         source_key="legacy:done", result_text=FLAGGED, done=False))
-    import runpy
-    from pathlib import Path
-    script = Path(__file__).resolve().parents[1] / "scripts/freeze-pending-result-replies.py"
-    freeze = runpy.run_path(str(script))["freeze"]
-    assert freeze(service._state.path) == 1
-    assert freeze(service._state.path) == 0
+    assert service._state.freeze_result_replies() == 1
+    assert service._state.freeze_result_replies() == 0
     assert service.deliver_task_result(owner, send=lambda *_: pytest.fail("legacy marker sent")) == ""
     assert len(cognition.requests) == 1
 
@@ -434,3 +430,11 @@ def test_a_rhythm_task_whose_result_is_recorded_may_notify(tmp_path):
     service, facts, cognition, owner, task_id = completed_review(tmp_path, notify=True)
     sent = [r["reply"] for r in service._state.pending_result_receipts()]
     assert sent == ["The receipt regressed and needs repair."]
+
+
+def test_a_legacy_receipt_whose_task_is_gone_still_reaches_the_operator(tmp_path):
+    service, facts, cognition, owner, task_id = completed_review(tmp_path)
+    service._state.save_result_receipt(dict(owner=str(owner), task_id="task-" + "0" * 32,
+        source_key="gone:done", result_text="The work finished.", done=False))
+    assert service._state.freeze_result_replies() == 1
+    assert service._state.result_receipt("gone:done")["reply"] == "The work finished."

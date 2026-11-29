@@ -14,7 +14,7 @@ another.
 Production runs these on a Linux host under the separate execution identity.
 There is no container execution backend.
 
-Task-result assessment is completion cognition in the owning conversation.
+A task's outcome reaches its owner by direct delivery; no model turn assesses it.
 Working tasks report findings and finish their native turn; they do not decide whether to
 notify the operator or produce a silence token. Completion may finish without a
 final message. Conversation, task and automatic turns allow empty output; only a correlated,
@@ -167,8 +167,8 @@ execution's unaccepted actions.
 Cognition offers ongoing input opportunistically.
 Callbacks are installed only when the selected
 adapter supports them; a nonstreaming provider is not silently replaced merely
-to obtain steering. Image messages wait for a new execution. Result assessment dispatches independently by owning conversation; existing
-source receipts still determine when task evidence may be offered.
+to obtain steering. Image messages wait for a new execution. Result delivery dispatches independently by owning conversation and starts no
+execution.
 
 ### Native questions within a turn
 
@@ -285,9 +285,7 @@ on every execution. Task operations use the tool, not final-output markers.
 Interface changes do not clear native history.
 Filesystem orientation remains in the turn. Agents read their
 [brief and Git history](provenance-discovery.md) directly; no history map
-or controller task-state snapshot is generated for cognition. The one exception is
-task-result assessment: the world worktree has no Git path to the task record, so the
-assessor receives a bounded copy of the brief as evidence. This
+or controller task-state snapshot is generated for cognition. This
 removes prompt compatibility tracking at the cost of repeating the compact
 interface on resumed turns. Native model behavior with the shorter wording
 still requires validation; local fixtures establish routing and enforcement.

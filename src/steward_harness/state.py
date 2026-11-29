@@ -743,7 +743,7 @@ class StateDatabase:
     def _apply_task_action(self, owner, operator_id, action, *, source, automated_steering=False):
         """Enforce accepted ownership and configured repository authority before committing steering.
 
-        Automated result assessment cannot grant itself operator authority:
+        A controller-authored turn cannot grant itself operator authority:
         a `harness:` speaker may withdraw work but never resume or redirect
         it, owned or not, unless the controller's configuration drives tasks
         for that rhythm (`automated_steering`).
@@ -1420,6 +1420,30 @@ class StateDatabase:
 
     def save_result_receipt(self, receipt: dict) -> None:
         write_receipt(self.result_receipt_path(receipt["source_key"]), receipt)
+
+    def freeze_result_replies(self) -> int:
+        """Give each pending receipt from before direct delivery the message it sends.
+
+        Releases that assessed results in a model turn left that decision to
+        the turn. Startup settles what such a release left behind, before any
+        delivery runs, by that release's rule: the outcome goes to the operator,
+        except a rhythm's own completed task, which stayed silent.
+        """
+        frozen = 0
+        for receipt in self.pending_result_receipts():
+            if "reply" in receipt:
+                continue
+            quiet = False
+            if receipt.get("task_id") and receipt["source_key"].endswith(":done"):
+                try:
+                    run = self.tasks.read(TaskId(receipt["task_id"]))[1].procedure
+                except LookupError:
+                    run = None  # The task is gone; its outcome is still the operator's.
+                quiet = run is not None and run.event.startswith("rhythm:")
+            receipt["reply"] = "" if quiet else receipt["result_text"]
+            self.save_result_receipt(receipt)
+            frozen += 1
+        return frozen
 
     def pending_result_receipts(self) -> list[dict]:
         receipts = [

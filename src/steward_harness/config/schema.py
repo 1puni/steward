@@ -649,7 +649,7 @@ class ProcedureRhythmConfig(BaseModel):
     offset: int = Field(default=0, ge=0)
     procedure: str
     input: str
-    owner: str | None  # Explicit null retains findings without assessment/delivery.
+    owner: str | None  # Explicit null retains findings without delivery.
     workdir: str | None = None
     drive_tasks: bool = False
     # What counts as input. For a world rhythm, world paths whose change since

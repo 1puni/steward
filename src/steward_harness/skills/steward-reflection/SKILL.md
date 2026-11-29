@@ -24,8 +24,8 @@ restatements.
 
 Do not duplicate a live task or a confirmed incident's repair. Probe policy owns
 incident confirmation and retries. An actionable defect or missing probe coverage
-discovered in world evidence may warrant a bounded task, so say so; the assessing
-conversation decides within its repository authority. Say what
+discovered in world evidence may warrant a bounded task, so say so; the operator
+who receives your findings decides. Say what
 the episodes and any requested ownership observation established, including
 when the observation was made, rather than asserting unproven absence.
 
@@ -53,8 +53,8 @@ or mechanisms that are demonstrably obsolete.
 ## Communication
 
 Write concise findings, including when the evidence establishes no new issue or
-leaves a question unresolved. Finish the native turn normally; no completion call or suffix is needed. The owning
-conversation assesses the findings and handles communication with the operator.
+leaves a question unresolved. Finish the native turn normally; no completion call or suffix is needed. The
+controller delivers your findings to the operator as you wrote them.
 
 To recommend follow-up work, describe the repository, concrete change and reason
 in prose. Task admission belongs to the owning conversation; this worker does
