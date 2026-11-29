@@ -161,8 +161,10 @@ The idle period is not what bounds the disk. Every owner active within it holds
 its own copy, so a world that grows multiplies by the day's owners (twenty
 copies of a 3.6 GB world filled gg's 98 GB volume on 2026-11-27). While the
 disk lacks room for one more checkout beyond the storage reserve, the pass
-retires the longest idle eligible checkouts whatever their age. It also runs at
-startup before recovery, and again whenever a turn waits on the storage reserve.
+retires the longest idle eligible checkouts whatever their age. The first pass
+is the controller's first step after startup, and one more runs whenever a turn
+waits on the storage reserve. It does not run inside startup: checking every
+checkout of a large world takes longer than a release's health deadline allows.
 
 A checkout exists whole or not at all. One that cannot be finished is removed
 and its turn waits: left in place, its index lists a world its files lack, and

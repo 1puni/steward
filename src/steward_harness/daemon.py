@@ -689,9 +689,6 @@ class StewardDaemon:
 
             notify=self._notify,
         )
-        if checkpoint is not None:
-            # Recovery writes checkouts, so room is made before it, not an hour after.
-            prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
         self._recover_turns(state, conversations, checkpoint, self._alert)
 
         commands = KernelCommands(
