@@ -15,6 +15,29 @@ A deferral that repeats forever at INFO is an outage with a heartbeat. Health st
 the task stays waiting, and nothing escalates; count repeated identical deferrals the
 way you count errors.
 
+## Trying again
+
+One rule, in [`attempts.py`](../src/steward_harness/attempts.py): an owner is attempted
+again only on an input it has not been attempted on. The input is whatever the attempt
+reads and did not write (a branch SHA, a world head, the paths in the way).
+
+| How the attempt ended | What follows |
+| --- | --- |
+| The other side answered no (`refused`), or nothing moved (`unmoved`) | Held. Not attempted again until the input changes or the operator sends `/retry <owner>`. Work that starts no model is also probed once a day, because the environment can change behind an identical input |
+| Nobody answered (`unreachable`: a held lease, a deadline, the network) | Attempted again after a wait that doubles from two seconds to an hour. The operator is told once, when the wait first reaches an hour |
+| It worked | The record is deleted |
+
+Only an error whose type declares itself `unreachable` counts as nobody answering.
+Every other failure is a refusal, so an unknown fault becomes a hold, not a loop.
+A failure observed while the controller is stopping records nothing: the drain took
+the child with it, and nothing was established.
+
+A hold is one row in the `attempts` table and one operator report, written as a result
+receipt keyed by owner and input before the row. Both survive restart, so a crash loop
+repeats neither the attempt nor the report. `/status` lists what is held and why.
+A condition with no input of its own (a stalled rhythm, the storage reserve, default
+branch drift) is reported once per UTC day through the same receipt.
+
 ## Boundaries
 
 | Boundary | Operational handling | What must not be inferred |

@@ -86,6 +86,8 @@ class TelegramContentRejected(TelegramDeliveryError):
     queue behind a reply that will never go through.
     """
 
+    unreachable = False
+
 
 class TelegramReceiptsUnadopted(RuntimeError):
     """The previous release's retained updates could not be carried into the inbox.

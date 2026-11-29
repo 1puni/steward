@@ -51,7 +51,7 @@ go and build. None of them is what a steward needs in order to land a tested com
 Until a concrete production requirement proves otherwise, the kernel has:
 
 - one current database schema and no compatibility migrations;
-- four tables, and no table for a fact Git already holds;
+- five tables, and no table for a fact Git already holds;
 - one daemon lease and no second authorization protocol layered on top of it;
 - one worktree per task, plus a temporary integration worktree per landing;
 - one provider turn contract, shared by conversations, tasks, rhythms and reconciliation;
@@ -156,9 +156,12 @@ authorizes a privileged arbitrary read or upload.
 | Published work | Trusted remote observation and ancestry |
 | Release state | Release directories, receipts, current symlink, failed markers and deployed ref |
 | Incident confirmation and allowance | Current `incidents` row per pipeline |
+| An attempt that did not succeed, and its hold | `attempts` row per owner, deleted on success |
 
-The current database has four tables: `steward_schema`, `conversations`,
-`turns` and `incidents`. Tasks and task inputs are not SQL records. The private task
+The current database has five tables: `steward_schema`, `conversations`,
+`turns`, `incidents` and `attempts`. The last holds one row per owner whose latest
+attempt did not succeed; see [trying again](failure-boundaries.md#trying-again).
+Tasks and task inputs are not SQL records. The private task
 Git store is enumerated directly, and a missing native lineage permits a fresh run.
 
 Conversation task `list` and `show` calls validate source and execution authority
@@ -477,10 +480,11 @@ as any operator message. Keep both inboxes, with their `.claimed` and `.failed` 
 and the Telegram offset, across upgrades, and inspect a parked `.failed` message's
 native evidence before retrying it.
 
-The harness reports its own stalls without a model: a rhythm becoming held and a
-storage-reserve refusal go straight to the operator topic, once per event and
-quiet period. A watcher that hands findings to cognition fails exactly when
-cognition does.
+The harness reports its own stalls without a model: a hold, a stalled rhythm and a
+storage-reserve refusal are retained as result receipts for the operator route, once
+per owner and input, or once per UTC day for a condition with no input. The receipt
+survives restart, so a restart loop does not repeat it. A watcher that hands findings
+to cognition fails exactly when cognition does.
 
 Unexpected worker exceptions propagate to the daemon; shutdown cancels queued owners
 and drains already-running writers while retaining the daemon lease. Queued work

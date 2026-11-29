@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 class GitTransportError(RuntimeError):
     """The trusted remote transport could not establish repository truth."""
 
+    unreachable = True
+
 
 class GitTransportInterrupted(GitTransportError):
     """A controller-owned Git child was signalled, so nothing was established.

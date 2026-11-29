@@ -180,7 +180,7 @@ def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,
 class Procedures:
     def __init__(self, config, state, transports, *, world=None, alert=None):
         self.config, self.state, self.transports = config, state, transports
-        self.alert = alert or (lambda _key, _text: None)
+        self.alert = alert or (lambda key, text: state.attempts.report(key, text))
         self.world = world
         # Per quiet rhythm: the commits seen so far, and when the newest arrived.
         self._quiet = {}

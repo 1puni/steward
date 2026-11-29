@@ -11,6 +11,7 @@ import pytest
 
 from steward_harness.config.schema import StewardConfig
 from steward_harness.daemon import StewardDaemon
+from state_fixtures import reports
 from steward_harness.lease import Busy
 from steward_harness.procedures import Procedures
 from steward_harness.cognition import NO_PROVIDER_PREFIX
@@ -187,16 +188,13 @@ def test_a_hold_needing_the_operator_alerts_after_a_self_retrying_one(tmp_path):
             raise RuntimeExecutionError("provider failed")
 
     config, state, checkpoint, service, cognition, _ = _rhythm(tmp_path, RefusedThenFailing())
-    daemon = StewardDaemon(config, tmp_path / "steward.yaml")
-    sent = []
-    daemon._notify_topic = lambda topic, text: sent.append(text)
-    procedures = Procedures(config, state, {}, world=checkpoint.world, alert=daemon._alert)
+    procedures = Procedures(config, state, {}, world=checkpoint.world)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     later = time.time() + Procedures.HELD_RETRY_SECONDS + 1
     assert procedures.continue_unreached_world_rhythms(now=later) == ["rhythm:sleep:20"]
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     assert cognition.calls == 2
-    [refused, failed] = sent
+    [refused, failed] = reports(state)
     assert "retried every thirty minutes" in refused
     assert "provider failed" in failed and "Once the cause is fixed" in failed
     # The second hold ran native work, so nothing continues it but the operator.
@@ -1288,7 +1286,9 @@ def test_continuation_replays_prior_notification_receipt_through_native_tool(tmp
     config, state, checkpoint, service, cognition, procedures = _rhythm(
         tmp_path, EditingCognition(notify_then_interrupt))
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
-    assert len(state.pending_result_receipts()) == 1
+    assert len([r for r in state.pending_result_receipts() if r["owner"]]) == 1
+    # The hold itself is one more receipt, for the operator route.
+    assert len(reports(state)) == 1
     assert not notices[0]["replayed"]
     procedures.continue_world_rhythm("sleep", now=NOW + DAY)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
@@ -1296,7 +1296,7 @@ def test_continuation_replays_prior_notification_receipt_through_native_tool(tmp
     assert notices[1]["replayed"]
     assert notices[1]["receipt"] == notices[0]["receipt"]
     assert notices[1]["owner"] == "telegram:3"
-    assert len(state.pending_result_receipts()) == 1
+    assert len([r for r in state.pending_result_receipts() if r["owner"]]) == 1
     assert state.result_receipt("rhythm:sleep:20")["done"]
     assert state.tasks.all() == []
 

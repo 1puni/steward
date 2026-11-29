@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 
+from steward_harness.attempts import DDL as _ATTEMPTS_DDL, Attempts
 from steward_harness.receipts import write_receipt
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ _TASK_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}")
 
 class ConversationBusy(RuntimeError):
     """An active turn owns this conversation; retain the incoming observation."""
+
+    unreachable = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,6 +485,7 @@ class StateDatabase:
         self.path = given.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
+        self.attempts = Attempts(self)
         from steward_harness.task_store import GitTaskStore
         self.tasks = GitTaskStore(self.path.with_name(self.path.name + ".tasks.git"))
 
@@ -532,6 +536,9 @@ class StateDatabase:
                         f"State schema epoch {epoch} requires explicit upgrade to {SCHEMA_EPOCH}; "
                         "database preserved. Inspect the existing state before restarting."
                     )
+            # Additive within the epoch: no existing row changes shape, and a
+            # release without this table opens the same database unharmed.
+            connection.execute(_ATTEMPTS_DDL)
             violations = connection.execute("PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise ValueError("State has invalid foreign keys; database preserved")

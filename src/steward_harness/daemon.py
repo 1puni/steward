@@ -181,6 +181,10 @@ class KernelCommands:
             recorded = "" if not silent else (
                 f"\nRecorded, not sent (24h): {len(silent)}: "
                 + ", ".join(sorted({key.rsplit(":", 1)[0] for key in silent})))
+            held = self.state.attempts.held()
+            if held:
+                delivery += f"\nHeld ({len(held)}; `/retry <owner>` attempts one again): " + "; ".join(
+                    f"{hold.owner}: {hold.detail[:160]}" for hold in held[:10])
             return (
                 f"Steward {self.config.identity.slug}"
                 f"{' [PAUSED]' if self.state.paused() else ''}: "
@@ -202,6 +206,10 @@ class KernelCommands:
         if name == "resume":
             self.state.set_paused(False)
             return "▶️ Scheduler resumed."
+        if name == "retry":
+            if arg and self.state.attempts.release(arg):
+                return f"🔁 {arg} will be attempted again."
+            return f"Nothing is held as {arg!r}; /status lists what is." if arg else "Usage: /retry <owner>."
         if name in {"model", "model_family", "clear", "cancel"}:
             return self._conversation(name, arg, topic_id)
         if name == "task":
@@ -527,7 +535,6 @@ class StewardDaemon:
             config, self.config_path
         )
         self.adapters = adapters
-        self._alerted: dict[str, float] = {}
         # Set when a turn waited on the storage reserve: checkouts are reclaimed now.
         self._storage_short = threading.Event()
         self._stop = threading.Event()
@@ -580,6 +587,7 @@ class StewardDaemon:
         state.tasks.repositories = set(self.config.repositories)
         state.tasks.default_provider = self.config.provider.default_family
         state.tasks.default_profile = self.config.provider.default_profile
+        alert = state.attempts.report
         try:
             state.tasks.sync()
         except (RuntimeError, ValueError, OSError) as error:
@@ -594,13 +602,13 @@ class StewardDaemon:
             for name in self.config.repositories
         }
         for name, transport in transports.items():
-            transport.on_unpublished = lambda text, name=name: self._alert(
-                f"default-branch-drift:{name}", text, quiet_seconds=86400)
+            transport.on_unpublished = lambda text, name=name: alert(
+                f"default-branch-drift:{name}", text)
         cognition = Cognition(
             self.adapters if self.adapters is not None else build_runtimes(self.config.provider, self.broker),
             self.config.provider.models,
             writable_roots=self.broker.writable_roots,
-            on_storage_deferred=lambda reason: (self._storage_short.set(), self._alert(
+            on_storage_deferred=lambda reason: (self._storage_short.set(), alert(
                 "storage", "⚠️ Disk below the native storage reserve: new turns are waiting, "
                 f"none are lost. {reason}")),
         )
@@ -655,8 +663,7 @@ class StewardDaemon:
         )
 
         procedures = Procedures(self.config, state, transports,
-                                world=checkpoint.world if checkpoint else None,
-                                alert=self._alert)
+                                world=checkpoint.world if checkpoint else None)
         targets = Targets(self.config, state, transports, procedures)
         self._procedures, self._targets = procedures, targets
         reconciler = RepositoryReconciler(
@@ -689,7 +696,7 @@ class StewardDaemon:
 
             notify=self._notify,
         )
-        self._recover_turns(state, conversations, checkpoint, self._alert)
+        self._recover_turns(state, conversations, checkpoint, alert)
 
         commands = KernelCommands(
             self.config,
@@ -889,7 +896,7 @@ class StewardDaemon:
                 return
             # A pause explains a quiet rhythm; an unpaused stall means admission broke.
             for name in stalled:
-                self._alert(
+                state.attempts.report(
                     f"rhythm-stalled:{name}",
                     f"⚠️ World rhythm `{name}` has produced no turn in "
                     f"{int(observations[name]['evidence_age_seconds'] // 60)} minutes despite an "
@@ -1059,8 +1066,8 @@ class StewardDaemon:
                 state.tasks.sync()
             except (RuntimeError, ValueError, OSError) as error:
                 log.warning("task intake deferred: %s", deferral_cause(error))
-                self._alert("tasks-sync", "⚠️ Task store did not sync: "
-                            + deferral_cause(error)[:1500])
+                state.attempts.report("tasks-sync", "⚠️ Task store did not sync: "
+                                      + deferral_cause(error)[:1500])
 
         next_retention = 0.0
 
@@ -1196,29 +1203,6 @@ class StewardDaemon:
     def _notify(self, text: str) -> None:
         """Deliver incident state changes without making transport part of policy."""
         self._notify_topic("incidents", text)
-
-    # A hold the controller retries by itself, or a stall, is one condition
-    # however many intervals it spans: it is said once a day per rhythm, not
-    # once an hour (llmpsych, 2026-11-12..14). A hold that needs the operator
-    # is keyed by its interval and is not among these.
-    _DAILY_ALERT_PREFIXES = ("held-retrying:", "rhythm-stalled:")
-
-    def _alert(self, key: str, text: str, *, quiet_seconds: float = 3600) -> None:
-        """Tell the operator, without a model, that the harness itself stalled.
-
-        A watcher that hands its findings to cognition fails exactly when
-        cognition does; on 2026-10-04 every such handoff was refused by the
-        storage reserve it was reporting. This path is the transport alone.
-        Each key speaks at most once per quiet period.
-        """
-        if key.startswith(self._DAILY_ALERT_PREFIXES):
-            quiet_seconds = max(quiet_seconds, 86400)
-        now = time.monotonic()
-        if now - self._alerted.get(key, -quiet_seconds) < quiet_seconds:
-            return
-        self._alerted[key] = now
-        log.warning("operator alert %s: %s", key, text)
-        self._notify_topic("incidents", text[:3500])
 
     def _notify_topic(self, topic: str, text: str) -> None:
         service = self._telegram

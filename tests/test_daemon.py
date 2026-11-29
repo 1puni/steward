@@ -22,6 +22,7 @@ from state_fixtures import (
     accept_conversation_turn,
     admit_task,
     close_task_slice,
+    reports,
     running,
 
 )
@@ -1276,19 +1277,6 @@ def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, m
     assert not world_work()
 
 
-def test_hold_and_stall_alerts_repeat_at_most_daily_per_key(tmp_path) -> None:
-    daemon = StewardDaemon(_config(tmp_path), tmp_path / "steward.yaml")
-    sent: list[str] = []
-    daemon._notify_topic = lambda topic, text: sent.append(text)
-    two_hours_ago = time.monotonic() - 7200
-    for key in ("held-retrying:sleep", "rhythm-stalled:sleep", "held:rhythm:sleep:20", "watch:sleep"):
-        daemon._alerted[key] = two_hours_ago
-        daemon._alert(key, key)
-    # A self-retrying hold or a stall waits a day; a hold that needs the
-    # operator, like any ordinary key, spoke two hours ago and speaks again.
-    assert sent == ["held:rhythm:sleep:20", "watch:sleep"]
-
-
 def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stalls(tmp_path) -> None:
     instructions = tmp_path / "x.md"
     instructions.write_text("Evaluate x-posting.\n")
@@ -1305,10 +1293,6 @@ def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stall
     })
     state = StateDatabase(config.provider.state_db)
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
-    sent: list[tuple[int, int, str]] = []
-    daemon._telegram = SimpleNamespace(
-        config=config.telegram,
-        send_reply=lambda chat_id, topic_id, text: sent.append((chat_id, topic_id, text)))
     daemon._procedures = SimpleNamespace(
         world_rhythm_observations=lambda *, now=None: {
             "x-posting": {"evidence_age_seconds": 1800 * 5, "eligible": False}},
@@ -1319,19 +1303,17 @@ def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stall
                                  observation=lambda: None),
         owners=lambda: (), tasks=SimpleNamespace(flush_inputs=lambda: None))
     step = daemon._pass(state, SimpleNamespace(), kernel, SimpleNamespace(), None)
-    step()
-    step()  # The same key speaks once per quiet period.
-    [(chat_id, topic_id, text)] = sent
-    assert (chat_id, topic_id) == (1, 42)
-    assert "x-posting" in text and "silently broken" in text
-    assert daemon._rhythm_health["stalled"] == ["x-posting"]
-
-    # A pause explains the quiet: the sample still names it, nobody is alerted.
-    sent.clear()
-    daemon._alerted.clear()
     state.set_paused(True)
     step()
-    assert sent == [] and daemon._rhythm_health["stalled"] == ["x-posting"]
+    # A pause explains the quiet: the sample still names it, nobody is told.
+    assert sorted(reports(state)) == [] and daemon._rhythm_health["stalled"] == ["x-posting"]
+    state.set_paused(False)
+    step()
+    step()  # A stall is one condition however many passes see it.
+    daemon._result_dispatch.stop()
+    [text] = sorted(reports(state))
+    assert "x-posting" in text and "silently broken" in text
+    assert daemon._rhythm_health["stalled"] == ["x-posting"]
 
 
 @pytest.mark.parametrize("failure", [
@@ -1349,15 +1331,10 @@ def test_a_failed_task_sync_reaches_the_operator_from_the_pass(tmp_path, failure
         raise failure
     state.tasks.sync = failing_sync
     daemon, queued, step = _result_pass(tmp_path, config, state)
-    sent: list[tuple[int, int, str]] = []
-    daemon._telegram = SimpleNamespace(
-        config=config.telegram,
-        send_reply=lambda chat_id, topic_id, text: sent.append((chat_id, topic_id, text)))
-    for _ in range(2):  # The same key speaks once per quiet period.
+    for _ in range(2):  # The same condition is said once.
         queued.clear()
         step()
         [intake] = [work for key, work in queued if key == ("task-intake", "git")]
         intake()  # Deferred, never raised into the dispatch.
-    [(chat_id, topic_id, text)] = sent
-    assert (chat_id, topic_id) == (1, 42)
+    [text] = sorted(reports(state))
     assert "Task store did not sync" in text and str(failure) in text
