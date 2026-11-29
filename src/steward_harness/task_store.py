@@ -695,10 +695,8 @@ class GitTaskStore:
         if self.attempts is None:
             # A standalone store acquires the same durable effect ledger on
             # its first remote exchange. Opening local task records needs none.
-            name = self.path.name
-            state_name = (name.removesuffix(".tasks.git") if name.endswith(".tasks.git")
-                          else name + ".state.db")
-            self.attempts = StateDatabase(self.path.with_name(state_name), tasks=self).attempts
+            sidecar = self.path.with_name(self.path.name + ".state.db")
+            self.attempts = StateDatabase(sidecar, tasks=self).attempts
         with self.lease:
             # Pruned, so a branch the remote no longer has counts as
             # unpublished again: a replaced or emptied remote is refilled.
