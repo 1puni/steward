@@ -293,7 +293,7 @@ class WorldTurnCheckpoint:
             if row["state"] == "completed" or self._applied(event_id, row["base_sha"], head):
                 self.state.attempts.settle(Attempt(f"apply:{event_id}"), "moved")
                 return finalize()
-            blocking = sorted(self._dirty_paths() & self._paths_applied_by(row["candidate_sha"]))
+            blocking = sorted(self._blocking_paths(row["candidate_sha"]))
             attempt = Attempt(f"apply:{event_id}", hashlib.sha256(json.dumps(
                 [row["candidate_sha"], head, blocking]).encode()).hexdigest(), model=True)
         try:
@@ -364,11 +364,12 @@ class WorldTurnCheckpoint:
                         self.state.attempts.settle(Attempt(owner), "moved")
                         break
                     fast_forward = self._is_ancestor(head, remote)
-                    blocking = sorted(self._dirty_paths() & self._paths_applied_by(remote))
+                    blocking = sorted(self._blocking_paths(remote))
                     attempt = Attempt(owner, json.dumps([head, remote, blocking]), model=not fast_forward)
                     integration_attempt.enter_context(self.state.attempts.attempting(attempt))
                     if fast_forward:
                         self._apply_revision(remote)
+                        self.state.attempts.settle(Attempt("world:publish"), "moved")
                         return None
                     integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
                     self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
@@ -419,7 +420,7 @@ class WorldTurnCheckpoint:
             "commit", "--amend", "--allow-empty", "--quiet", "-F", "-"), input_text=rebased)
 
     def _apply_revision(self, sha: str) -> None:
-        collisions = self._dirty_paths() & self._paths_applied_by(sha)
+        collisions = self._blocking_paths(sha)
         if collisions:
             raise WorldPathsUncommitted(
                 "world has uncommitted work on paths this revision applies; "
@@ -427,12 +428,25 @@ class WorldTurnCheckpoint:
             )
         self._git(self.world.root, "-c", "core.fsync=all", "merge", "--ff-only", sha)
 
-    def _paths_applied_by(self, sha: str) -> set[str]:
-        """Name every path the fast-forward to `sha` would write."""
+    def _blocking_paths(self, sha: str) -> set[str]:
+        """Dirty files the update would replace, including file/directory conflicts."""
+        dirty = self._dirty_paths()
+        if not dirty:
+            return set()
         raw = self._git(
-            self.world.root, "diff", "--name-only", "-z", "HEAD", sha
+            self.world.root, "diff", "--no-renames", "--name-only", "-z", "HEAD", sha
         ).stdout
-        return {path for path in raw.split("\0") if path}
+        writes = set(raw.split("\0")) - {""}
+        def parents(path: str):
+            while "/" in path:
+                path = path.rsplit("/", 1)[0]
+                yield path
+
+        collisions = dirty & writes
+        for path in writes:
+            collisions.update(dirty.intersection(parents(path)))
+        collisions.update(path for path in dirty if not writes.isdisjoint(parents(path)))
+        return collisions
 
     def _dirty_paths(self) -> set[str]:
         """Name every path the working tree has diverged on, tracked or not.
@@ -443,7 +457,7 @@ class WorldTurnCheckpoint:
         world root by configuration, and committed by nothing but an
         application — as a reason to refuse every application forever.
         """
-        raw = self._git(self.world.root, "status", "--porcelain", "-z").stdout
+        raw = self._git(self.world.root, "status", "--porcelain", "--untracked-files=all", "-z").stdout
         fields = [field for field in raw.split("\0") if field]
         paths: set[str] = set()
         index = 0

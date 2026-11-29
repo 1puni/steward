@@ -373,7 +373,17 @@ class ControllerGitTransport:
             self.remote_url,
             f"{tested_sha}:refs/heads/{self.branch}",
         )
-        return result.returncode == 0
+        if result.returncode == 0:
+            return True
+        if any(line.startswith("!\t") for line in result.stdout.splitlines()):
+            return False  # Git reported a per-ref rejection (including a stale lease).
+        if result.returncode < 0:
+            raise GitTransportInterrupted("controller Git push was interrupted")
+        # A lost reply is ambiguous: the remote may already hold the candidate.
+        if self._contains(tested_sha, self.fetch()):
+            return True
+        raise GitTransportError(f"controller Git push received no ref status: "
+                                f"{redact_command_output(result.stderr)}")
 
     def candidate_ref(self, tested_sha: str) -> str:
         """The ref that keeps an imported candidate reachable until it is pushed."""
