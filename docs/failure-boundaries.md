@@ -15,6 +15,29 @@ A deferral that repeats forever at INFO is an outage with a heartbeat. Health st
 the task stays waiting, and nothing escalates; count repeated identical deferrals the
 way you count errors.
 
+## Trying again
+
+One rule, in [`attempts.py`](../src/steward_harness/attempts.py): an owner is attempted
+again only on an input it has not been attempted on. The input is whatever the attempt
+reads and did not write (a branch SHA, a world head, the paths in the way).
+
+| How the attempt ended | What follows |
+| --- | --- |
+| The other side answered no (`refused`), or nothing moved (`unmoved`) | Held. Not attempted again until the input changes or the operator sends `/retry <owner>`. Work that starts no model is also probed once a day, because the environment can change behind an identical input |
+| Nobody answered (`unreachable`: a held lease, a deadline, the network) | Attempted again after a wait that doubles from two seconds to an hour. The operator is told once, when the wait first reaches an hour |
+| It worked | The record is deleted |
+
+Only an error whose type declares itself `unreachable` counts as nobody answering.
+Every other failure is a refusal, so an unknown fault becomes a hold, not a loop.
+A failure observed while the controller is stopping records nothing: the drain took
+the child with it, and nothing was established.
+
+A hold and its pending notice are recorded in one SQLite transaction. The notice
+becomes a result receipt with a stable key. The first pass after a restart finishes
+any interrupted receipt writes. `/status` lists what is held and why.
+A condition with no input of its own (a stalled rhythm, the storage reserve, default
+branch drift) is reported once per UTC day through the same receipt.
+
 ## Boundaries
 
 | Boundary | Operational handling | What must not be inferred |
@@ -22,7 +45,7 @@ way you count errors.
 | Provider selection | Skip unavailable or incapable adapters before execution | A post-start authentication error proves no tools ran |
 | Native execution | Preserve known session provenance; stop the owned process on cancellation, shutdown or a non-task deadline | All detached descendants stopped, or a second provider can safely replay the work |
 | Task slice | Autosave where possible; shutdown or a bound-session procedure deadline can continue; declared failures block; a request the runtime would refuse blocks the task with its reason before any model runs; live account offers are accepted or refused visibly | A reply without validated closure grants publication, or one task's defect ends the pass |
-| Task store publication | Push what the remote has not got; when it refuses, publish the other branches one by one, name the refused and leave it alone for an hour unless it changes; a timeout is a failed sync like any other; at startup log and do not exit, and each pass alerts the operator | A refused branch means the controller must stop, or that local decisions were lost |
+| Task store publication | The intake worker publishes missing refs. A refused ref is held at its SHA while other branches publish. Ambiguous timeouts back off and an explicit refusal is reported once. | A refused branch means the controller must stop, or that local decisions were lost |
 | Native record capture | Records over the retention cap stay in the home and are logged | A record too large for the remote is evidence the branch may carry |
 | Gate | Launch errors, deadline, nonzero exit and changed input fail validation | A programming fault is an ordinary red command |
 | Repository publication | Validation failures block the task; declared transport/runtime failures are logged at the repository boundary | A lost push response proves nothing landed |
@@ -35,8 +58,7 @@ way you count errors.
 | Task-result delivery | Freeze the selected outcome and retry transport until acknowledgement or permanent content refusal | Exactly-once network delivery |
 
 Invalid routes retain a diagnostic and do not enter the worker queue until the
-configured route is usable. Target results are outcomes only (live, or failing
-for five minutes), once per revision; unowned outcomes use a configured operator
+configured route is usable. Target results report each transition to live or failed once per revision; unowned outcomes use a configured operator
 route and plain text without invoking task cognition.
 
 ## Cancellation and shutdown
@@ -52,7 +74,9 @@ Shutdown discards queued work, interrupts running task turns through the cancell
 path (native interrupt, bounded grace, containment) and retains them as continuations,
 then drains running writers while retaining the daemon lease. Task turns have no routine
 deadline, so this interruption is what keeps the drain finite. Worker faults propagate
-through `Dispatch.reap`; external service supervision restarts the process. This is not a bounded shutdown deadline or
+through `Dispatch.reap` after settlement. The supervisor restarts the process and the
+ledger holds the faulting input. When SQLite itself cannot record a fault, the
+supervisor’s start limit bounds repeated failures. This is not a bounded shutdown deadline or
 proof under forced host death. Linux host-UID invocation ownership
 is distinct from native cooperation; see [execution ownership](execution-boundary.md#execution-ownership).
 

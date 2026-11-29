@@ -44,8 +44,6 @@ in the final reply; they will not be sent. Most runs should notify no one."""
 
 
 
-_DELIVERY_WORDS = (("rejected", "rejected"), ("done", "delivered"), ("delivery_error", "deferred"))
-
 #: Operations that admit, resume or redirect execution. Looking (list, show),
 #: telling (notify, telegram) and withdrawing (cancel) are not among them.
 STEERING = frozenset({"submit", "answer", "retry", "note"})
@@ -53,9 +51,12 @@ AUTOMATIC_STEERING_REFUSED = ("a controller observation cannot admit or resume w
                               "operator input, or a rhythm configured to drive tasks, may")
 
 
-def delivery_status(receipt):
+def delivery_status(state, receipt):
     """One word for where a queued notification stands."""
-    return next((word for flag, word in _DELIVERY_WORDS if receipt.get(flag)), "queued")
+    if receipt.get("done"):
+        return "rejected" if receipt.get("rejected") else "delivered"
+    # Its owner's last delivery attempt did not succeed.
+    return "deferred" if state.attempts.last(f"deliver:{receipt.get('owner')}") else "queued"
 
 
 def queue_notification(state, *, owner, source, key, text, require_current=lambda: None):
@@ -86,7 +87,7 @@ def queue_notification(state, *, owner, source, key, text, require_current=lambd
         }
         state.save_result_receipt(receipt)
     return {"operation": "notify", "accepted": True, "receipt": identity, "owner": str(owner),
-            "source_id": source, "replayed": replayed, "status": delivery_status(receipt)}
+            "source_id": source, "replayed": replayed, "status": delivery_status(state, receipt)}
 
 
 class TaskCalls:

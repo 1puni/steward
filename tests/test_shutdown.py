@@ -24,6 +24,7 @@ from state_fixtures import admit_task, advance
 from steward_harness.config.schema import StewardConfig, TelegramConfig, UntrustedExecutionConfig
 from steward_harness import daemon as daemon_module
 from steward_harness.daemon import StewardDaemon
+from steward_harness.attempts import Attempt
 from steward_harness.kernel import Dispatch, StewardKernel
 from steward_harness.state import StateDatabase, TaskSpec
 from steward_harness.telegram.api import TelegramAPI
@@ -34,16 +35,16 @@ from steward_harness.lease import Busy
 from test_daemon import _config
 
 
-def test_shutdown_discards_queued_work_but_waits_for_active_writer():
-    dispatch = Dispatch(1)
+def test_shutdown_discards_queued_work_but_waits_for_active_writer(tmp_path):
+    dispatch = Dispatch(1, StateDatabase(tmp_path / "state.db").attempts)
     started, release, queued_ran = threading.Event(), threading.Event(), threading.Event()
     def write():
         started.set()
         assert release.wait(5)
-    dispatch.submit("active", write)
+    dispatch.submit(Attempt("active"), write)
     assert started.wait(2)
-    dispatch.submit("queued", queued_ran.set)
-    pending = dispatch._inflight["queued"]
+    dispatch.submit(Attempt("queued"), queued_ran.set)
+    _, pending = dispatch._inflight["queued"]
     stopped = threading.Thread(target=dispatch.stop)
     stopped.start()
     try:
@@ -226,7 +227,7 @@ def test_a_faulting_worker_does_not_release_the_lease_over_a_live_peer(tmp_path,
         state,
         SimpleNamespace(repositories={}),
         SimpleNamespace(prepare=work, interrupt_running=lambda: None),
-        dispatch=Dispatch(2),
+        dispatch=Dispatch(2, state.attempts),
     )
     daemon._kernel = kernel
     monkeypatch.setattr(daemon, "_start_owned", lambda: lambda: advance(kernel))
@@ -257,7 +258,8 @@ def test_a_faulting_worker_does_not_release_the_lease_over_a_live_peer(tmp_path,
     assert not owner.is_alive()
     assert errors == [failure]
     assert marker.read_text() == "peer committed before ownership release"
-    assert faulting is not slow
+    hold = StateDatabase(state.path).attempts.last(f"task:{faulting}")
+    assert hold.outcome == "refused" and "broken worker invariant" in hold.detail
     with daemon._daemon_lease():
         pass
 
@@ -315,7 +317,7 @@ def test_inbound_answers_drain_before_the_lease_is_released(tmp_path, monkeypatc
         })
         daemon._telegram = service
         service.start()
-        daemon._inbox = InboxDrain([service.source])
+        daemon._inbox = InboxDrain([service.source], service._state.attempts)
         daemon._inbox.start()
         assert active.wait(3)
         raise failure

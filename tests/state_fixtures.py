@@ -114,8 +114,8 @@ def advance(kernel):
     where it is honestly labelled as test scaffolding.
     """
     kernel.dispatch.reap()
-    for key, work in kernel.owners():
-        kernel.dispatch.submit(key, work)
+    for attempt, work in kernel.owners():
+        kernel.dispatch.submit(attempt, work)
 
 
 @contextmanager
@@ -161,3 +161,11 @@ class FakeRemote:
     def land(self, state, task_id, repository="app"):
         self.landed.add(state.tasks.get(task_id).work_sha)
         state.tasks.transports = {repository: self}
+
+
+def reports(state) -> list[str]:
+    """Every operator report retained so far, oldest first, delivered or not."""
+    import json
+    paths = sorted(state.result_receipt_path("").parent.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+    receipts = (json.loads(path.read_text()) for path in paths)
+    return [r["reply"] for r in receipts if r["source_key"].startswith("hold:")]

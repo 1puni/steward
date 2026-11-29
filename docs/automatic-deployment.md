@@ -177,18 +177,14 @@ not a fixed wall-clock schedule or a requirement that development become quiet.
 Only outcomes are delivered, never progress. A target has two outcomes at a
 revision: **live** (observed satisfied) and **failing** (`failed`, `blocked` or
 `failed-evidence`). `pending`, `busy`, `awaiting-evidence` and a moved ref are the
-loop at work and produce no receipt. A failure becomes an outcome only after it
-has stood for five minutes (`FAILURE_PERSISTS_SECONDS`), timed from the first
-failure since the target was last live at that revision; busy passes in between
-do not reset it. The controller's shutdown drain fails every observe for a pass
-or two, and those failures, like any that recover within the window, are never
-told. The clock is in memory: a restart looks afresh.
+loop at work and produce no receipt. A driver refusal or failed evidence produces a failure
+receipt. An observation interrupted during controller shutdown leaves the last
+reported outcome intact. A target that accepts an apply and takes time to reach
+the requested revision can still be observed on each pass. Its apply retries
+follow the durable attempt backoff across controller restarts.
 
-Each outcome is delivered once per revision. A failure that was told and then
-recovers produces one "recovered" message. A failure that recovered before it
-was told stays silent, because no one acted on it and a recovery notice would
-describe a non-event. Transient failures that come and go within the window do
-not add up to messages.
+Each change of outcome is delivered once per revision. Recovery after a reported
+failure produces one "recovered" message.
 
 A target outcome returns to an existing conversation only when its desired
 revision is exactly the commit that landed that conversation's task.

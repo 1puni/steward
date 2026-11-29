@@ -54,7 +54,7 @@ def test_bursts_coalesce_and_reconnect_reconciles_without_replay_log():
     assert broker.changes(scope)[1] == initial  # Also true after relay restart.
 
 
-def test_failed_fetch_is_retried_and_notice_during_exchange_is_kept():
+def test_failed_fetch_stays_owed_and_notice_during_exchange_is_kept():
     schedule = ExchangeDue()
     assert schedule.due('a', now=10)
     schedule.begin()
@@ -68,8 +68,8 @@ def test_failed_fetch_is_retried_and_notice_during_exchange_is_kept():
     assert schedule.due('b', now=13)
     schedule.begin()
     schedule.finish(None, False, now=13)
-    assert not schedule.due('b', now=14)
-    assert schedule.due('b', now=73)
+    # Still owed: when it is attempted again is the attempt rule's to say.
+    assert schedule.due('b', now=14)
     schedule.begin()
     schedule.finish('b', True, now=73)
     assert not schedule.due('b', now=74)

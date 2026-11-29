@@ -29,7 +29,7 @@ def test_clear_is_canonical_and_reset_is_retired() -> None:
 def test_public_command_menu_and_parser_share_one_canonical_vocabulary() -> None:
     expected = {
         "cancel", "clear", "git", "model", "model_family", "pause",
-        "resume", "rhythm", "status", "task", "tasks",
+        "resume", "retry", "rhythm", "status", "task", "tasks",
     }
     assert set(BUILTIN_COMMAND_DESCRIPTIONS) == expected
     assert set(BUILTIN_COMMAND_MODES) == expected

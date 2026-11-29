@@ -19,7 +19,8 @@ def test_identity_is_unambiguous_across_repositories_and_source_replay(tmp_path)
 def test_remote_decision_divergence_is_not_silently_overwritten(tmp_path):
     remote = tmp_path / "remote.git"
     _git("init", "--bare", str(remote), cwd=tmp_path)
-    first = GitTaskStore(tmp_path / "one.git")
+    (tmp_path / "one").mkdir()  # A sibling checkout is independent of the store.
+    first = GitTaskStore(tmp_path / "one.tasks.git")
     second = GitTaskStore(tmp_path / "two.git")
     first.remote = second.remote = str(remote)
     task, _ = first.create(TaskSpec("app", "Inspect", "The complete request"))

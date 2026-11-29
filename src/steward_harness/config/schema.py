@@ -345,7 +345,7 @@ class TelegramConfig(BaseModel):
             raise ValueError("Telegram agent_actions must be unique")
         builtins = {
             "cancel", "clear", "git", "model", "model_family", "pause",
-            "resume", "rhythm", "status", "task", "tasks",
+            "resume", "retry", "rhythm", "status", "task", "tasks",
         }
         for name, adapter in self.adapter_commands.items():
             if re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name) is None:

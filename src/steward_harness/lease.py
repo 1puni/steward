@@ -15,6 +15,9 @@ from pathlib import Path
 class Busy(RuntimeError):
     """The lease did not become available before its deadline."""
 
+    #: Nobody answered; see `attempts.unreachable`.
+    unreachable = True
+
 
 _LOCK_REGISTRY_GUARD = threading.Lock()
 # Every live Lease keeps its mutex alive. The registry must not retain one

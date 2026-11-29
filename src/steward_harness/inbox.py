@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from steward_harness.attempts import Attempt, Attempts
 from steward_harness.lease import Busy
 from steward_harness.receipts import write_receipt
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
@@ -48,7 +49,6 @@ DEFERRALS: tuple[type[BaseException], ...] = (
     Busy, ConversationBusy, WorldUpdatePending, WorldContentConflict,
 )
 SCAN_SECONDS = 0.25
-RETRY_SECONDS = 1.0
 WORKERS = 10
 
 
@@ -216,13 +216,22 @@ class Source:
     defers: Callable[[BaseException], bool] = lambda error: isinstance(error, DEFERRALS)
 
 
-def settle(source: Source, message: InboundMessage) -> bool:
-    """Answer one claimed message and dispose of it; False means it was requeued."""
+def attempt_of(message: InboundMessage) -> Attempt:
+    return Attempt(f"message:{message.path.parent.resolve()}:{message.msg_id}")
+
+
+def settle(source: Source, message: InboundMessage, attempts: Attempts) -> bool:
+    """Answer one claimed message and dispose of it; False means it was requeued.
+
+    A deferred message is attempted again after a growing wait, and the
+    operator is told once if nothing answers for an hour.
+    """
     try:
         source.answer(message)
     except Exception as error:
         if source.defers(error):
             log.info("inbound message %s deferred: %s", message.msg_id, error)
+            attempts.settle(attempt_of(message), "unreachable", str(error))
             source.inbox.requeue(message)
             return False
         # A provider refusing one turn (a usage limit, a failed run) ends that
@@ -230,8 +239,9 @@ def settle(source: Source, message: InboundMessage) -> bool:
         log.warning("inbound message %s failed: %s", message.msg_id, error,
                     exc_info=not isinstance(error, (RuntimeExecutionError, RuntimeUnavailable)))
         source.inbox.park_failed(message)
-        return True
-    source.inbox.done(message)
+    else:
+        source.inbox.done(message)
+    attempts.settle(attempt_of(message), "moved")
     return True
 
 
@@ -243,8 +253,9 @@ class InboxDrain:
     does not apply: an operator talking to their steward is answered.
     """
 
-    def __init__(self, sources: Sequence[Source], *, workers: int = WORKERS) -> None:
+    def __init__(self, sources: Sequence[Source], attempts: Attempts, *, workers: int = WORKERS) -> None:
         self.sources = tuple(sources)
+        self.attempts = attempts
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._in_flight: set[tuple[int, int]] = set()
@@ -267,13 +278,21 @@ class InboxDrain:
     def _run(self) -> None:
         while not self._stop.is_set():
             for index, source in enumerate(self.sources):
+                # Read before the listing: a message requeued since is in it.
+                with self._lock:
+                    occupied = {topic for source_index, topic in self._in_flight if source_index == index}
                 for message in source.inbox.pending():
                     if self._stop.is_set():
                         return
                     key = (index, message.topic_id)
+                    if message.topic_id in occupied:
+                        continue  # its conversation is busy, or an earlier message is
+                    occupied.add(message.topic_id)
+                    if not self.attempts.due(attempt_of(message)):
+                        # A deferred message waits at the front of its
+                        # conversation, ahead of everything behind it.
+                        continue
                     with self._lock:
-                        if key in self._in_flight:
-                            continue  # its conversation is busy, or an earlier message is
                         self._in_flight.add(key)
                     try:
                         claimed = source.inbox.claim(message)
@@ -285,10 +304,7 @@ class InboxDrain:
 
     def _answer(self, source: Source, message: InboundMessage, key: tuple[int, int]) -> None:
         try:
-            if not settle(source, message) and not self._stop.is_set():
-                # Hold the conversation while waiting, so the retried message
-                # stays ahead of everything behind it.
-                self._stop.wait(RETRY_SECONDS)
+            settle(source, message, self.attempts)
         except Exception:
             log.exception("inbound message %s could not be disposed of", message.msg_id)
         finally:

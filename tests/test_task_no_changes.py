@@ -480,7 +480,7 @@ def test_kernel_continues_interrupted_native_session_after_restart_before_gating
     )
     kernel = StewardKernel(
         state, ambient, runner,
-        dispatch=Dispatch(1),
+        dispatch=Dispatch(1, state.attempts),
     )
     original = _git(f"--git-dir={bare}", "rev-parse", "main", cwd=tmp_path)
     try:
@@ -531,7 +531,7 @@ def test_kernel_continues_interrupted_native_session_after_restart_before_gating
                 state=runner.state, repositories=runner.repositories,
                 transports=runner.transports, worktrees_root=runner.worktrees_root,
                 broker=runner.broker,
-            ), runner, dispatch=Dispatch(1),
+            ), runner, dispatch=Dispatch(1, runner.state.attempts),
         )
         deadline = time.monotonic() + 10
         while task_status(runner, task_id) != "done":

@@ -172,6 +172,8 @@ Install `/etc/systemd/system/steward.service` as root:
 Description=Steward Harness
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -190,6 +192,12 @@ TimeoutStopSec=1300s
 [Install]
 WantedBy=multi-user.target
 ```
+
+A controller that cannot write its state has no way to record a failed start.
+The unit stops after five starts in five minutes. Set `OnFailure=` in the unit's
+`[Unit]` section to your installation's host alert unit, using a channel that
+works while Steward is down. After restoring storage or permissions, run
+`systemctl reset-failed steward && systemctl start steward`.
 
 ```sh
 systemctl daemon-reload

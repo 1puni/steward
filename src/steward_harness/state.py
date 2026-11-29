@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 
+from steward_harness.attempts import DDL as _ATTEMPTS_DDL, Attempts
 from steward_harness.receipts import write_receipt
 
 log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from steward_harness.task_store import GitTaskStore
     from steward_harness.config.schema import IncidentPolicy
 
 
@@ -39,6 +41,8 @@ _TASK_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}")
 
 class ConversationBusy(RuntimeError):
     """An active turn owns this conversation; retain the incoming observation."""
+
+    unreachable = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,15 +479,17 @@ _DDL = (*_DDL, _LINEAGE_DDL)
 class StateDatabase:
     """Own the current schema; preserve incompatible state for an explicit upgrade."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, tasks: GitTaskStore | None = None) -> None:
         given = Path(path)
         if given.is_symlink():
             raise ValueError(f"Database path must not be a symlink: {given}")
         self.path = given.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
+        self.attempts = Attempts(self)
         from steward_harness.task_store import GitTaskStore
-        self.tasks = GitTaskStore(self.path.with_name(self.path.name + ".tasks.git"))
+        self.tasks = tasks if tasks is not None else GitTaskStore(self.path.with_name(self.path.name + ".tasks.git"))
+        self.tasks.attempts = self.attempts
 
     #: How long a writer waits for another's transaction. Some transactions
     #: hold the lock across task Git (a 5 s lease, then fsynced commits); a
@@ -532,6 +538,11 @@ class StateDatabase:
                         f"State schema epoch {epoch} requires explicit upgrade to {SCHEMA_EPOCH}; "
                         "database preserved. Inspect the existing state before restarting."
                     )
+            # Additive within the epoch: no existing row changes shape, and a
+            # release without this table opens the same database unharmed.
+            connection.execute(_ATTEMPTS_DDL)
+            connection.execute("CREATE TABLE IF NOT EXISTS attempt_notices (owner TEXT NOT NULL, "
+                               "identity TEXT NOT NULL, notice TEXT NOT NULL, PRIMARY KEY(owner, identity)) STRICT")
             violations = connection.execute("PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise ValueError("State has invalid foreign keys; database preserved")

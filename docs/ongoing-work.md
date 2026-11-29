@@ -372,7 +372,8 @@ the external system actually serves.
 | `/git reconcile <repo>` | Publish whatever that repository owes, now |
 | `/git target <name>` | Converge a configured target and report the external observation |
 | `/pause`, `/resume` | Stop or resume taking on new work |
-| `/status` | Show daemon state |
+| `/status` | Show daemon state, including what is held and why |
+| `/retry <owner>` | Attempt a held owner again without waiting for its input to change |
 | `/model [fast\|balanced\|deep]` | Inspect or change the steward conversation's profile |
 | `/model_family [provider]` | Inspect or switch the steward conversation's provider |
 | `/clear` | Start a fresh ordinary conversation generation |

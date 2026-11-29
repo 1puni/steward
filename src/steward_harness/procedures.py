@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from datetime import datetime
 
+from steward_harness.attempts import Attempt
 from steward_harness.cognition import NO_PROVIDER_PREFIX
 from steward_harness.git_transport import GitTransportError
 from steward_harness.lease import Busy, Lease
@@ -180,7 +181,7 @@ def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,
 class Procedures:
     def __init__(self, config, state, transports, *, world=None, alert=None):
         self.config, self.state, self.transports = config, state, transports
-        self.alert = alert or (lambda _key, _text: None)
+        self.alert = alert or (lambda key, text: state.attempts.report(key, text))
         self.world = world
         # Per quiet rhythm: the commits seen so far, and when the newest arrived.
         self._quiet = {}
@@ -460,24 +461,12 @@ class Procedures:
         if self.state.paused():
             return
         for name, key in self.due_world_rhythms():
+            # A deferred interval is asked again after a growing wait, not on
+            # every pass, and the operator hears once if it does not clear.
+            if not self.state.attempts.due(Attempt(f"rhythm:{name}", key, model=True)):
+                continue
             if self.run_world_rhythm(conversations, name, key) in {"ran", "busy"}:
                 return
-
-    # A transient blocker (a held lease, a world moving underneath) clears in
-    # minutes. One still standing after this long will not clear by waiting.
-    _DEFERRAL_TOLERANCE = 3600
-
-    def _deferral_outlived(self, name, key, prior, error):
-        """Count a repeated deferral the way an error is counted: tell the operator."""
-        if prior is None:
-            return
-        age = time.time() - datetime.fromisoformat(prior.started_at).timestamp()
-        if age > self._DEFERRAL_TOLERANCE:
-            self.alert(f"rhythm-deferred:{name}",
-                       f"⚠️ The {name} rhythm ({key}) has waited {int(age // 60)} minutes "
-                       f"on a blocker that is not clearing: {str(error)[-600:]}\n"
-                       "Its work is retained and other rhythms keep running; "
-                       "it is accepted on the first pass after the cause is removed.")
 
     def _world_changed(self, name, paths, sources=()):
         """Did paths or turn sources change since this rhythm's last accepted run?
@@ -659,9 +648,11 @@ class Procedures:
             )
         except (Busy, ConversationBusy, WorldContentConflict, WorldUpdatePending) as error:
             log.info("world rhythm %s deferred: %s", key, error)
-            self._deferral_outlived(name, key, prior, error)
             # A held lease stops every rhythm alike; anything else is this one's own.
-            return "busy" if isinstance(error, Busy) else None
+            if isinstance(error, Busy):
+                return "busy"
+            self.state.attempts.settle(Attempt(f"rhythm:{name}", key, model=True), "unreachable", str(error))
+            return None
         except (RuntimeExecutionError, RuntimeUnavailable, OSError, ValueError) as error:
             # Keep a visible hold even when preparation failed before a source
             # could be created. Other rhythms can still use the world owner.
@@ -681,6 +672,7 @@ class Procedures:
                           if retried else "Once the cause is fixed, ")
                        + f"`/rhythm run {name}` continues it.")
             return "ran"
+        self.state.attempts.settle(Attempt(f"rhythm:{name}", key, model=True), "moved")
         recorded = result.reply_text.strip()
         if recorded:
             log.info("world rhythm %s: reply recorded, not delivered", key)

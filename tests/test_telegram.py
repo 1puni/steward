@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from steward_harness.config.schema import TelegramConfig, UntrustedExecutionConfig
-from steward_harness import inbox as inbox_module
+from steward_harness import attempts as attempts_module
 from steward_harness.inbox import InboxDrain
 from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError
 from steward_harness.runtime.execution import UntrustedExecutionBroker
@@ -63,7 +63,7 @@ def _drain(service: "TelegramService", timeout: float = 10.0) -> None:
     A message deferred forever keeps it busy, so such a test arranges for
     request_stop() to be reached.
     """
-    drain = InboxDrain([service.source])
+    drain = InboxDrain([service.source], service._state.attempts)
     drain.start()
     deadline = time.monotonic() + timeout
     try:
@@ -933,7 +933,7 @@ def test_controller_command_overtakes_an_already_active_turn(
     # a real network request inside this bounded concurrency regression.
     monkeypatch.setattr(service.api, "send_chat_action", lambda *args, **kwargs: None)
 
-    drain = InboxDrain([service.source])
+    drain = InboxDrain([service.source], service._state.attempts)
     service.start()
     drain.start()
     try:
@@ -2405,7 +2405,7 @@ def test_busy_owner_does_not_spend_a_delivery_budget(tmp_path, monkeypatch):
     sent = []
     monkeypatch.setattr(service.api, "send_chat_action", lambda *a, **kw: None)
     monkeypatch.setattr(service.api, "send_message", lambda chat, text, **kw: sent.append(text) or 5)
-    monkeypatch.setattr(inbox_module, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(attempts_module, "backoff", lambda _: 0.01)
     service._ingest_update(_update(90))
     _drain(service)
     assert len(calls) == 6

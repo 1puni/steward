@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -20,7 +19,7 @@ from steward_harness.runtime.contracts import (
     NativeStorageDeferred, RuntimeInput, RuntimeExecutionError,
 )
 from steward_harness.world.orientation import repository_orientation, world_orientation
-from steward_harness.world.turn_checkpoint import WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending, WorldContentConflict
+from steward_harness.world.turn_checkpoint import WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending
 from steward_harness.lease import Busy, Lease
 from steward_harness.state import (
     Conversation,
@@ -456,14 +455,6 @@ class ConversationService:
         if self._state.prepared_turn(event_id) is not None:
             self.accept_prepared(event_id)
 
-    def recover_completions(self) -> None:
-        """Startup recovery uses retained output, never repeats native cognition."""
-        for row in self._state.claimed_turns():
-            try:
-                self.recover_completion(ConversationId(row["conversation_id"]))
-            except (WorldUpdatePending, WorldContentConflict, Busy, ConversationBusy) as error:
-                logging.getLogger(__name__).warning("completed turn retained for recovery: %s", error)
-
     def deliver_task_result(
         self, conversation_id: ConversationId, *, send: Callable[[str, str], None],
     ) -> str | None:
@@ -473,7 +464,6 @@ class ConversationService:
             return None
         if receipt["reply"]:
             send(receipt["reply"], receipt["source_key"])
-        receipt.pop("delivery_error", None)
         receipt["done"] = True
         self._state.save_result_receipt(receipt)
         return receipt["reply"]

@@ -14,6 +14,7 @@ from steward_harness.repository_reconciler import RepositoryReconciler
 from task_tool_fixtures import TaskCognition as Cognition
 from steward_harness.config.schema import CommandSpec, RepositoryConfig, UntrustedExecutionConfig
 from steward_harness.git_transport import ControllerGitTransport
+from steward_harness.attempts import Attempt
 from steward_harness.kernel import Dispatch, StewardKernel, repository_lease
 from steward_harness.landing import merger as merger_module
 from steward_harness.lease import Busy
@@ -64,7 +65,7 @@ def build(tmp_path, adapter, *, gates=(), workers=4, state=None):
     )
     kernel = StewardKernel(
         state, ambient, tasks,
-        dispatch=Dispatch(workers),
+        dispatch=Dispatch(workers, state.attempts),
     )
     return kernel, remotes
 
@@ -322,7 +323,7 @@ kernel = StewardKernel(
     state,
     SimpleNamespace(repositories={"app": None}, publish_one=publish_one),
     SimpleNamespace(),
-    dispatch=Dispatch(1),
+    dispatch=Dispatch(1, state.attempts),
 )
 (directory / f"ready-{tag}").touch()
 deadline = time.monotonic() + 60
@@ -371,8 +372,8 @@ def test_only_one_process_advances_a_repository_at_once(tmp_path: Path) -> None:
     assert advanced[0].read_text() == "app"
 
 
-def test_dispatch_observation_distinguishes_world_queue_from_running_work():
-    dispatch = Dispatch(1)
+def test_dispatch_observation_distinguishes_world_queue_from_running_work(tmp_path):
+    dispatch = Dispatch(1, StateDatabase(tmp_path / "state.db").attempts)
     occupied, release, world_started, finish = (threading.Event() for _ in range(4))
 
     def busy():
@@ -384,10 +385,10 @@ def test_dispatch_observation_distinguishes_world_queue_from_running_work():
         assert finish.wait(5)
 
     try:
-        dispatch.submit(('task', 'fixture'), busy)
+        dispatch.submit(Attempt('task:fixture'), busy)
         assert occupied.wait(5)
         for _ in range(20):
-            dispatch.submit(('rhythm', 'world'), world)
+            dispatch.submit(Attempt('rhythm:world'), world)
         assert dispatch.observation() == {'running': 1, 'queued': 1, 'world': 'queued'}
         release.set()
         assert world_started.wait(5)
@@ -398,3 +399,28 @@ def test_dispatch_observation_distinguishes_world_queue_from_running_work():
         dispatch.stop()
     dispatch.reap()
     assert dispatch.observation() == {'running': 0, 'queued': 0, 'world': 'idle'}
+
+
+def test_faulted_owner_is_held_after_restart_and_changed_input_runs(tmp_path):
+    state = StateDatabase(tmp_path / "attempts.db")
+    attempt = Attempt("worker", "first input")
+    def fail():
+        raise ValueError("broken invariant")
+    first = Dispatch(1, state.attempts)
+    try:
+        first.submit(attempt, fail)
+        first._inflight[attempt.owner][1].exception()
+        with pytest.raises(ValueError, match="broken invariant"):
+            first.reap()
+    finally:
+        first.stop()
+    restarted = Dispatch(1, StateDatabase(state.path).attempts)
+    ran = []
+    try:
+        restarted.submit(attempt, lambda: ran.append("repeated"))
+        restarted.submit(Attempt("worker", "new input"), lambda: ran.append("changed"))
+        restarted._inflight["worker"][1].result()
+        restarted.reap()
+    finally:
+        restarted.stop()
+    assert ran == ["changed"] and state.attempts.last("worker") is None

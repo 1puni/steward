@@ -55,6 +55,11 @@ class TelegramAPIError(RuntimeError):
             and self.status_code != 429
         )
 
+    @property
+    def unreachable(self) -> bool:
+        """Telegram did not answer no; see `attempts.unreachable`."""
+        return not self.is_permanent_rejection
+
 
 #: Telegram never asks for more than a few minutes; a larger number is a bug
 #: or a hostile response, and blocking a worker on it is worse than retrying.

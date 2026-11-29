@@ -54,6 +54,10 @@ _BUILTIN_COMMANDS: Mapping[str, tuple[CommandArgumentMode, str]] = {
         # controller configuration, not through a command.
         "Inspect scheduled cognition: list, run <name>, or pause/resume <name>.",
     ),
+    "retry": (
+        CommandArgumentMode.OPTIONAL_TOKEN,
+        "Attempt a held owner again; /status lists what is held and why.",
+    ),
     "clear": (
         CommandArgumentMode.NONE,
         "Forget this topic's conversation; the next message starts fresh. Other topics and tasks are unchanged.",
@@ -83,7 +87,7 @@ BUILTIN_COMMAND_DESCRIPTIONS: Mapping[str, str] = {
 # execution. Git, rhythm host-wake updates, and product adapters may block on
 # external work and remain on the ordinary executor path.
 CONTROL_COMMANDS = frozenset({
-    "status", "tasks", "task", "pause", "resume", "model", "model_family", "clear", "cancel",
+    "status", "tasks", "task", "pause", "resume", "model", "model_family", "clear", "cancel", "retry",
 })
 
 

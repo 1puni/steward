@@ -11,6 +11,7 @@ import time
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from steward_harness.attempts import Attempt, Held, unreachable
 from steward_harness.procedures import resolve_input
 from steward_harness.git_transport import GitTransportError
 from steward_harness.git import redact_command_output
@@ -35,13 +36,10 @@ SATISFIED_REOBSERVE_SECONDS = 60.0
 # Only these statuses are outcomes: live at the desired revision, or not
 # getting there.
 FAILED = frozenset({"failed", "blocked", "failed-evidence"})
-# A failure is an outcome only once it has stood this long. The controller's
-# own shutdown drain makes every observe fail for a pass or two, and a target
-# that recovers before anyone could act has nothing to report. The clock
-# starts at the first failure since the target was last satisfied at this
-# revision, so flapping between failure and busy still accumulates. Five
-# minutes: long enough to span a restart, short against a real outage.
-FAILURE_PERSISTS_SECONDS = 300.0
+
+
+class _PendingApply(TimeoutError):
+    """The driver accepted the apply, but has yet to show the desired revision."""
 
 
 class Observation(BaseModel):
@@ -61,10 +59,6 @@ class Targets:
         # memory: a controller restart re-observes once, which is the correct
         # answer to "did anything change while I was not running".
         self._satisfied: dict[str, tuple[str, float]] = {}
-        # name -> (revision, monotonic time of the first failure since it was
-        # last satisfied there). In memory for the same reason: a restart is a
-        # fresh look, and a failure that outlives it is still told.
-        self._failing: dict[str, tuple[str | None, float]] = {}
 
     def call(self, name, operation, repository, revision):
         target = self.config.targets[name]
@@ -127,21 +121,14 @@ class Targets:
             return True
         return revision != seen[0]
 
-    def _outcome(self, name, status):
-        """What this observation means to a person, or None when it is progress."""
-        if status == "satisfied":
-            return "satisfied"
-        failing = self._failing.get(name)
-        if status in FAILED and failing and time.monotonic() - failing[1] >= FAILURE_PERSISTS_SECONDS:
-            return "failed"
-        return None
-
     def _retain_result(self, name, message, repository, revision, observed, status):
         # Only the exact published outcome supplies a task recipient. A push
         # without an owning task still owes the operator its outcome.
-        outcome = self._outcome(name, status)
-        if outcome is None:
+        if status != "satisfied" and status not in FAILED:
             return
+        if self.state.attempts.stopping.is_set():
+            return
+        outcome = "satisfied" if status == "satisfied" else "failed"
         receipts =[json.loads(path.read_text()) for path in
                     self.state.result_receipt_path("").parent.glob("*.json")]
         owners = []
@@ -205,11 +192,9 @@ class Targets:
         def report(status, message):
             if status == "satisfied":
                 self._satisfied[name] = (revision, time.monotonic())
-                self._failing.pop(name, None)
+                self.state.attempts.settle(Attempt(f"target-apply:{name}"), "moved")
             elif status != "unchanged":
                 self._satisfied.pop(name, None)
-            if status in FAILED and (name not in self._failing or self._failing[name][0] != revision):
-                self._failing[name] = (revision, time.monotonic())
             return message, repository, revision, observed, status
         try:
             repository, revision, base = resolve_input(target.ref, self.transports)
@@ -233,12 +218,24 @@ class Targets:
                 return report("satisfied", f"{name}: satisfied at {revision}")
             if resolve_input(target.ref, self.transports)[1] != revision:
                 return report("ref-moved", f"{name}: desired ref moved; evidence must be re-evaluated")
-            self.call(name, "apply", repository, revision)
-            observed = self.call(name, "observe", repository, revision)
-            if observed.blocked:
-                return report("blocked", f"{name}: blocked at {revision}; {observed.details}")
-            if observed.ready and observed.revision == revision:
-                return report("satisfied", f"{name}: satisfied at {revision}")
-            return report("pending", f"{name}: not yet observed at {revision}; {observed.details}")
+            # One apply per revision. A driver that refuses it is held until
+            # the ref moves; one that took it without yet getting there is
+            # applied again only after a growing wait, not on every pass.
+            applying = Attempt(f"target-apply:{name}", revision)
+            try:
+                with self.state.attempts.attempting(applying, report_hold=False):
+                    self.call(name, "apply", repository, revision)
+                    observed = self.call(name, "observe", repository, revision)
+                    if observed.blocked:
+                        raise RuntimeError(f"blocked at {revision}; {observed.details}")
+                    if not observed.ready or observed.revision != revision:
+                        raise _PendingApply(f"not yet observed at {revision}; {observed.details}")
+            except _PendingApply as pending:
+                return report("pending", f"{name}: {pending}")
+            except Held as held:
+                return report("failed" if held.refused else "pending",
+                              f"{name}: not applied again at {revision}; {held}")
+            return report("satisfied", f"{name}: satisfied at {revision}")
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, GitTransportError) as error:
-            return report("failed", f"{name}: failed: {type(error).__name__}: {redact_command_output(str(error))}")
+            status = "pending" if unreachable(error) else "failed"
+            return report(status, f"{name}: {type(error).__name__}: {redact_command_output(str(error))}")

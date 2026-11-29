@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from steward_harness.conversations import ConversationService
+from steward_harness.attempts import Attempt
 from steward_harness.state import ConversationId, StateDatabase, TaskId, TaskSpec
 from steward_harness.task_calls import TaskCalls
 from test_conversations import _reply, _service, _turn
@@ -400,7 +401,7 @@ def test_notifications_are_independent_calls_and_final_reply_is_not_a_send(tmp_p
 
 @pytest.mark.parametrize('outcome, status', [
     ({}, 'queued'),
-    ({'delivery_error': 'Telegram transport unavailable'}, 'deferred'),
+    ({}, 'deferred'),
     ({'done': True}, 'delivered'),
     ({'done': True, 'rejected': 'topic closed'}, 'rejected'),
 ])
@@ -413,6 +414,8 @@ def test_notify_replay_reports_where_the_queued_message_stands(tmp_path, outcome
     first = calls(dict(operation='notify', key='book', text='Book closed'))
     assert first['status'] == 'queued'
     state.save_result_receipt(state.result_receipt(first['receipt']) | outcome)
+    if status == 'deferred':
+        state.attempts.settle(Attempt('deliver:telegram:owner'), 'unreachable', 'Telegram timed out')
     replay = calls(dict(operation='notify', key='book', text='Book closed'))
     assert (replay['replayed'], replay['status']) == (True, status)
 
@@ -498,17 +501,17 @@ def test_task_reads_do_not_block_provider_binding(tmp_path, monkeypatch, operati
     request = {'operation': operation}
     if operation == 'show':
         request['task_id'] = receipt['task_id']
-    dispatch = Dispatch(1)
+    dispatch = Dispatch(1, state.attempts)
     with ThreadPoolExecutor(1) as pool:
         reading = pool.submit(calls, request)
         try:
             assert entered.wait(5)
             started = monotonic()
-            dispatch.submit('bind', lambda: state.bind_conversation_provider(
+            dispatch.submit(Attempt('bind'), lambda: state.bind_conversation_provider(
                 other.conversation_id, 'codex', 'independent-session',
                 expected_generation=other.generation))
             # Wait for the worker, then exercise the daemon's fault boundary.
-            job = dispatch._inflight['bind']
+            _, job = dispatch._inflight['bind']
             assert wait([job], timeout=7).done
             elapsed = monotonic() - started
             print(f'{operation}: provider bind worker finished after {elapsed:.3f}s with Git blocked')

@@ -8,14 +8,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from steward_harness.attempts import Held
 from steward_harness.config.schema import UntrustedExecutionConfig, WorldConfig
 from steward_harness.git_reconcile import ResolverTurn
-from steward_harness.git_transport import ControllerGitTransport
+from steward_harness.git_transport import ControllerGitTransport, GitTransportError
 from steward_harness.lease import Lease
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.state import StateDatabase
 from steward_harness.world.git_world import GitWorld
-from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldTurnCheckpoint
+from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldPathsUncommitted, WorldTurnCheckpoint
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -111,6 +112,87 @@ def test_an_unresolved_conflict_leaves_world_and_remote_untouched(setup) -> None
     assert not list((tmp_path / "world-turns").glob("integration-*"))
 
 
+def test_remote_change_releases_a_held_merge_without_repeating_the_resolver(setup) -> None:
+    tmp_path, remote, world, other = setup
+    _commit(world, "shared.md", "one\nGG\nthree\n")
+    _commit(other, "shared.md", "one\nMAC\nthree\n")
+    _git("push", "-q", "origin", "main", cwd=other)
+    turns = []
+    checkpoint = _checkpoint(tmp_path, world, remote, turns.append)
+
+    with pytest.raises(WorldContentConflict):
+        checkpoint.converge()
+    with pytest.raises(Held):
+        _checkpoint(tmp_path, world, remote, turns.append).converge()
+    assert len(turns) == 1
+
+    _commit(other, "shared.md", "one\nGG\nthree\n")
+    _git("push", "-q", "origin", "main", cwd=other)
+    assert checkpoint.converge() == _remote_main(remote)
+    assert len(turns) == 1
+    assert checkpoint.state.attempts.held() == []
+
+
+def test_cleaning_a_dirty_path_releases_held_fast_forward(setup) -> None:
+    tmp_path, remote, world, other = setup
+    _commit(other, "shared.md", "from remote\n")
+    _git("push", "-q", "origin", "main", cwd=other)
+    (world / "shared.md").write_text("keep me\n")
+    checkpoint = _checkpoint(tmp_path, world, remote)
+    with pytest.raises(WorldPathsUncommitted):
+        checkpoint.converge()
+    with pytest.raises(Held):
+        checkpoint.converge()
+    assert (world / "shared.md").read_text() == "keep me\n"
+
+    _git("restore", "shared.md", cwd=world)
+    assert checkpoint.converge() is None
+    assert (world / "shared.md").read_text() == "from remote\n"
+    assert checkpoint.state.attempts.held() == []
+
+
+@pytest.mark.parametrize(("dirty", "incoming"), [
+    ("nested/file", "nested/file"),
+    ("nested", "nested/file"),
+    ("nested/file", "nested"),
+])
+def test_cleaning_an_untracked_file_releases_a_diverged_world(setup, dirty, incoming) -> None:
+    tmp_path, remote, world, other = setup
+    _commit(world, "ours.md", "local work\n")
+    (other / incoming).parent.mkdir(exist_ok=True)
+    _commit(other, incoming, "remote work\n")
+    _git("push", "-q", "origin", "main", cwd=other)
+    obstruction = world / dirty
+    obstruction.parent.mkdir(exist_ok=True)
+    obstruction.write_text("untracked work\n")
+    checkpoint = _checkpoint(tmp_path, world, remote)
+    with pytest.raises(WorldPathsUncommitted):
+        checkpoint.converge()
+    with pytest.raises(Held):
+        checkpoint.converge()
+    assert obstruction.read_text() == "untracked work\n"
+    obstruction.unlink()
+    assert checkpoint.converge() == _remote_main(remote)
+    assert (world / incoming).read_text() == "remote work\n"
+
+
+def test_cleaning_the_source_of_a_rename_releases_a_held_world(setup) -> None:
+    tmp_path, remote, world, other = setup
+    _commit(world, "ours.md", "local work\n")
+    _git("mv", "shared.md", "renamed.md", cwd=other)
+    _git("commit", "-qm", "rename shared", cwd=other)
+    _git("push", "-q", "origin", "main", cwd=other)
+    (world / "shared.md").write_text("uncommitted work\n")
+    checkpoint = _checkpoint(tmp_path, world, remote)
+    with pytest.raises(WorldPathsUncommitted):
+        checkpoint.converge()
+    with pytest.raises(Held):
+        checkpoint.converge()
+    _git("restore", "shared.md", cwd=world)
+    assert checkpoint.converge() == _remote_main(remote)
+    assert (world / "renamed.md").is_file()
+
+
 def test_a_resolved_conflict_is_published(setup) -> None:
     tmp_path, remote, world, other = setup
     _commit(other, "shared.md", "one\nMAC\nthree\n")
@@ -127,6 +209,23 @@ def test_a_resolved_conflict_is_published(setup) -> None:
     assert [turn.conflicted_files for turn in turns] == [("shared.md",)]
     assert _remote_main(remote) == published
     assert (world / "shared.md").read_text() == "one\nGG\nMAC\nthree\n"
+
+
+def test_push_with_no_ref_status_backs_off_instead_of_holding_the_revision(setup, monkeypatch) -> None:
+    tmp_path, remote, world, _other = setup
+    _commit(world, "turn.md", "GG wrote this\n")
+    checkpoint = _checkpoint(tmp_path, world, remote)
+    original_run = checkpoint.transport._run_result
+
+    def lose_push(*args, **options):
+        if args[0] == "push" and "--porcelain" in args:
+            return subprocess.CompletedProcess(args, 128, "", "connection lost")
+        return original_run(*args, **options)
+
+    monkeypatch.setattr(checkpoint.transport, "_run_result", lose_push)
+    with pytest.raises(GitTransportError, match="no ref status"):
+        checkpoint.converge()
+    assert checkpoint.state.attempts.last("world:publish").outcome == "unreachable"
 
 
 def test_nothing_new_on_either_side_publishes_nothing(setup) -> None:

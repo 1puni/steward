@@ -183,7 +183,8 @@ def test_startup_recovers_completed_output_without_provider(tmp_path, monkeypatc
     with pytest.raises(Crash):
         run(service)
     reopened, restored, replay, _ = runtime(tmp_path, cognition)
-    StewardDaemon._recover_turns(reopened, replay, restored)
+    for attempt, work in StewardDaemon._recover_turns(reopened, replay):
+        assert work() is None
     assert len(reopened.tasks.all()) == 1
     assert cognition.calls == 1
     assert _task_id(run(replay)) == reopened.tasks.all()[0].task_id
@@ -220,7 +221,8 @@ def test_unretained_output_keeps_owner_fenced_across_restart(tmp_path, monkeypat
         run(service, "second")
     reopened, restored, replay, _ = runtime(tmp_path, cognition)
     # One uncertain owner must not stop the controller serving others.
-    StewardDaemon._recover_turns(reopened, replay, restored)
+    for attempt, work in StewardDaemon._recover_turns(reopened, replay):
+        assert work() is None
     reopened.interrupt_abandoned_turns()
     with pytest.raises(ConversationBusy, match="inspect its native records"):
         run(replay, "second")
@@ -397,7 +399,7 @@ def test_restart_retains_edits_and_admits_once(tmp_path, monkeypatch, boundary):
     assert prepared is not None
     # Strip transient copies and run GC; the owner's retained workspace and the
     # world branch are what recovery needs.
-    checkpoint.startup_cleanup()
+    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
     subprocess.run(
         ["git", "reflog", "expire", "--expire=now", "--all"],
         cwd=checkpoint.world.root,
@@ -456,7 +458,7 @@ def test_interrupted_native_records_survive_turn_cleanup_and_restart(tmp_path):
     assert not (checkpoint.world.root / "decision.md").exists()
 
     reopened, recovered, replay, _ = runtime(tmp_path, cognition)
-    recovered.startup_cleanup()
+    recovered.cleanup_integrations(recovered.integration_scratch())
     assert (retained[0] / "artefacts/codex/sessions/rollout-session.jsonl").read_text() == original
     assert (retained[0] / "decision.md").is_file()
     with pytest.raises(RuntimeError, match="inspect its recorded history"):
@@ -496,7 +498,7 @@ def test_startup_reclaims_only_integration_scratch(tmp_path):
             cwd=checkpoint.world.root, check=True, capture_output=True,
         )
         (path / "partial.md").write_text("only copy of partial work")
-    checkpoint.startup_cleanup()
+    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
     assert not (checkpoint.worktrees_root / names[-1]).exists()
     for name in names[:-1]:
         assert (checkpoint.worktrees_root / name / "partial.md").read_text() == "only copy of partial work"
@@ -820,7 +822,7 @@ def test_completed_turn_does_not_acquire_world_for_obsolete_cleanup(tmp_path, mo
     state, checkpoint, service, cognition = runtime(tmp_path)
     def busy(**_kwargs):
         raise Busy("peer now owns the world")
-    monkeypatch.setattr(checkpoint, "startup_cleanup", busy)
+    monkeypatch.setattr(checkpoint, "integration_scratch", busy)
     accepted = run(service)
     assert state.prepared_turn(str(accepted.turn_id))["state"] == "completed"
     assert cognition.calls == 1
@@ -850,7 +852,7 @@ def test_conversation_retains_accepted_content_and_ignored_environment(tmp_path)
     assert paths[0].is_dir()
     assert (checkpoint.world.root / "allmanningen-qr-50x50mm.svg").is_file()
     _, restarted, inbound, _ = runtime(tmp_path, cognition)
-    restarted.startup_cleanup()
+    restarted.cleanup_integrations(restarted.integration_scratch())
     run(inbound, "revise-svg")
     assert (checkpoint.world.root / "allmanningen-qr-50x50mm.svg").read_text() == "<svg>revised</svg>"
     assert not (checkpoint.world.root / ".venv").exists()
@@ -876,7 +878,7 @@ def test_new_message_resumes_interrupted_workspace_without_losing_partial_work(t
 
     cognition.before_return = resume
     _, restarted, inbound, _ = runtime(tmp_path, cognition)
-    restarted.startup_cleanup()
+    restarted.cleanup_integrations(restarted.integration_scratch())
     run(inbound, "continue")
     assert (checkpoint.world.root / "partial.svg").read_text() == "finished"
 
@@ -1012,16 +1014,16 @@ def test_a_turn_startup_cannot_apply_is_reported_and_startup_continues(tmp_path,
 
     def full_disk(_turn_id):
         raise RuntimeError("git worktree add failed: No space left on device")
-    alerts = []
     with monkeypatch.context() as patch:
         patch.setattr(replay, "accept_prepared", full_disk)
         # A controller that died here could neither reclaim the space nor say so.
-        StewardDaemon._recover_turns(reopened, replay, restored,
-                                     lambda key, text: alerts.append((key, text)))
-    assert [key for key, _ in alerts] == ["turn-recovery"]
-    assert pending[0] in alerts[0][1] and "No space left on device" in alerts[0][1]
+        [(attempt, work)] = StewardDaemon._recover_turns(reopened, replay)
+        outcome, detail = work()
+        assert outcome == "refused" and "No space left on device" in detail
+        assert pending[0] in attempt.owner
     assert [row["turn_id"] for row in reopened.pending_turns()] == pending
 
-    StewardDaemon._recover_turns(reopened, replay, restored)
+    for attempt, work in StewardDaemon._recover_turns(reopened, replay):
+        assert work() is None
     assert reopened.pending_turns() == []
     assert cognition.calls == 1

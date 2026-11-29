@@ -11,6 +11,7 @@ import pytest
 
 from steward_harness.config.schema import StewardConfig
 from steward_harness.daemon import StewardDaemon
+from state_fixtures import reports
 from steward_harness.lease import Busy
 from steward_harness.procedures import Procedures
 from steward_harness.cognition import NO_PROVIDER_PREFIX
@@ -187,16 +188,13 @@ def test_a_hold_needing_the_operator_alerts_after_a_self_retrying_one(tmp_path):
             raise RuntimeExecutionError("provider failed")
 
     config, state, checkpoint, service, cognition, _ = _rhythm(tmp_path, RefusedThenFailing())
-    daemon = StewardDaemon(config, tmp_path / "steward.yaml")
-    sent = []
-    daemon._notify_topic = lambda topic, text: sent.append(text)
-    procedures = Procedures(config, state, {}, world=checkpoint.world, alert=daemon._alert)
+    procedures = Procedures(config, state, {}, world=checkpoint.world)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     later = time.time() + Procedures.HELD_RETRY_SECONDS + 1
     assert procedures.continue_unreached_world_rhythms(now=later) == ["rhythm:sleep:20"]
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     assert cognition.calls == 2
-    [refused, failed] = sent
+    [refused, failed] = reports(state)
     assert "retried every thirty minutes" in refused
     assert "provider failed" in failed and "Once the cause is fixed" in failed
     # The second hold ran native work, so nothing continues it but the operator.
@@ -430,12 +428,13 @@ def test_pass_runs_the_rhythm_and_delivers_its_reply_to_the_owner_topic(tmp_path
                                  reap=lambda: None),
         owners=lambda: (), tasks=SimpleNamespace(flush_inputs=lambda: None),
     )
+    daemon._result_dispatch = kernel.dispatch
     step = daemon._pass(state, service, kernel, SimpleNamespace(), None)
     for _ in range(3):
         queued.clear()
         step()
         for key, work in queued:
-            if key[0] in {"rhythm", "rhythms", "result"}:
+            if key.owner in {"rhythm:world", "rhythms"} or key.owner.startswith("deliver:"):
                 work()
     assert cognition.calls == 1
     assert state.tasks.all() == []
@@ -458,7 +457,7 @@ def test_paused_controller_does_not_start_a_world_rhythm(tmp_path):
     )
     state.set_paused(True)
     daemon._pass(state, service, kernel, SimpleNamespace(), None)()
-    assert not [key for key, _ in queued if key[0] in {"rhythm", "rhythms"}]
+    assert not [key for key, _ in queued if key.owner in {"rhythm:world", "rhythms"}]
 
 
 def test_a_paused_world_rhythm_admits_nothing_until_resumed(tmp_path):
@@ -536,8 +535,8 @@ def test_the_pass_starts_one_world_rhythm_at_a_time_in_configured_order(tmp_path
     for _ in range(4):
         queued.clear()
         step()
-        world = [work for key, work in queued if key[0] == "rhythm"]
-        assert [key for key, _ in queued if key[0] == "rhythm"] == ([("rhythm", "world")] if world else [])
+        world = [work for key, work in queued if key.owner == "rhythm:world"]
+        assert len(world) <= 1
         for work in world:
             work()
     assert ran == ["sleep", "rem", "staging"]
@@ -882,7 +881,7 @@ def test_queued_world_work_rechecks_bucket_and_pause_at_execution(tmp_path, monk
     monkeypatch.setattr('steward_harness.procedures.time.time', lambda: clock[0])
     step = daemon._pass(state, service, kernel, SimpleNamespace(), None)
     step()
-    work, = [work for key, work in queued if key == ('rhythm', 'world')]
+    work, = [work for key, work in queued if key.owner == 'rhythm:world']
     clock[0] += DAY
     work()
     assert state.turn_for_source(ConversationId('rhythm:sleep'), 'rhythm:sleep:20') is None
@@ -1174,8 +1173,8 @@ def test_a_rhythm_its_world_refuses_yields_to_the_next_and_then_alerts(tmp_path,
     later = datetime.fromisoformat(prior.started_at).timestamp() + 2 * 3600
     monkeypatch.setattr("steward_harness.procedures.time.time", lambda: later)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
-    [(key, text)] = alerts
-    assert key == "rhythm-deferred:sleep" and "staging.md" in text
+    [hold] = state.attempts.held()
+    assert hold.owner.startswith("apply:") and "staging.md" in hold.detail
 
     (checkpoint.world.root / "staging.md").unlink()
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
@@ -1288,7 +1287,9 @@ def test_continuation_replays_prior_notification_receipt_through_native_tool(tmp
     config, state, checkpoint, service, cognition, procedures = _rhythm(
         tmp_path, EditingCognition(notify_then_interrupt))
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
-    assert len(state.pending_result_receipts()) == 1
+    assert len([r for r in state.pending_result_receipts() if r["owner"]]) == 1
+    # The hold itself is one more receipt, for the operator route.
+    assert len(reports(state)) == 1
     assert not notices[0]["replayed"]
     procedures.continue_world_rhythm("sleep", now=NOW + DAY)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
@@ -1296,7 +1297,7 @@ def test_continuation_replays_prior_notification_receipt_through_native_tool(tmp
     assert notices[1]["replayed"]
     assert notices[1]["receipt"] == notices[0]["receipt"]
     assert notices[1]["owner"] == "telegram:3"
-    assert len(state.pending_result_receipts()) == 1
+    assert len([r for r in state.pending_result_receipts() if r["owner"]]) == 1
     assert state.result_receipt("rhythm:sleep:20")["done"]
     assert state.tasks.all() == []
 
