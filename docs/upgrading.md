@@ -40,9 +40,11 @@ remote ancestry and live locks together. SQL alone cannot tell you whether work
 is done. Do not flatten a task's questions, pending notes, retained branch or
 provider lineage into a guessed terminal status.
 
-Find prepared world updates, possibly-pushed publications, pending operator
-replies and unfinished result assessments. These are obligations someone is
-still owed.
+Find prepared world updates, possibly-pushed publications, and pending operator
+or result replies. A result receipt retained by a release with automatic result
+assessment has no frozen message yet. The controller freezes it at startup by
+that release's rule, including silent rhythm completions, so no separate step is
+needed.
 
 Inspection must really be read-only. `git status` rewrites the index; use
 `--no-optional-locks` and plumbing, and pass `-c safe.directory=` on the command
