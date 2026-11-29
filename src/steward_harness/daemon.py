@@ -1153,10 +1153,13 @@ class StewardDaemon:
         def accept(event_id):
             try:
                 conversations.accept_prepared(event_id)
-            except (WorldContentConflict, WorldUpdatePending):
-                # The inner application observes both heads and blocking edits.
-                # Let it inspect those inputs on the next pass.
-                return
+            except OPERATIONAL:
+                # A failure recorded by apply has its own input, including
+                # blocking edits. An outer hold on the release would hide a
+                # change to that input. Failures before application belong to
+                # the recovery worker itself.
+                if state.attempts.last(f"apply:{event_id}") is None:
+                    raise
         for row in state.pending_turns():
             event_id = row["turn_id"]
             yield Attempt(f"recover:{event_id}"), attempted(lambda key=event_id: accept(key))

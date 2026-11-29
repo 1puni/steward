@@ -399,3 +399,28 @@ def test_dispatch_observation_distinguishes_world_queue_from_running_work(tmp_pa
         dispatch.stop()
     dispatch.reap()
     assert dispatch.observation() == {'running': 0, 'queued': 0, 'world': 'idle'}
+
+
+def test_faulted_owner_is_held_after_restart_and_changed_input_runs(tmp_path):
+    state = StateDatabase(tmp_path / "attempts.db")
+    attempt = Attempt("worker", "first input")
+    def fail():
+        raise ValueError("broken invariant")
+    first = Dispatch(1, state.attempts)
+    try:
+        first.submit(attempt, fail)
+        first._inflight[attempt.owner][1].exception()
+        with pytest.raises(ValueError, match="broken invariant"):
+            first.reap()
+    finally:
+        first.stop()
+    restarted = Dispatch(1, StateDatabase(state.path).attempts)
+    ran = []
+    try:
+        restarted.submit(attempt, lambda: ran.append("repeated"))
+        restarted.submit(Attempt("worker", "new input"), lambda: ran.append("changed"))
+        restarted._inflight["worker"][1].result()
+        restarted.reap()
+    finally:
+        restarted.stop()
+    assert ran == ["changed"] and state.attempts.last("worker") is None
