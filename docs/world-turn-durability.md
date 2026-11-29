@@ -171,7 +171,7 @@ checkout of a large world takes longer than a release's health deadline allows.
 A checkout exists whole or not at all. One that cannot be finished is removed
 and its turn waits: left in place, its index lists a world its files lack, and
 the owner resuming there would commit the difference as deletions. A retained
-turn that startup cannot apply is reported to the operator and stays retained;
+turn that recovery cannot apply is reported to the operator and stays retained;
 the controller keeps running, since it is what reclaims the space.
 Under the world lease, a SQL write transaction prevents new turn admission while
 eligibility and removal are checked. Pending prepared turns or completion receipts
@@ -197,7 +197,7 @@ replay reclaims the same turn identity, including after restart. Other interrupt
 executions remain non-replayable without inspecting their retained work. Accepted
 turns do not reacquire the world lease for workspace sweeping: owner workspaces
 persist until eligible for background retention, application owns its integration
-cleanup, and orphan sweeping is startup work. Unrelated cleanup contention
+cleanup, and the first maintenance pass removes the orphan scratch seen at startup. Unrelated cleanup contention
 therefore cannot replace a valid reply.
 
 [World checkpoint tests](../tests/test_world_turn_checkpoint.py) and

@@ -608,15 +608,6 @@ class StewardDaemon:
         state.tasks.default_provider = self.config.provider.default_family
         state.tasks.default_profile = self.config.provider.default_profile
         alert = state.attempts.report
-        try:
-            state.tasks.sync()
-        except (RuntimeError, ValueError, OSError) as error:
-            # Ten days of November 2026: one branch the remote refused made
-            # this line fatal, and the service restarted into it 12,000 times
-            # with nothing polling Telegram. Local decisions are intact and
-            # publication retries each pass. No transport exists yet, so the
-            # pass's own sync is what alerts the operator.
-            log.warning("task store sync failed at startup: %s", deferral_cause(error))
         transports = {
             name: controller_transport(self.config, name)
             for name in self.config.repositories
@@ -716,7 +707,6 @@ class StewardDaemon:
 
             notify=self._notify,
         )
-        self._recover_turns(state, conversations, checkpoint, alert)
 
         commands = KernelCommands(
             self.config,
@@ -744,7 +734,6 @@ class StewardDaemon:
         state.interrupt_abandoned_turns()
         if frozen := state.freeze_result_replies():
             log.info("froze the reply of %d result receipts retained by an earlier release", frozen)
-        tasks.reconcile_worktrees()
         desk_events = EventLog(self.config.desk.events_file) if self.config.desk else None
         if desk is not None and desk_events is not None:
             recovered = desk.inbox.recover()
@@ -759,6 +748,11 @@ class StewardDaemon:
                 observation_max_age=max(60, self.config.controller.poll_seconds * 3),
             )
             self._health.start()
+        # Capture existing scratch before ingress can create an integration.
+        # Removal and Git maintenance run with ordinary workers after health binds.
+        abandoned = checkpoint.integration_scratch() if checkpoint else ()
+        step = self._pass(state, conversations, kernel, incidents, desk_events, checkpoint,
+                          abandoned=abandoned)
         self._start_telegram(state, conversations, commands, checkpoint.transport if checkpoint else None)
         sources = [source for source in (
             self._telegram.source if self._telegram is not None else None, desk,
@@ -766,7 +760,7 @@ class StewardDaemon:
         if sources:
             self._inbox = InboxDrain(sources, state.attempts)
             self._inbox.start()
-        return self._pass(state, conversations, kernel, incidents, desk_events, checkpoint)
+        return step
 
     def _board(self, state: StateDatabase) -> TaskWeb | None:
         """The read-only task board, when there is a bot to sign its readers in.
@@ -843,6 +837,7 @@ class StewardDaemon:
         incidents: IncidentProbeLoop,
         desk_events: EventLog | None,
         checkpoint: WorldTurnCheckpoint | None = None,
+        *, abandoned: tuple[Path, ...] = (),
     ) -> Callable[[], None]:
         """Build the one pass over every owner this daemon is responsible for.
 
@@ -1077,15 +1072,22 @@ class StewardDaemon:
                     yield (Attempt(f"repository-reader:{name}"),
                            attempted(lambda n=name, t=transport, d=due: refresh_reader(n, t, d)))
 
-        lanes = (kernel.owners, probes, rhythm, targets, world_remote, repository_notices)
+        lanes = (lambda: self._recover_turns(state, conversations),
+                 kernel.owners, probes, rhythm, targets, world_remote, repository_notices)
 
         next_retention = 0.0
+        reports_restored = False
 
         def reclaim_sessions() -> None:
             if checkpoint is not None:
                 prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
 
         def retain_workspaces() -> None:
+            nonlocal abandoned
+            if checkpoint is not None:
+                checkpoint.cleanup_integrations(abandoned)
+                abandoned = ()
+            kernel.tasks.reconcile_worktrees()
             prune_tasks(kernel.tasks)
             reclaim_sessions()
             retire_native_homes(
@@ -1101,7 +1103,10 @@ class StewardDaemon:
             )
 
         def step() -> None:
-            nonlocal next_retention
+            nonlocal next_retention, reports_restored
+            if not reports_restored:
+                state.attempts.flush_reports()
+                reports_restored = True
             if time.monotonic() >= next_retention:
                 dispatch.submit(Attempt("workspace-retention"), retain_workspaces)
                 next_retention = time.monotonic() + 3600
@@ -1143,35 +1148,23 @@ class StewardDaemon:
         )
 
     @staticmethod
-    def _recover_turns(
-        state: StateDatabase,
-        conversations: ConversationService,
-        checkpoint: WorldTurnCheckpoint | None,
-        alert: Callable[..., object] = lambda *_args, **_kwargs: None,
-    ) -> None:
-        """Apply retained world effects before any new writer is started.
-
-        Recovery goes through the same boundary as ordinary acceptance. A turn
-        that cannot be applied stays retained and is the operator's to hear
-        about; it does not stop the controller that would report it.
-        """
-        for prepared in state.pending_turns():
+    def _recover_turns(state: StateDatabase, conversations: ConversationService) -> Iterator[Owner]:
+        """Replay retained output as ordinary work. The candidate guards its own resolver."""
+        def accept(event_id):
             try:
-                conversations.accept_prepared(prepared["turn_id"])
-            except (WorldContentConflict, WorldUpdatePending) as error:
-                log.warning(
-                    "world turn %s retained for recovery: %s",
-                    prepared["turn_id"],
-                    error,
-                )
-            except (RuntimeError, OSError, subprocess.TimeoutExpired,
-                    subprocess.CalledProcessError) as error:
-                log.exception("world turn %s could not be recovered", prepared["turn_id"])
-                alert("turn-recovery", f"⚠️ World turn {prepared['turn_id']} is retained but "
-                      f"could not be applied at startup: {deferral_cause(error)[:1500]}")
-        conversations.recover_completions()
-        if checkpoint is not None:
-            checkpoint.startup_cleanup()
+                conversations.accept_prepared(event_id)
+            except (WorldContentConflict, WorldUpdatePending):
+                # The inner application observes both heads and blocking edits.
+                # Let it inspect those inputs on the next pass.
+                return
+        for row in state.pending_turns():
+            event_id = row["turn_id"]
+            yield Attempt(f"recover:{event_id}"), attempted(lambda key=event_id: accept(key))
+        for row in state.claimed_turns():
+            if row["output"] is not None:
+                owner = ConversationId(row["conversation_id"])
+                yield (Attempt(f"capture:{row['turn_id']}"),
+                       attempted(lambda owner=owner: conversations.recover_completion(owner)))
 
     def _desk(self, conversations: ConversationService) -> Source | None:
         """The filesystem desk: clients queue messages in its inbox and read replies from its log."""

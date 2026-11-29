@@ -258,7 +258,8 @@ def test_a_faulting_worker_does_not_release_the_lease_over_a_live_peer(tmp_path,
     assert not owner.is_alive()
     assert errors == [failure]
     assert marker.read_text() == "peer committed before ownership release"
-    assert faulting is not slow
+    hold = StateDatabase(state.path).attempts.last(f"task:{faulting}")
+    assert hold.outcome == "refused" and "broken worker invariant" in hold.detail
     with daemon._daemon_lease():
         pass
 

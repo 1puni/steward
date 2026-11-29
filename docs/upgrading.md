@@ -4,10 +4,10 @@ An upgrade carries the steward's unfinished obligations, not just its code. An
 empty database that boots is not continuity. It is amnesia with a green light.
 
 Startup opens the current schema or creates a fresh database. Anything
-incompatible is preserved and refused. The one thing startup adds to an existing
-database is a table no earlier release wrote and whose rows carry no obligation:
-`attempts` is created if absent, within the same epoch, and a release without it
-opens the same database unharmed, so rollback needs no step. There are no automatic historical
+incompatible is preserved and refused. An existing epoch-50 database gains two empty tables, `attempts` and
+`attempt_notices`, for effect outcomes and undelivered hold notices. Existing rows
+keep their shape. Earlier epoch-50 code can open the database on rollback and
+the new code resumes the ledger on redeploy. There are no automatic historical
 migrations and no reset, because a harness that rewrites your state on startup
 is a harness that can destroy it on startup. Whoever upgrades, human or agent,
 inspects the actual instance and performs a bounded, rehearsed conversion.

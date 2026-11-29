@@ -98,16 +98,16 @@ class WorldTurnCheckpoint:
                 f"Agent could not create world-turn worktree root: {self.worktrees_root}"
             )
 
-    def startup_cleanup(self) -> None:
-        """Remove integration scratch; owner workspaces keep their local work.
+    def integration_scratch(self) -> tuple[Path, ...]:
+        """Snapshot abandoned paths before the daemon starts another integration."""
+        return tuple(path for path in self.broker.child_directories(self.worktrees_root)
+                     if path.name.startswith("integration-"))
 
-        Only startup knows there are no live peer integrations. During
-        execution, each apply() owns its own checkout cleanup.
-        """
+    def cleanup_integrations(self, abandoned: tuple[Path, ...]) -> None:
+        """Remove only scratch identified before this daemon started accepting work."""
         with self.lease:
-            for path in self.broker.child_directories(self.worktrees_root):
-                if path.name.startswith("integration-"):
-                    self._remove_worktree(path)
+            for path in abandoned:
+                self._remove_worktree(path)
             # Removal falls back to deleting the checkout when Git cannot write
             # its administrative files on a full disk. Prune stale registrations
             # after space has been reclaimed.

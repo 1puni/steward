@@ -52,7 +52,7 @@ from steward_harness.lease import Busy
 from world_fixtures import ReadingAdapter
 
 
-def test_startup_recovers_world_edits_before_starting_services(tmp_path, monkeypatch):
+def test_first_pass_recovers_world_edits_after_starting_services(tmp_path, monkeypatch):
     from test_world_durability import Crash, run, runtime
 
     state, checkpoint, inbound, cognition = runtime(tmp_path)
@@ -83,7 +83,8 @@ def test_startup_recovers_world_edits_before_starting_services(tmp_path, monkeyp
     pending = StateDatabase.pending_task_result_conversations
 
     def observe_recovered(database):
-        assert database.pending_turns() == []
+        if database.pending_turns():
+            return pending(database)
         assert (checkpoint.world.root / "decision.md").read_text().startswith("The private consumer")
         with database.connect() as connection:
             assert connection.execute(
@@ -94,7 +95,7 @@ def test_startup_recovers_world_edits_before_starting_services(tmp_path, monkeyp
 
     monkeypatch.setattr(StateDatabase, "pending_task_result_conversations", observe_recovered)
     with running(daemon):
-        assert observed.wait(5), "the first polling read did not observe completed startup recovery"
+        assert observed.wait(5), "the poller did not observe retained turn recovery"
         assert cognition.calls == 1
         assert adapter.requests == []
 
@@ -540,9 +541,9 @@ def test_daemon_requeues_desk_ingress_when_owner_is_busy(tmp_path, busy_error) -
     assert queued.exists()
     assert not list(inbox_dir.glob("*.failed"))
     assert not Path(config.desk.events_file).exists()
-    assert ledger.last("message:inbox:busy").outcome == "unreachable"
+    assert ledger.last(f"message:{inbox_dir.resolve()}:busy").outcome == "unreachable"
     assert settle(desk, desk.inbox.claim(desk.inbox.pending()[0]), ledger)
-    assert ledger.last("message:inbox:busy") is None
+    assert ledger.last(f"message:{inbox_dir.resolve()}:busy") is None
     assert attempts == ["busy", "busy"]
     assert not queued.exists()
     assert "Accepted after deferral" in Path(config.desk.events_file).read_text()

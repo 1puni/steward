@@ -32,9 +32,9 @@ Every other failure is a refusal, so an unknown fault becomes a hold, not a loop
 A failure observed while the controller is stopping records nothing: the drain took
 the child with it, and nothing was established.
 
-A hold is one row in the `attempts` table and one operator report, written as a result
-receipt keyed by owner and input before the row. Both survive restart, so a crash loop
-repeats neither the attempt nor the report. `/status` lists what is held and why.
+A hold and its pending notice are recorded in one SQLite transaction. The notice
+becomes a result receipt with a stable key. The first pass after a restart finishes
+any interrupted receipt writes. `/status` lists what is held and why.
 A condition with no input of its own (a stalled rhythm, the storage reserve, default
 branch drift) is reported once per UTC day through the same receipt.
 
@@ -45,7 +45,7 @@ branch drift) is reported once per UTC day through the same receipt.
 | Provider selection | Skip unavailable or incapable adapters before execution | A post-start authentication error proves no tools ran |
 | Native execution | Preserve known session provenance; stop the owned process on cancellation, shutdown or a non-task deadline | All detached descendants stopped, or a second provider can safely replay the work |
 | Task slice | Autosave where possible; shutdown or a bound-session procedure deadline can continue; declared failures block; a request the runtime would refuse blocks the task with its reason before any model runs; live account offers are accepted or refused visibly | A reply without validated closure grants publication, or one task's defect ends the pass |
-| Task store publication | Push what the remote has not got; when it refuses, publish the other branches one by one, name the refused and leave it alone for an hour unless it changes; a timeout is a failed sync like any other; at startup log and do not exit, and each pass alerts the operator | A refused branch means the controller must stop, or that local decisions were lost |
+| Task store publication | The intake worker publishes missing refs. A refused ref is held at its SHA while other branches publish. Ambiguous timeouts back off and an explicit refusal is reported once. | A refused branch means the controller must stop, or that local decisions were lost |
 | Native record capture | Records over the retention cap stay in the home and are logged | A record too large for the remote is evidence the branch may carry |
 | Gate | Launch errors, deadline, nonzero exit and changed input fail validation | A programming fault is an ordinary red command |
 | Repository publication | Validation failures block the task; declared transport/runtime failures are logged at the repository boundary | A lost push response proves nothing landed |
@@ -74,7 +74,9 @@ Shutdown discards queued work, interrupts running task turns through the cancell
 path (native interrupt, bounded grace, containment) and retains them as continuations,
 then drains running writers while retaining the daemon lease. Task turns have no routine
 deadline, so this interruption is what keeps the drain finite. Worker faults propagate
-through `Dispatch.reap`; external service supervision restarts the process. This is not a bounded shutdown deadline or
+through `Dispatch.reap` after settlement. The supervisor restarts the process and the
+ledger holds the faulting input. When SQLite itself cannot record a fault, the
+supervisor’s start limit bounds repeated failures. This is not a bounded shutdown deadline or
 proof under forced host death. Linux host-UID invocation ownership
 is distinct from native cooperation; see [execution ownership](execution-boundary.md#execution-ownership).
 

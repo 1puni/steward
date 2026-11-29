@@ -326,7 +326,7 @@ def test_restart_retains_only_durably_unprepared_owner_work(tmp_path: Path) -> N
     original_head = _head(world.root)
 
     restarted = _checkpoint(world, tmp_path)
-    restarted.startup_cleanup()
+    restarted.cleanup_integrations(restarted.integration_scratch())
     resumed = restarted.checkout(workspace_id=workspace_id)
 
     assert resumed.path == turn.path
@@ -353,7 +353,7 @@ def test_startup_cleanup_removes_integration_worktree_left_after_acceptance(
     assert integration.is_dir()
 
     restarted = _checkpoint(world, tmp_path)
-    restarted.startup_cleanup()
+    restarted.cleanup_integrations(restarted.integration_scratch())
 
     assert not integration.exists()
     assert turn.path.exists()
@@ -387,7 +387,7 @@ def test_workspace_reconciliation_reclaims_space_when_git_cleanup_cannot_write(
         return git(cwd, *args, check=check)
 
     monkeypatch.setattr(checkpoint, "_git", full_disk)
-    checkpoint.startup_cleanup()
+    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
 
     assert not obsolete.exists()
 
@@ -452,7 +452,7 @@ def test_completed_sessions_retain_environment_and_refresh_accepted_world(tmp_pa
     (second.path / "second.svg").write_text("second")
     _finish(checkpoint, first, "first", "create first", "done")
     _finish(checkpoint, second, "second", "create second", "done")
-    checkpoint.startup_cleanup()
+    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
     assert first.path.exists() and second.path.exists()
     assert artifact.stat().st_ino == inode
     resumed = checkpoint.checkout(workspace_id="conversation-second")
@@ -462,7 +462,7 @@ def test_completed_sessions_retain_environment_and_refresh_accepted_world(tmp_pa
     assert (world.root / "first.svg").read_text() == "first"
     assert (world.root / "second.svg").read_text() == "revised"
     assert len(_episodes(world.root)) == 3
-    checkpoint.startup_cleanup()
+    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
     assert first.path.exists() and second.path.exists()
     assert artifact.read_text() == "keep this environment"
     assert artifact.stat().st_ino == inode
@@ -733,7 +733,7 @@ def test_startup_cleanup_preserves_interrupted_native_evidence(tmp_path):
     (integration / EVIDENCE_PENDING).touch()
     (integration / 'native-result').write_text('not yet archived')
     with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
-        checkpoint.startup_cleanup()
+        checkpoint.cleanup_integrations(checkpoint.integration_scratch())
     assert (integration / 'native-result').read_text() == 'not yet archived'
 
 

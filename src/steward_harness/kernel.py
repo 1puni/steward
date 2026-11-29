@@ -76,7 +76,11 @@ class Dispatch:
         """
         for owner in [owner for owner, (_, job) in self._inflight.items() if job.done()]:
             attempt, job = self._inflight.pop(owner)
-            ended = job.result()
+            try:
+                ended = job.result()
+            except Exception as error:
+                self.attempts.settle(attempt, "refused", f"{type(error).__name__}: {error}")
+                raise
             self.attempts.settle(attempt, *(ended if isinstance(ended, tuple) else ("moved",)))
 
     def submit(self, attempt: Attempt, work: Callable[[], object]) -> None:

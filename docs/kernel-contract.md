@@ -158,8 +158,9 @@ authorizes a privileged arbitrary read or upload.
 | Incident confirmation and allowance | Current `incidents` row per pipeline |
 | An attempt that did not succeed, and its hold | `attempts` row per owner, deleted on success |
 
-The current database has five tables: `steward_schema`, `conversations`,
-`turns`, `incidents` and `attempts`. The last holds one row per owner whose latest
+The current database has six tables: `steward_schema`, `conversations`,
+`turns`, `incidents`, `attempt_notices` and `attempts`. Pending notices bridge SQLite
+settlement and the filesystem receipt. The attempts table holds one row per owner whose latest
 attempt did not succeed; see [trying again](failure-boundaries.md#trying-again).
 Tasks and task inputs are not SQL records. The private task
 Git store is enumerated directly, and a missing native lineage permits a fresh run.
@@ -423,7 +424,8 @@ resolution uses the configured Git reconciler outside the lease, then rechecks t
 before application. A conflict retains its candidate and defers acceptance. An unrelated
 operator edit is never grounds for a destructive reset.
 
-Startup recovers prepared updates before admitting new world writers. An unprepared
+The pass submits retained output for recovery alongside other owners. Each conversation
+finishes its own previous output before taking another turn. An unprepared
 interrupted turn retains unfinished evidence; a saved reply alone cannot recover missing
 files. See [world durability](world-turn-durability.md).
 
@@ -501,7 +503,7 @@ and a harness defect.
 | Prepared world candidate | Recover acceptance without repeating cognition or task admission |
 | Task checkpoint | Git retains the work and disposition; SQL retains only its remaining decisions |
 | Task request the runtime would refuse | Hold that task with the reason; the pass and the process continue |
-| Task store publication | A refused branch stays local and is named; the rest publish; startup logs instead of exiting and the pass alerts |
+| Task store publication | A refused branch stays local and is named; the rest publish; sync runs after startup and durable holds report once |
 | Possible push | Observe remote truth; an already-landed effect cannot be cancelled retroactively |
 | Release activation | The symlink alone does not prove a healthy running release |
 | Failed deployment | Preserve the failed marker and prior-release evidence; report rollback failure honestly |
