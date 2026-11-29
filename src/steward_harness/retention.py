@@ -41,7 +41,7 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     common_args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
     if git(*common_args) != git(*common_args, cwd=repository):
         raise ValueError("checkout belongs to another repository")
-    if git("status", "--porcelain", "--untracked-files=all"):
+    if git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         raise ValueError("dirty or untracked files")
     for marker, marker_path in git_operation_paths(git).items():
         if broker.path_exists(marker_path):
@@ -98,8 +98,15 @@ def _crowded(checkpoint) -> bool:
     return usage.free - sum(map(int, sizes.split())) < storage_reserve(usage.total)
 
 
+def _accepted_world_checkout(checkpoint, path: Path, connection=None) -> None:
+    _head_if_clean(checkpoint.broker, checkpoint.world.root, path)
+    # A completed receipt also accepts a candidate rebased past a concurrent writer.
+    if checkpoint.unaccepted(path, checkpoint.world.input_cursor(), connection=connection):
+        raise ValueError("HEAD is not in the accepted world")
+
+
 def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
-    """Serialize eligibility with turn admission and world acceptance.
+    """Serialize retirement with checkout acquisition and world acceptance.
 
     A clean checkout the world has accepted is a copy of what Git holds, kept
     so its owner resumes quickly. It goes once idle for `idle_seconds`. While
@@ -112,14 +119,20 @@ def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
         owners = [row[0] for row in connection.execute(
             "SELECT conversation_id FROM turns GROUP BY conversation_id ORDER BY MAX(started_at)")]
     for owner in owners:
-        name = hashlib.sha256(ConversationId(owner).workspace.encode()).hexdigest()
-        path = checkpoint.worktrees_root / f"session-{name}"
-        if not checkpoint.broker.path_exists(path):
-            continue
+        path = checkpoint.workspace(ConversationId(owner).workspace)
+        retiring = path.with_name(f"retiring-{path.name}")
         try:
-            # World writers take this lease before writing SQL. BEGIN IMMEDIATE
-            # also prevents a new turn being admitted between the check and removal.
-            with checkpoint.lease, state.connect(write=True) as connection:
+            # Finish a move whose controller stopped before removal. Check custody
+            # again, including any work written to the moved tree since the crash.
+            if checkpoint.broker.path_exists(retiring):
+                _accepted_world_checkout(checkpoint, retiring)
+                agent_git(checkpoint.broker, "worktree", "remove", str(retiring),
+                          cwd=checkpoint.world.root, timeout=600)
+            if not checkpoint.broker.path_exists(path):
+                continue
+            # A running turn predates the snapshot, or it must still acquire
+            # the world lease in checkout() before its provider can use a path.
+            with checkpoint.lease, state.connect() as connection:
                 latest = connection.execute(
                     "SELECT * FROM turns WHERE conversation_id=? AND execution_turn_id IS NULL "
                     "ORDER BY started_at DESC, turn_id DESC LIMIT 1", (owner,),
@@ -138,13 +151,14 @@ def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
                 if pending or receipt.exists():
                     log.warning("retained world workspace %s: pending world turn or completion", path)
                     continue
-                _head_if_clean(checkpoint.broker, checkpoint.world.root, path)
-                # An accepted turn rebased past a concurrent writer is not an
-                # ancestor of the world; its completed receipt accepts it.
-                if checkpoint.unaccepted(path, checkpoint.world.input_cursor(),
-                                         connection=connection):
-                    raise ValueError("HEAD is not in the accepted world")
-                _remove(checkpoint.broker, checkpoint.world.root, path)
+                _accepted_world_checkout(checkpoint, path, connection)
+                agent_git(checkpoint.broker, "worktree", "move", str(path), str(retiring),
+                          cwd=checkpoint.world.root, timeout=60)
+            # The owner can already check out afresh. Finish deletion before
+            # sampling free space for the next owner's eviction decision.
+            agent_git(checkpoint.broker, "worktree", "remove", str(retiring),
+                      cwd=checkpoint.world.root, timeout=600)
+            log.info("pruned accepted workspace %s", path)
         except Busy:
             continue
         except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:

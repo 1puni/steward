@@ -173,17 +173,21 @@ and its turn waits: left in place, its index lists a world its files lack, and
 the owner resuming there would commit the difference as deletions. A retained
 turn that startup cannot apply is reported to the operator and stays retained;
 the controller keeps running, since it is what reclaims the space.
-Under the world lease, a SQL write transaction prevents new turn admission while
-eligibility and removal are checked. Pending prepared turns or completion receipts
-prevent removal. The checkout must contain no dirty or untracked files,
+Retention reads turn state under the world lease. Each new turn takes that
+lease to acquire its checkout before the provider can write. Pending prepared
+turns or completion receipts prevent removal. The checkout must contain no dirty or untracked files,
 no unfinished Git operation, and no commits outside the accepted world's ancestry.
 Ignored files do not block: the repository declares them regenerable, and Git's
 `worktree remove` deletes them while still refusing modified or untracked files.
 Finished task worktrees follow the same rule, which keeps a venv or
 `node_modules` from retaining a done task's checkout indefinitely.
-Refusals due to local work or pending recovery are logged. Removal uses Git
-`worktree remove` without force and `worktree prune`, keeping accepted history and
-native session records. The next turn recreates the checkout from the world.
+Refusals due to local work or pending recovery are logged. For owner checkouts,
+Git moves the eligible tree to a sibling named `retiring-session-<hash>` under
+the lease. Once the lease is released, Git removes the moved tree without
+force. A new turn can acquire a fresh checkout during deletion. A later pass
+rechecks custody before retrying an interrupted removal. A tree with local
+changes, including a partially deleted tree, stays at the retirement path for
+inspection. Accepted history and native session records stay in place.
 Owner homes hold their native records outright, so removing a checkout never
 strands them; see the
 [storage boundary](native-provider-runtime.md#native-workflows-and-storage-boundary).

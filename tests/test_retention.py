@@ -95,7 +95,8 @@ def test_task_retention(tmp_path, boundary, caplog):
 
 @pytest.mark.parametrize("boundary", [
     "old", "recent", "running", "interrupted", "interrupted_dirty", "interrupted_unaccepted",
-    "interrupted_claimed", "pending", "completion", "dirty", "ignored", "unaccepted", "merge", "native_pending", "replayed", "replayed_then_unaccepted",
+    "interrupted_claimed", "pending", "completion", "dirty", "ignored", "unaccepted",
+    "git_locked", "merge", "native_pending", "replayed", "replayed_then_unaccepted",
 ])
 def test_world_retention(tmp_path, boundary, caplog):
     checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
@@ -109,6 +110,8 @@ def test_world_retention(tmp_path, boundary, caplog):
         _commit_all(checkpoint.world.root, "concurrent world change")
         (turn.path / "note.md").write_text("session work\n")
     _finish(checkpoint, turn, "owner", "input", "reply")
+    if boundary == "git_locked":
+        _git("worktree", "lock", str(turn.path), cwd=checkpoint.world.root)
     if boundary.startswith("replayed"):
         assert checkpoint._git(turn.path, "merge-base", "--is-ancestor", "HEAD",
                                checkpoint.world.input_cursor(), check=False).returncode == 1
@@ -167,8 +170,7 @@ def test_world_retention(tmp_path, boundary, caplog):
         assert "retained world workspace" in caplog.text
 
 
-def test_world_removal_serializes_new_turn_admission(tmp_path, monkeypatch):
-    import threading
+def test_world_removal_allows_new_turn_admission_and_checkout(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import steward_harness.retention as retention
 
@@ -177,33 +179,41 @@ def test_world_removal_serializes_new_turn_admission(tmp_path, monkeypatch):
     owner = state.get_or_create_conversation("telegram", "owner", provider="codex", profile="balanced")
     turn = checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
     _finish(checkpoint, turn, "owner", "input", "reply")
-    with state.connect(write=True) as connection:
-        connection.execute("UPDATE turns SET completed_at=?", ((datetime.now(UTC) - timedelta(days=10)).isoformat(),))
-    removing, release, admitting = threading.Event(), threading.Event(), threading.Event()
-    original = retention._remove
-
-    def remove(*args):
-        removing.set()
-        assert release.wait(5)
-        original(*args)
+    git = retention.agent_git
+    admitted = []
 
     def admit():
-        admitting.set()
         state.start_turn(owner.conversation_id, "new", "operator", "new")
         return checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
 
-    monkeypatch.setattr(retention, "_remove", remove)
-    with ThreadPoolExecutor(2) as pool:
-        cleanup = pool.submit(prune_world_sessions, checkpoint, 7 * 86400)
-        assert removing.wait(5)
-        new_turn = pool.submit(admit)
-        assert admitting.wait(5)
-        try:
-            assert not new_turn.done()
-        finally:
-            release.set()
-        cleanup.result(timeout=10)
-        assert new_turn.result(timeout=10).path.is_dir()
+    def admit_during_removal(broker, *args, **kwargs):
+        if args[:2] == ("worktree", "remove"):
+            assert not turn.path.exists()
+            with ThreadPoolExecutor(1) as executor:
+                admitted.append(executor.submit(admit).result(timeout=10))
+        return git(broker, *args, **kwargs)
+
+    monkeypatch.setattr(retention, "agent_git", admit_during_removal)
+    prune_world_sessions(checkpoint, 0)
+    assert [new_turn.path for new_turn in admitted] == [turn.path]
+    assert turn.path.is_dir()
+
+
+def test_restart_recovers_retiring_checkout_only_when_accepted(tmp_path):
+    checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
+    owner = checkpoint.state.get_or_create_conversation("telegram", "owner", provider="codex", profile="balanced")
+    turn = checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
+    _finish(checkpoint, turn, "owner", "input", "reply")
+    retiring = turn.path.with_name(f"retiring-{turn.path.name}")
+    _git("worktree", "move", str(turn.path), str(retiring), cwd=checkpoint.world.root)
+    partial = retiring / "unpublished"
+    partial.write_text("keep this")
+    prune_world_sessions(checkpoint, 0)
+    assert partial.read_text() == "keep this"
+    partial.unlink()
+    prune_world_sessions(checkpoint, 0)
+    assert not retiring.exists()
+    assert str(retiring) not in _git("worktree", "list", "--porcelain", cwd=checkpoint.world.root)
 
 
 def _world_with_records(tmp_path, records):
@@ -293,10 +303,11 @@ def test_a_crowded_disk_gives_up_its_longest_idle_checkout_first(tmp_path, monke
     assert turns["earlier"].path.exists() and turns["later"].path.exists()
 
     total = 100 * 2**30
-    free = iter([2**20])  # no room for the next checkout until one is given up
 
     def disk_usage(_path):
-        left = next(free, total // 2)
+        # Renaming alone frees no space; the relocated tree must be deleted.
+        materialized = checkpoint.broker.child_directories(checkpoint.worktrees_root)
+        left = 2**20 if len(materialized) == 2 else total // 2
         return shutil._ntuple_diskusage(total, total - left, left)
 
     monkeypatch.setattr(retention.shutil, "disk_usage", disk_usage)
