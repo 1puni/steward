@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from steward_harness.kernel import repository_lease
 from steward_harness.state import ConversationId, TaskId
 from steward_harness.task_lock import task_lock
 from steward_harness.lease import Busy
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+from steward_harness.runtime.native_evidence import EVIDENCE_PENDING, storage_reserve
 
 log = logging.getLogger(__name__)
 
@@ -89,12 +90,27 @@ def prune_tasks(runner) -> None:
             lock.release()
 
 
+def _crowded(checkpoint) -> bool:
+    """Is the disk short of one more checkout of this world, beyond the storage reserve?"""
+    sizes = agent_git(checkpoint.broker, "ls-tree", "-r", "--format=%(objectsize)", "HEAD",
+                      cwd=checkpoint.world.root, timeout=60)
+    usage = shutil.disk_usage(checkpoint.worktrees_root)
+    return usage.free - sum(map(int, sizes.split())) < storage_reserve(usage.total)
+
+
 def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
-    """Serialize eligibility with turn admission and world acceptance."""
+    """Serialize eligibility with turn admission and world acceptance.
+
+    A clean checkout the world has accepted is a copy of what Git holds, kept
+    so its owner resumes quickly. It goes once idle for `idle_seconds`. While
+    the disk lacks room for the next checkout, the longest idle go first
+    whatever their age: the copies an instance keeps warm are the ones that fit.
+    """
     state = checkpoint.state
     cutoff = datetime.now(UTC) - timedelta(seconds=idle_seconds)
     with state.connect() as connection:
-        owners = [row[0] for row in connection.execute("SELECT DISTINCT conversation_id FROM turns")]
+        owners = [row[0] for row in connection.execute(
+            "SELECT conversation_id FROM turns GROUP BY conversation_id ORDER BY MAX(started_at)")]
     for owner in owners:
         name = hashlib.sha256(ConversationId(owner).workspace.encode()).hexdigest()
         path = checkpoint.worktrees_root / f"session-{name}"
@@ -110,7 +126,7 @@ def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
                 ).fetchone()
                 if latest is None or latest["state"] != "completed":
                     continue
-                if datetime.fromisoformat(latest["completed_at"]) >= cutoff:
+                if datetime.fromisoformat(latest["completed_at"]) >= cutoff and not _crowded(checkpoint):
                     continue
                 pending = connection.execute(
                     "SELECT 1 FROM turns WHERE conversation_id=? AND state != 'completed' "

@@ -261,3 +261,31 @@ def test_a_running_owner_keeps_every_home(tmp_path):
     retire_native_homes(state, UntrustedExecutionBroker(UntrustedExecutionConfig()),
                         {"claude": claude}, world, {})
     assert old.exists()
+
+
+def test_a_crowded_disk_gives_up_its_longest_idle_checkout_first(tmp_path, monkeypatch):
+    import shutil
+    import steward_harness.retention as retention
+
+    checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
+    state = checkpoint.state
+    turns = {}
+    for name in ("earlier", "later"):
+        owner = state.get_or_create_conversation("telegram", name, provider="codex", profile="balanced")
+        turns[name] = checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
+        _finish(checkpoint, turns[name], name, "input", "reply")
+    # Both finished moments ago, far inside the idle period.
+    prune_world_sessions(checkpoint, 7 * 86400)
+    assert turns["earlier"].path.exists() and turns["later"].path.exists()
+
+    total = 100 * 2**30
+    free = iter([2**20])  # no room for the next checkout until one is given up
+
+    def disk_usage(_path):
+        left = next(free, total // 2)
+        return shutil._ntuple_diskusage(total, total - left, left)
+
+    monkeypatch.setattr(retention.shutil, "disk_usage", disk_usage)
+    prune_world_sessions(checkpoint, 7 * 86400)
+    assert not turns["earlier"].path.exists()
+    assert turns["later"].path.exists()

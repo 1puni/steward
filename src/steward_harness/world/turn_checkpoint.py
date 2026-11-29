@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from steward_harness.git_transport import ControllerGitTransport
 
 _WORKSPACE_PREFIX = "session-"
+# Writing every file of a multi-gigabyte world takes longer than any other Git step here.
+MATERIALIZE_SECONDS = 900
 
 _NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py").read_text()
 
@@ -132,14 +134,23 @@ class WorldTurnCheckpoint:
         checkout needs every session the world ever kept. Skip-worktree, not
         sparse-checkout: sparse mode lets an incoming path overwrite an
         untracked local file instead of refusing.
+
+        A checkout exists whole or not at all. One cut short by a full disk or
+        a deadline has most of the world missing from its files, and the owner
+        resuming there would commit that absence as its own work.
         """
-        self._git(self.world.root, "worktree", "add", "--no-checkout", "--detach", str(path), sha)
-        self._git(path, "read-tree", sha)
-        held = held_paths(lambda *args, input_text=None: self._git(path, *args, input_text=input_text).stdout)
-        if held:
-            self._git(path, "update-index", "-z", "--skip-worktree", "--stdin",
-                      input_text="".join(f"{entry}\0" for entry in held))
-        self._git(path, "checkout-index", "--all", "--index")
+        try:
+            self._git(self.world.root, "worktree", "add", "--no-checkout", "--detach", str(path), sha)
+            self._git(path, "read-tree", sha)
+            held = held_paths(lambda *args, input_text=None: self._git(path, *args, input_text=input_text).stdout)
+            if held:
+                self._git(path, "update-index", "-z", "--skip-worktree", "--stdin",
+                          input_text="".join(f"{entry}\0" for entry in held))
+            self._git(path, "checkout-index", "--all", "--index", timeout=MATERIALIZE_SECONDS)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            self._remove_worktree(path)
+            self._git(self.world.root, "worktree", "prune", check=False)
+            raise WorldUpdatePending(f"world checkout {path.name} was not built: {error}") from error
 
     def _leave_records_to_git(self, path: Path) -> None:
         """A merge or checkout writes the records it changed; take them back out."""
@@ -319,7 +330,8 @@ class WorldTurnCheckpoint:
                     self._apply_revision(remote)
                     return None
                 integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
-                self._git(self.world.root, "worktree", "add", "--detach", str(integration), head)
+                self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
+                          timeout=MATERIALIZE_SECONDS)
             try:
                 error = merge_git(integration, ref, "world-remote", broker=self.broker,
                                   resolve_turn=self.resolve_turn)
@@ -415,9 +427,10 @@ class WorldTurnCheckpoint:
 
     def _git(
         self, cwd: Path, *args: str, check: bool = True, input_text: str | None = None,
+        timeout: float = 60,
     ) -> subprocess.CompletedProcess[str]:
         result = run_agent_git(
-            self.broker, *args, cwd=cwd, timeout=60, extra_env=ISOLATED_GIT_ENV,
+            self.broker, *args, cwd=cwd, timeout=timeout, extra_env=ISOLATED_GIT_ENV,
             input_text=input_text,
         )
         if check and result.returncode != 0:

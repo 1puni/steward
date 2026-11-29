@@ -528,6 +528,8 @@ class StewardDaemon:
         )
         self.adapters = adapters
         self._alerted: dict[str, float] = {}
+        # Set when a turn waited on the storage reserve: checkouts are reclaimed now.
+        self._storage_short = threading.Event()
         self._stop = threading.Event()
         self._world_events = None
         self._inbox: InboxDrain | None = None
@@ -598,9 +600,9 @@ class StewardDaemon:
             self.adapters if self.adapters is not None else build_runtimes(self.config.provider, self.broker),
             self.config.provider.models,
             writable_roots=self.broker.writable_roots,
-            on_storage_deferred=lambda reason: self._alert(
+            on_storage_deferred=lambda reason: (self._storage_short.set(), self._alert(
                 "storage", "⚠️ Disk below the native storage reserve: new turns are waiting, "
-                f"none are lost. {reason}"),
+                f"none are lost. {reason}")),
         )
         def resolve(turn: ResolverTurn) -> None:
             name = self.config.world.reconcile if self.config.world else None
@@ -687,7 +689,10 @@ class StewardDaemon:
 
             notify=self._notify,
         )
-        self._recover_turns(state, conversations, checkpoint)
+        if checkpoint is not None:
+            # Recovery writes checkouts, so room is made before it, not an hour after.
+            prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
+        self._recover_turns(state, conversations, checkpoint, self._alert)
 
         commands = KernelCommands(
             self.config,
@@ -1073,10 +1078,13 @@ class StewardDaemon:
 
         next_retention = 0.0
 
-        def retain_workspaces() -> None:
-            prune_tasks(kernel.tasks)
+        def reclaim_sessions() -> None:
             if checkpoint is not None:
                 prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
+
+        def retain_workspaces() -> None:
+            prune_tasks(kernel.tasks)
+            reclaim_sessions()
             retire_native_homes(
                 state, self.broker, self.config.provider.native_homes,
                 self.config.world.root if self.config.world else None,
@@ -1094,6 +1102,9 @@ class StewardDaemon:
             if time.monotonic() >= next_retention:
                 dispatch.submit(("workspace-retention",), retain_workspaces)
                 next_retention = time.monotonic() + 3600
+            elif self._storage_short.is_set():
+                self._storage_short.clear()
+                dispatch.submit(("workspace-retention",), reclaim_sessions)
             kernel.dispatch.submit(("task-intake", "git"), sync_tasks)
             dispatch.reap()
             self._result_dispatch.reap()
@@ -1131,10 +1142,13 @@ class StewardDaemon:
         state: StateDatabase,
         conversations: ConversationService,
         checkpoint: WorldTurnCheckpoint | None,
+        alert: Callable[..., object] = lambda *_args, **_kwargs: None,
     ) -> None:
         """Apply retained world effects before any new writer is started.
 
-        Recovery goes through the same boundary as ordinary acceptance.
+        Recovery goes through the same boundary as ordinary acceptance. A turn
+        that cannot be applied stays retained and is the operator's to hear
+        about; it does not stop the controller that would report it.
         """
         for prepared in state.pending_turns():
             try:
@@ -1145,6 +1159,11 @@ class StewardDaemon:
                     prepared["turn_id"],
                     error,
                 )
+            except (RuntimeError, OSError, subprocess.TimeoutExpired,
+                    subprocess.CalledProcessError) as error:
+                log.exception("world turn %s could not be recovered", prepared["turn_id"])
+                alert("turn-recovery", f"⚠️ World turn {prepared['turn_id']} is retained but "
+                      f"could not be applied at startup: {deferral_cause(error)[:1500]}")
         conversations.recover_completions()
         if checkpoint is not None:
             checkpoint.startup_cleanup()
