@@ -7,7 +7,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from steward_harness.attempts import Attempt
+from steward_harness.attempts import Attempt, Outcome, unreachable
 from steward_harness.config.schema import RepositoryConfig
 from steward_harness.git_transport import (
     ControllerGitTransport,
@@ -72,31 +72,37 @@ class RepositoryReconciler:
             tasks = [task for task in self.state.tasks.all() if task.repository == repository_name]
         # The oldest task whose finished work has not landed. A withdrawal
         # arriving later is read again at the push, the decision that writes.
-        task = next((task for task in tasks if task.publishable), None)
-        if task is not None:
+        publishable = [task for task in tasks if task.publishable]
+        if not publishable:
+            outstanding = [task for task in tasks if task.status.value != "done"]
+            if outstanding:
+                self.last_outcome[repository_name] = "; ".join(
+                    f"{task.task_id}: {task.status.value}" + (f" ({task.reason})" if task.reason else "")
+                    for task in outstanding)
+            return None
+        base = transport.sync_remote_to_agent(repository.path, self.broker)
+        for task in publishable:
             lock = task_lock(self.state.tasks.locks_root, task.task_id)
             try:
                 lock.acquire()
             except Busy:
-                return None
+                continue
             try:
                 # A retry owes a new slice even if its old tip says idle.
-                # The shared task lock prevents that slice and publication
-                # from changing the same branch/decision concurrently.
                 task = self.state.tasks.get(task.task_id)
-                if not task.publishable:
-                    return None
-                return self._publish_task(task, repository, transport, task.tip) if task.tip else None
+                if not task.publishable or not task.tip:
+                    continue
+                attempt = Attempt(f"publish:{task.task_id}", f"{task.tip}:{base}")
+                if not self.state.attempts.due(attempt):
+                    self.last_outcome[repository_name] = (
+                        f"{task.task_id}: publication held until the task or {transport.branch} moves")
+                    continue
+                return self._publish_task(task, repository, transport, task.tip, base, attempt)
             finally:
                 lock.release()
-        outstanding = [task for task in tasks if task.status.value != "done"]
-        if outstanding:
-            self.last_outcome[repository_name] = "; ".join(
-                f"{task.task_id}: {task.status.value}" + (f" ({task.reason})" if task.reason else "")
-                for task in outstanding)
         return None
 
-    def publish_one(self, repository_name: str) -> TaskId | None:
+    def publish_one(self, repository_name: str) -> TaskId | tuple[Outcome, str] | None:
         """A failed publication affects only its own repository."""
         try:
             return self.publish_repository(repository_name)
@@ -118,7 +124,7 @@ class RepositoryReconciler:
             log.error(
                 "Could not publish repository %s: %s", repository_name, error
             )
-            return None
+            return ("unreachable" if unreachable(error) else "refused"), str(error)
 
     def _publish_task(
         self,
@@ -126,6 +132,8 @@ class RepositoryReconciler:
         repository: RepositoryConfig,
         transport: ControllerGitTransport,
         head: str,
+        base: str,
+        attempt: Attempt,
     ) -> TaskId | None:
         """Collapse, integrate, gate and push exact retained task work.
 
@@ -133,14 +141,6 @@ class RepositoryReconciler:
         whose observation was lost is recognized as landed on the next pass
         and never reaches here again.
         """
-        base = transport.sync_remote_to_agent(repository.path, self.broker)
-        # Gated work is pushed once per remote tip: a remote that refused it
-        # without moving answers the same again, and the gates are not free.
-        attempt = Attempt(f"publish:{task.task_id}", f"{head}:{base}")
-        if not self.state.attempts.due(attempt):
-            self.last_outcome[task.repository] = (
-                f"{task.task_id}: publication held until the task or {transport.branch} moves")
-            return None
         # A fresh machine may have only the accepted task graph.
         try:
             self.state.tasks.restore_work(task.task_id, repository, self.broker)

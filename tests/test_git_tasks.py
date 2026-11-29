@@ -322,6 +322,58 @@ def test_new_authority_after_gates_prevents_publication_at_unchanged_source(tmp_
         assert len(adapter.requests) == 1
 
 
+def test_refused_task_publication_leaves_other_candidates_eligible(tmp_path, monkeypatch):
+    bare, clone = _repository(tmp_path)
+    adapter = InvestigationAdapter()
+    state, runner, _, reconciler = harness(tmp_path / "state", bare, clone, adapter)
+    first, _ = state.tasks.create(TaskSpec("app", "First", "Write one file", priority=1))
+    second, _ = state.tasks.create(TaskSpec("app", "Second", "Write another file"))
+    execute = adapter.execute
+
+    def edit(request):
+        name = "first.txt" if str(first) in request.prompt else "second.txt"
+        (Path(request.cwd) / name).write_text(name)
+        return execute(request)
+
+    adapter.execute = edit
+    runner.prepare(first)
+    runner.prepare(second)
+    transport = runner.transports["app"]
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "push_candidate", lambda *_: False)
+        assert reconciler.publish_repository("app") is None
+    assert state.attempts.last(f"publish:{first}").outcome == "refused"
+    assert reconciler.publish_repository("app") == second
+    # The second publication moved the remote, so the first has a new base.
+    assert reconciler.publish_repository("app") == first
+    assert state.attempts.last(f"publish:{first}") is None
+
+
+def test_repository_transport_failure_reaches_the_dispatch_ledger(tmp_path, monkeypatch):
+    from steward_harness.git_transport import GitTransportError
+    from steward_harness.kernel import StewardKernel
+
+    bare, clone = _repository(tmp_path)
+    state, runner, _, reconciler = harness(tmp_path / "state", bare, clone, InvestigationAdapter())
+    kernel = StewardKernel(state, reconciler, runner)
+
+    from threading import Event
+
+    called = Event()
+
+    def offline(_name):
+        called.set()
+        raise GitTransportError("network unavailable")
+
+    monkeypatch.setattr(reconciler, "publish_repository", offline)
+    attempt, work = next(kernel.owners())
+    kernel.dispatch.submit(attempt, work)
+    assert called.wait(timeout=5)
+    kernel.dispatch.stop()
+    kernel.dispatch.reap()
+    assert state.attempts.last("repository:app").outcome == "unreachable"
+
+
 def test_remote_movement_after_gates_requires_new_integrated_gate_receipt(tmp_path, monkeypatch):
     import sys
     from steward_harness.config.schema import CommandSpec

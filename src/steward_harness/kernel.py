@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from .attempts import Attempt, Attempts
+from .attempts import Attempt, Attempts, Outcome
 from .config.schema import ControllerConfig
 from .repository_reconciler import RepositoryReconciler
-from .state import StateDatabase
+from .state import StateDatabase, TaskId
 from .task_runner import TaskRunner
 from .lease import Busy, Lease
 
@@ -153,7 +153,7 @@ class StewardKernel:
                 lambda repository=repository: self._advance_repository(repository),
             )
 
-    def _advance_repository(self, repository: str) -> None:
+    def _advance_repository(self, repository: str) -> TaskId | tuple[Outcome, str] | None:
         """Own the repository, then publish whatever it owes, then release it.
 
         The lock is held across the gate run, for the minutes that takes,
@@ -167,7 +167,7 @@ class StewardKernel:
         """
         try:
             with repository_lease(self.state, repository):
-                self.reconciler.publish_one(repository)
+                return self.reconciler.publish_one(repository)
         except Busy:
             # Someone else has it. Nothing to queue: the work stays durable in
             # the branches and the next pass asks again.
