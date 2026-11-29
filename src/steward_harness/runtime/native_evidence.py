@@ -66,11 +66,15 @@ def record_mappings(family: str) -> dict[str, str]:
     return {'projects': f'artefacts/{family}/projects'}
 
 
+def storage_reserve(total: int) -> int:
+    """Free bytes a disk of `total` keeps back from new native work."""
+    return min(MAX_RESERVE_BYTES, max(MIN_FREE_BYTES, int(total * MIN_FREE_FRACTION)))
+
+
 def check_headroom(paths: list[Path], required: int = 0) -> None:
     for path in paths:
         usage = shutil.disk_usage(path)
-        reserve = min(MAX_RESERVE_BYTES, max(MIN_FREE_BYTES, int(usage.total * MIN_FREE_FRACTION)))
-        if usage.free - required < reserve:
+        if usage.free - required < storage_reserve(usage.total):
             raise RuntimeError('native evidence storage reserve reached; retain evidence and stop new native work')
 
 

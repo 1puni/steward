@@ -994,3 +994,34 @@ def test_a_storage_refusal_before_any_provider_leaves_the_source_to_replay(tmp_p
     accepted = run(service)
     assert state.prepared_turn(str(accepted.turn_id))["state"] == "completed"
     assert cognition.calls == 1
+
+
+def test_a_turn_startup_cannot_apply_is_reported_and_startup_continues(tmp_path, monkeypatch):
+    from steward_harness.daemon import StewardDaemon
+
+    state, checkpoint, inbound, cognition = runtime(tmp_path)
+    def crash(*args, **kwargs):
+        raise Crash("before application")
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoint, "apply", crash)
+        with pytest.raises(Crash):
+            run(inbound, "prepared")
+    reopened, restored, replay, _ = runtime(tmp_path, cognition)
+    pending = [row["turn_id"] for row in reopened.pending_turns()]
+    assert len(pending) == 1
+
+    def full_disk(_turn_id):
+        raise RuntimeError("git worktree add failed: No space left on device")
+    alerts = []
+    with monkeypatch.context() as patch:
+        patch.setattr(replay, "accept_prepared", full_disk)
+        # A controller that died here could neither reclaim the space nor say so.
+        StewardDaemon._recover_turns(reopened, replay, restored,
+                                     lambda key, text: alerts.append((key, text)))
+    assert [key for key, _ in alerts] == ["turn-recovery"]
+    assert pending[0] in alerts[0][1] and "No space left on device" in alerts[0][1]
+    assert [row["turn_id"] for row in reopened.pending_turns()] == pending
+
+    StewardDaemon._recover_turns(reopened, replay, restored)
+    assert reopened.pending_turns() == []
+    assert cognition.calls == 1

@@ -156,6 +156,19 @@ latest completed turn. Each checkout is a full copy of the world's files and
 recreating one takes seconds (8 s for gg's 1.1 GB world), so one day keeps a
 conversation in use warm without holding a week of copies. Owners without a
 completed latest turn stay materialized.
+
+The idle period is not what bounds the disk. Every owner active within it holds
+its own copy, so a world that grows multiplies by the day's owners (twenty
+copies of a 3.6 GB world filled gg's 98 GB volume on 2026-11-27). While the
+disk lacks room for one more checkout beyond the storage reserve, the pass
+retires the longest idle eligible checkouts whatever their age. It also runs at
+startup before recovery, and again whenever a turn waits on the storage reserve.
+
+A checkout exists whole or not at all. One that cannot be finished is removed
+and its turn waits: left in place, its index lists a world its files lack, and
+the owner resuming there would commit the difference as deletions. A retained
+turn that startup cannot apply is reported to the operator and stays retained;
+the controller keeps running, since it is what reclaims the space.
 Under the world lease, a SQL write transaction prevents new turn admission while
 eligibility and removal are checked. Pending prepared turns or completion receipts
 prevent removal. The checkout must contain no dirty or untracked files,

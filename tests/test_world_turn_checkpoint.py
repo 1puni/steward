@@ -808,3 +808,28 @@ def test_a_checkout_from_before_capture_gives_its_records_back(tmp_path):
     checkpoint.checkout(workspace_id="conversation-legacy")
     assert not (legacy / record).exists()
     assert _git("status", "--porcelain", cwd=legacy) == ""
+
+
+def test_a_checkout_cut_short_leaves_nothing_to_resume(tmp_path: Path, monkeypatch) -> None:
+    world = _git_world(tmp_path / "world")
+    (world.root / "kept.md").write_text("the world\n")
+    _commit_all(world.root, "content")
+    checkpoint = _checkpoint(world, tmp_path)
+    git = checkpoint._git
+
+    def full_disk(cwd, *args, **kwargs):
+        if args[0] == "checkout-index":
+            raise RuntimeError("git checkout-index failed: No space left on device")
+        return git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "_git", full_disk)
+    path = checkpoint.workspace("owner")
+    with pytest.raises(WorldUpdatePending, match="No space left on device"):
+        checkpoint.checkout(workspace_id="owner")
+    # Left behind, its index would list a world its files lack, and the owner's
+    # next turn would resume there and commit the difference as a deletion.
+    assert not path.exists()
+    assert str(path) not in git(world.root, "worktree", "list", "--porcelain").stdout
+
+    monkeypatch.setattr(checkpoint, "_git", git)
+    assert (checkpoint.checkout(workspace_id="owner").path / "kept.md").read_text() == "the world\n"
