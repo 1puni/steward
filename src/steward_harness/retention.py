@@ -44,11 +44,14 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     # Status and worktree remove both trust these index flags. Native records
     # deliberately absent from disk are safe. A provider can have written back
     # a skipped path during an interrupted turn, including a dangling symlink.
-    for entry in git("ls-files", "-v", "-z").split("\0"):
+    listing = broker.run(hardened_git_argv("ls-files", "-v", "-z"), cwd=path,
+                         timeout=60, text=False)
+    listing.check_returncode()
+    for entry in listing.stdout.split(b"\0"):
         if entry[:1].islower():
             raise ValueError("index marks a path assume-unchanged")
-        if entry.startswith("S "):
-            skipped = path / entry[2:]
+        if entry.startswith(b"S "):
+            skipped = path / os.fsdecode(entry[2:])
             if broker.path_exists(skipped) or broker.is_symlink(skipped):
                 raise ValueError("skip-worktree path is present on disk")
     if git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
@@ -127,7 +130,8 @@ def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
     cutoff = datetime.now(UTC) - timedelta(seconds=idle_seconds)
     with state.connect() as connection:
         owners = [row[0] for row in connection.execute(
-            "SELECT conversation_id FROM turns GROUP BY conversation_id ORDER BY MAX(started_at)")]
+            "SELECT conversation_id FROM turns WHERE execution_turn_id IS NULL "
+            "GROUP BY conversation_id ORDER BY MAX(completed_at), conversation_id")]
     for owner in owners:
         path = checkpoint.workspace(ConversationId(owner).workspace)
         retiring = path.with_name(f"retiring-{path.name}")

@@ -103,8 +103,9 @@ def test_world_retention(tmp_path, boundary, caplog):
     checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
     state = checkpoint.state
     owner = state.get_or_create_conversation("telegram", "owner", provider="codex", profile="balanced")
+    record = "record\rname" if boundary == "interrupted_hidden" else "record"
     if boundary in {"interrupted_hidden", "absent_skipped", "assume_unchanged"}:
-        (checkpoint.world.root / "record").write_text("accepted")
+        (checkpoint.world.root / record).write_text("accepted")
         _commit_all(checkpoint.world.root, "accepted record")
     turn = checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
     if boundary.startswith("replayed"):
@@ -136,8 +137,8 @@ def test_world_retention(tmp_path, boundary, caplog):
             if boundary == "interrupted_dirty":
                 (turn.path / "partial").write_text("work in progress")
             elif boundary == "interrupted_hidden":
-                _git("update-index", "--skip-worktree", "record", cwd=turn.path)
-                (turn.path / "record").write_text("interrupted local edit")
+                _git("update-index", "--skip-worktree", record, cwd=turn.path)
+                (turn.path / record).write_text("interrupted local edit")
                 assert not _git("status", "--porcelain", cwd=turn.path)
             elif boundary == "interrupted_unaccepted":
                 (turn.path / "extra").write_text("local")
@@ -152,11 +153,11 @@ def test_world_retention(tmp_path, boundary, caplog):
                 base_sha=turn.base_sha, candidate_sha=_git("rev-parse", "HEAD", cwd=turn.path),
                 output="reply", provider="codex", model="model", provider_session_id=None, profile="balanced")
     elif boundary == "absent_skipped":
-        _git("update-index", "--skip-worktree", "record", cwd=turn.path)
-        (turn.path / "record").unlink()
+        _git("update-index", "--skip-worktree", record, cwd=turn.path)
+        (turn.path / record).unlink()
     elif boundary == "assume_unchanged":
-        _git("update-index", "--assume-unchanged", "record", cwd=turn.path)
-        (turn.path / "record").write_text("local edit hidden from Git")
+        _git("update-index", "--assume-unchanged", record, cwd=turn.path)
+        (turn.path / record).write_text("local edit hidden from Git")
     elif boundary == "completion":
         receipt = state.path.with_suffix(".world-completions") / (hashlib.sha256(str(owner.conversation_id).encode()).hexdigest() + ".json")
         receipt.parent.mkdir()
@@ -183,7 +184,7 @@ def test_world_retention(tmp_path, boundary, caplog):
         prune_world_sessions(checkpoint, 7 * 86400)
         assert checkpoint.checkout(workspace_id=owner.conversation_id.workspace).path.exists()
     if boundary == "interrupted_hidden":
-        assert (turn.path / "record").read_text() == "interrupted local edit"
+        assert (turn.path / record).read_text() == "interrupted local edit"
     if boundary == "interrupted_dirty":
         assert (turn.path / "partial").read_text() == "work in progress"
     if boundary in {"dirty", "unaccepted", "merge", "completion", "replayed_then_unaccepted",
@@ -319,7 +320,15 @@ def test_a_crowded_disk_gives_up_its_longest_idle_checkout_first(tmp_path, monke
         owner = state.get_or_create_conversation("telegram", name, provider="codex", profile="balanced")
         turns[name] = checkpoint.checkout(workspace_id=owner.conversation_id.workspace)
         _finish(checkpoint, turns[name], name, "input", "reply")
-    # Both finished moments ago, far inside the idle period.
+    # The longer execution started first and finished last. Its checkout has
+    # been idle for less time, even though its turn began two days ago.
+    now = datetime.now(UTC)
+    with state.connect(write=True) as connection:
+        connection.execute("UPDATE turns SET started_at=?, completed_at=? WHERE source_event_key='later'",
+                           ((now - timedelta(days=2)).isoformat(), now.isoformat()))
+        connection.execute("UPDATE turns SET started_at=?, completed_at=? WHERE source_event_key='earlier'",
+                           ((now - timedelta(hours=3)).isoformat(), (now - timedelta(hours=2)).isoformat()))
+    # Both are far inside the idle period.
     prune_world_sessions(checkpoint, 7 * 86400)
     assert turns["earlier"].path.exists() and turns["later"].path.exists()
 
