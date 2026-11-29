@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from steward_harness.config.schema import TelegramConfig, UntrustedExecutionConfig
-from steward_harness import inbox as inbox_module
+from steward_harness import attempts as attempts_module
 from steward_harness.inbox import InboxDrain
 from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError
 from steward_harness.runtime.execution import UntrustedExecutionBroker
@@ -2405,7 +2405,7 @@ def test_busy_owner_does_not_spend_a_delivery_budget(tmp_path, monkeypatch):
     sent = []
     monkeypatch.setattr(service.api, "send_chat_action", lambda *a, **kw: None)
     monkeypatch.setattr(service.api, "send_message", lambda chat, text, **kw: sent.append(text) or 5)
-    monkeypatch.setattr(inbox_module, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(attempts_module, "backoff", lambda _: 0.01)
     service._ingest_update(_update(90))
     _drain(service)
     assert len(calls) == 6

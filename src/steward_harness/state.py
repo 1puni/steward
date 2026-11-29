@@ -26,6 +26,7 @@ from steward_harness.receipts import write_receipt
 log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from steward_harness.task_store import GitTaskStore
     from steward_harness.config.schema import IncidentPolicy
 
 
@@ -478,7 +479,7 @@ _DDL = (*_DDL, _LINEAGE_DDL)
 class StateDatabase:
     """Own the current schema; preserve incompatible state for an explicit upgrade."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, tasks: GitTaskStore | None = None) -> None:
         given = Path(path)
         if given.is_symlink():
             raise ValueError(f"Database path must not be a symlink: {given}")
@@ -487,7 +488,7 @@ class StateDatabase:
         self._initialize()
         self.attempts = Attempts(self)
         from steward_harness.task_store import GitTaskStore
-        self.tasks = GitTaskStore(self.path.with_name(self.path.name + ".tasks.git"))
+        self.tasks = tasks if tasks is not None else GitTaskStore(self.path.with_name(self.path.name + ".tasks.git"))
         self.tasks.attempts = self.attempts
 
     #: How long a writer waits for another's transaction. Some transactions

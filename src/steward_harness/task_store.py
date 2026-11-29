@@ -23,7 +23,7 @@ from steward_harness.git import (
 )
 from steward_harness.state import (
     CheckpointDisposition, ConversationId, TaskCheckpointSummary, TaskId, TaskOriginKind,
-    TaskSpec, TaskStatus,
+    StateDatabase, TaskSpec, TaskStatus,
 )
 from steward_harness.task_lock import locked_tasks, task_lock
 from steward_harness.config.schema import ProcedureConfig, _require_bounded_absolute
@@ -692,6 +692,13 @@ class GitTaskStore:
         if self.remote is None:
             return
         validate_git_remote_url(self.remote, allow_local=True)
+        if self.attempts is None:
+            # A standalone store acquires the same durable effect ledger on
+            # its first remote exchange. Opening local task records needs none.
+            name = self.path.name
+            state_name = (name.removesuffix(".tasks.git") if name.endswith(".tasks.git")
+                          else name + ".state.db")
+            self.attempts = StateDatabase(self.path.with_name(state_name), tasks=self).attempts
         with self.lease:
             # Pruned, so a branch the remote no longer has counts as
             # unpublished again: a replaced or emptied remote is refilled.
