@@ -121,6 +121,11 @@ def test_world_retention(tmp_path, boundary, caplog):
             connection.execute("UPDATE turns SET completed_at=?", (old,))
     if boundary in {"running", "pending"} or boundary.startswith("interrupted"):
         active, _ = state.start_turn(owner.conversation_id, "next", "operator", "next")
+        if boundary == "running":
+            # An active execution always holds the checkout, even when the
+            # wall clock went back between its admission and the previous turn.
+            with state.connect(write=True) as connection:
+                connection.execute("UPDATE turns SET started_at=? WHERE turn_id=?", (old, str(active.turn_id)))
         if boundary.startswith("interrupted"):
             state.claim_turn(active.turn_id, episode_input="input", world_root=str(checkpoint.world.root),
                              base_sha=turn.base_sha)

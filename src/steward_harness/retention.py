@@ -134,10 +134,10 @@ def prune_world_sessions(checkpoint, idle_seconds: int) -> None:
             # the world lease in checkout() before its provider can use a path.
             with checkpoint.lease, state.connect() as connection:
                 latest = connection.execute(
-                    "SELECT * FROM turns WHERE conversation_id=? AND execution_turn_id IS NULL "
-                    "ORDER BY started_at DESC, turn_id DESC LIMIT 1", (owner,),
+                    "SELECT completed_at FROM turns WHERE conversation_id=? AND execution_turn_id IS NULL "
+                    "ORDER BY completed_at DESC NULLS FIRST LIMIT 1", (owner,),
                 ).fetchone()
-                if latest is None or latest["state"] not in {"completed", "interrupted"}:
+                if latest is None or latest["completed_at"] is None:
                     continue
                 if datetime.fromisoformat(latest["completed_at"]) >= cutoff and not _crowded(checkpoint):
                     continue
