@@ -58,8 +58,7 @@ branch drift) is reported once per UTC day through the same receipt.
 | Task-result delivery | Freeze the selected outcome and retry transport until acknowledgement or permanent content refusal | Exactly-once network delivery |
 
 Invalid routes retain a diagnostic and do not enter the worker queue until the
-configured route is usable. Target results are outcomes only (live, or failing
-for five minutes), once per revision; unowned outcomes use a configured operator
+configured route is usable. Target results report each transition to live or failed once per revision; unowned outcomes use a configured operator
 route and plain text without invoking task cognition.
 
 ## Cancellation and shutdown

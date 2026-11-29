@@ -473,7 +473,6 @@ class ConversationService:
             return None
         if receipt["reply"]:
             send(receipt["reply"], receipt["source_key"])
-        receipt.pop("delivery_error", None)
         receipt["done"] = True
         self._state.save_result_receipt(receipt)
         return receipt["reply"]

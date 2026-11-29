@@ -488,6 +488,7 @@ class StateDatabase:
         self.attempts = Attempts(self)
         from steward_harness.task_store import GitTaskStore
         self.tasks = GitTaskStore(self.path.with_name(self.path.name + ".tasks.git"))
+        self.tasks.attempts = self.attempts
 
     #: How long a writer waits for another's transaction. Some transactions
     #: hold the lock across task Git (a 5 s lease, then fsynced commits); a
@@ -539,6 +540,8 @@ class StateDatabase:
             # Additive within the epoch: no existing row changes shape, and a
             # release without this table opens the same database unharmed.
             connection.execute(_ATTEMPTS_DDL)
+            connection.execute("CREATE TABLE IF NOT EXISTS attempt_notices (owner TEXT NOT NULL, "
+                               "identity TEXT NOT NULL, notice TEXT NOT NULL, PRIMARY KEY(owner, identity)) STRICT")
             violations = connection.execute("PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise ValueError("State has invalid foreign keys; database preserved")

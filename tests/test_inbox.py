@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 
 import pytest
 from pathlib import Path
 
-from steward_harness import inbox as inbox_module
+from steward_harness import attempts as attempts_module
 from steward_harness.inbox import EventLog, Inbox, InboundMessage, InboxDrain, Source
 from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError
-from steward_harness.state import ConversationBusy
+from steward_harness.state import ConversationBusy, StateDatabase
 from steward_harness.world.turn_checkpoint import WorldUpdatePending
 
 
@@ -148,7 +149,8 @@ def _job(directory: Path, name: str, topic: int, **fields) -> None:
 
 
 def _run(sources, until: threading.Event) -> None:
-    drain = InboxDrain(sources)
+    # Beside no inbox: these tests list what the drain leaves in theirs.
+    drain = InboxDrain(sources, StateDatabase(Path(tempfile.mkdtemp()) / "state.db").attempts)
     drain.start()
     try:
         assert until.wait(5), "the drain did not answer"
@@ -158,7 +160,7 @@ def _run(sources, until: threading.Event) -> None:
 
 @pytest.mark.parametrize("deferral", [ConversationBusy, NativeStorageDeferred, WorldUpdatePending])
 def test_a_deferred_message_keeps_its_place_in_its_conversation(tmp_path, monkeypatch, deferral):
-    monkeypatch.setattr(inbox_module, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(attempts_module, "backoff", lambda count: 0.05)
     for name, topic in (("1-first", 5), ("2-second", 5), ("3-elsewhere", 6)):
         _job(tmp_path, name, topic)
     answered: list[str] = []

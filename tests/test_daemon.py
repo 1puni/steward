@@ -12,6 +12,7 @@ from typing import cast
 import pytest
 
 from test_world_turn_checkpoint import _git_world as make_world
+from steward_harness.attempts import Attempt
 from steward_harness.inbox import EventLog, Inbox, Source, settle
 from steward_harness.lease import Lease
 from steward_harness.world_events import ExchangeDue
@@ -34,6 +35,7 @@ from steward_harness.daemon import KernelCommands, StewardDaemon
 from steward_harness.deploy.release import ReleaseManager
 from steward_harness.git_transport import ControllerGitTransport, GitTransportError
 from steward_harness.incidents.kernel import IncidentProbeLoop
+from steward_harness.kernel import Dispatch
 from steward_harness.runtime.execution import BoundaryStatus, UntrustedExecutionBroker
 from steward_harness.task_lock import task_lock
 from steward_harness.state import (
@@ -532,12 +534,15 @@ def test_daemon_requeues_desk_ingress_when_owner_is_busy(tmp_path, busy_error) -
 
     desk = daemon._desk(cast(ConversationService, SimpleNamespace(run_turn=busy)))
     assert desk is not None
-    assert not settle(desk, desk.inbox.claim(desk.inbox.pending()[0]))
+    ledger = StateDatabase(tmp_path / "state.db").attempts
+    assert not settle(desk, desk.inbox.claim(desk.inbox.pending()[0]), ledger)
 
     assert queued.exists()
     assert not list(inbox_dir.glob("*.failed"))
     assert not Path(config.desk.events_file).exists()
-    assert settle(desk, desk.inbox.claim(desk.inbox.pending()[0]))
+    assert ledger.last("message:inbox:busy").outcome == "unreachable"
+    assert settle(desk, desk.inbox.claim(desk.inbox.pending()[0]), ledger)
+    assert ledger.last("message:inbox:busy") is None
     assert attempts == ["busy", "busy"]
     assert not queued.exists()
     assert "Accepted after deferral" in Path(config.desk.events_file).read_text()
@@ -560,7 +565,7 @@ def test_a_provider_refusing_a_desk_turn_fails_the_message_not_the_controller(tm
 
     desk = daemon._desk(cast(ConversationService, SimpleNamespace(run_turn=refuse)))
     assert desk is not None
-    assert settle(desk, desk.inbox.claim(desk.inbox.pending()[0]))
+    assert settle(desk, desk.inbox.claim(desk.inbox.pending()[0]), StateDatabase(tmp_path / "state.db").attempts)
     assert list(inbox_dir.glob("*.failed"))
     assert not list(inbox_dir.glob("*.json"))
 
@@ -910,20 +915,36 @@ def test_deferral_cause_leaves_an_error_without_captured_output_alone() -> None:
         "result transport unavailable"
     )
 
+class _Inline(Dispatch):
+    """The real attempt rule on the caller's thread: a submitted owner has run and settled on return."""
+
+    def __init__(self, attempts) -> None:
+        super().__init__(1, attempts)
+        self.ran: list[str] = []
+
+    def submit(self, attempt, work) -> None:
+        if attempt.owner == "workspace-retention":
+            return  # These passes have no workspaces.
+        super().submit(attempt, work)
+        if attempt.owner in self._inflight:
+            self._inflight[attempt.owner][1].exception()
+            self.ran.append(attempt.owner)
+            self.reap()
+
+
 def _result_pass(tmp_path, config, state, checkpoint=None):
-    """Real pass and receipt service, with a captured executor and no network."""
+    """Real pass, receipt service and attempt rule, on this thread and with no network."""
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
-    queued = []
+    dispatch = _Inline(state.attempts)
     kernel = SimpleNamespace(
-        dispatch=SimpleNamespace(submit=lambda key, work: queued.append((key, work)),
-                                 reap=lambda: None),
-        owners=lambda: (), tasks=SimpleNamespace(flush_inputs=lambda: None),
+        dispatch=dispatch, owners=lambda: (), tasks=SimpleNamespace(flush_inputs=lambda: None),
     )
-    daemon._result_dispatch = kernel.dispatch
+    daemon._result_dispatch = dispatch
+    state.tasks.sync = lambda: None
     service = object.__new__(ConversationService)
     service._state = state
     step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint)
-    return daemon, queued, step
+    return daemon, dispatch.ran, step
 
 
 def test_invalid_result_route_retains_receipt_and_config_repair_drains_it(tmp_path):
@@ -938,26 +959,25 @@ def test_invalid_result_route_retains_receipt_and_config_repair_drains_it(tmp_pa
             "sequence": sequence, "source_key": f"target_result:{sequence}",
             "result_text": f"Observation {sequence}", "reply": f"Report {sequence}",
         })
-    daemon, queued, step = _result_pass(tmp_path, config, state)
+    daemon, ran, step = _result_pass(tmp_path, config, state)
     sent = []
     daemon._telegram = SimpleNamespace(config=config.telegram,
                                        send_result=lambda *args: sent.append(args))
-    step()
-    step()
-    assert not [key for key, _ in queued if key[0] == "result"]
-    assert state.result_receipt("target_result:1")["delivery_error"]
-    assert not state.result_receipt("target_result:1").get("done")
-    assert sent == []
-    config.telegram.topics["repaired"] = 99
-    for _ in range(2):
-        queued.clear()
+    for _ in range(3):
         step()
-        for key, work in queued:
-            if key[0] == "result":
-                work()
-    assert [args[2] for args in sent] == ["Report 1", "Report 2"]
-    assert state.pending_result_receipts() == []
-    assert "delivery_error" not in state.result_receipt("target_result:1")
+    # The unusable route is looked at once, held, and said once on the operator route.
+    assert ran.count("deliver:telegram:99") == 1
+    [hold] = state.attempts.held()
+    assert (hold.owner, hold.detail) == ("deliver:telegram:99", "route is not a configured Telegram topic")
+    assert not state.result_receipt("target_result:1").get("done")
+    [(_, topic, told, _)] = sent
+    assert topic == 42 and "Held deliver:telegram:99" in told
+    # The route is the attempt's input: repairing it is all a retry needs.
+    config.telegram.topics["repaired"] = 99
+    step()
+    step()
+    assert [args[2] for args in sent if args[1] == 99] == ["Report 1", "Report 2"]
+    assert state.pending_result_receipts() == [] and state.attempts.held() == []
 
 
 def test_unowned_target_waits_for_operator_route_then_delivers_without_task(tmp_path):
@@ -968,12 +988,10 @@ def test_unowned_target_waits_for_operator_route_then_delivers_without_task(tmp_
         "source_key": "target_result:external", "result_text": "External deployment failed",
         "reply": "External deployment failed",
     })
-    daemon, queued, step = _result_pass(tmp_path, config, state)
+    daemon, ran, step = _result_pass(tmp_path, config, state)
     step()
-    retained = state.result_receipt("target_result:external")
-    assert retained["owner"] is None
-    assert retained["delivery_error"] == "no configured operator result route"
-    assert not [key for key, _ in queued if key[0] == "result"]
+    assert state.result_receipt("target_result:external")["owner"] is None
+    assert not [owner for owner in ran if owner.startswith("deliver:")]
     daemon.config = StewardConfig.model_validate({
         **config.model_dump(),
         "telegram": {"chat_id": 1, "allowed_users": [7],
@@ -982,11 +1000,7 @@ def test_unowned_target_waits_for_operator_route_then_delivers_without_task(tmp_
     sent = []
     daemon._telegram = SimpleNamespace(config=daemon.config.telegram,
                                        send_result=lambda *args: sent.append(args))
-    queued.clear()
     step()
-    for key, work in queued:
-        if key[0] == "result":
-            work()
     assert sent == [(1, 43, "External deployment failed", "target_result:external")]
     assert state.result_receipt("target_result:external")["done"]
     assert state.tasks.all() == []
@@ -1004,21 +1018,16 @@ def test_owned_live_target_reaches_its_owner_without_a_model_turn(tmp_path):
         "observation": ["a" * 40, "satisfied"], "reply": "app is live at aaaaaaaaaaaa.",
     })
     # The service has no cognition at all: an assessment attempt would raise.
-    daemon, queued, step = _result_pass(tmp_path, config, state)
+    daemon, _ran, step = _result_pass(tmp_path, config, state)
     sent = []
     daemon._telegram = SimpleNamespace(config=config.telegram,
                                        send_result=lambda *args: sent.append(args))
     step()
-    for key, work in queued:
-        if key[0] == "result":
-            work()
     assert sent == [(1, 44, "app is live at aaaaaaaaaaaa.", "target_result:owned")]
     assert state.result_receipt("target_result:owned")["done"]
 
 
-def test_a_refused_result_settles_and_the_next_one_for_its_owner_goes(tmp_path):
-    """A deleted topic answers every resend with the same 400; later results still go."""
-    from steward_harness.telegram.service import TelegramContentRejected
+def _two_results(tmp_path):
     config = StewardConfig.model_validate({
         **_config(tmp_path).model_dump(),
         "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"operator": 42, "work": 44}},
@@ -1030,28 +1039,68 @@ def test_a_refused_result_settles_and_the_next_one_for_its_owner_goes(tmp_path):
             "source_key": f"target_result:{sequence}", "result_text": f"Observation {sequence}",
             "reply": f"Report {sequence}",
         })
-    daemon, queued, step = _result_pass(tmp_path, config, state)
+    return config, state
+
+
+def test_a_refused_result_settles_and_the_next_one_for_its_owner_goes(tmp_path):
+    """A deleted topic answers every resend with the same 400; later results still go.
+
+    2026-10-03 and again through November: a result was resent every pass, and
+    the daily digest every midnight, to topics deleted in September.
+    """
+    from steward_harness.telegram.service import TelegramContentRejected
+    config, state = _two_results(tmp_path)
+    daemon, _ran, step = _result_pass(tmp_path, config, state)
     attempts, sent = [], []
 
-    def send_result(_chat, _topic, text, _key):
+    def send_result(_chat, topic, text, _key):
         attempts.append(text)
         if text == "Report 1":
             raise TelegramContentRejected("1 of 1 reply piece(s) failed to deliver: "
                                           "Bad Request: message thread not found")
-        sent.append(text)
+        sent.append((topic, text))
 
     daemon._telegram = SimpleNamespace(config=config.telegram, send_result=send_result)
-    for _ in range(3):
-        queued.clear()
+    for _ in range(4):
         step()
-        for key, work in queued:
-            if key[0] == "result":
-                work()
     assert attempts.count("Report 1") == 1
-    assert sent == ["Report 2"]
     refused = state.result_receipt("target_result:1")
     assert refused["done"] and "thread not found" in refused["rejected"]
+    # The operator hears of the refusal once, on their own route.
+    [(operator, told), delivered] = sorted(sent)
+    assert operator == 42 and delivered == (44, "Report 2")
+    assert "Telegram refused a result for telegram:44" in told and "thread not found" in told
     assert state.pending_result_receipts() == []
+
+
+def test_a_result_telegram_did_not_answer_waits_longer_each_time(tmp_path, monkeypatch):
+    """2026-09-09: 1541 delivery attempts in a day, one every pass, with no backoff."""
+    from steward_harness import attempts as attempts_module
+    from steward_harness.telegram.api import TelegramAPIError
+    config, state = _two_results(tmp_path)
+    daemon, _ran, step = _result_pass(tmp_path, config, state)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(attempts_module.time, "time", lambda: clock[0])
+    attempts, down = [], [True]
+
+    def send_result(_chat, _topic, text, _key):
+        attempts.append(text)
+        if down[0]:
+            raise TelegramAPIError("sendMessage timed out")
+
+    daemon._telegram = SimpleNamespace(config=config.telegram, send_result=send_result)
+    for _pass in range(200):  # Seventeen minutes of five-second passes.
+        step()
+        clock[0] += 5
+    assert 6 <= len(attempts) <= 10, "a timeout is retried, on a growing wait"
+    assert state.attempts.held() == [] and reports(state) == [], "nobody answering is not a hold"
+    assert state.attempts.last("deliver:telegram:44").outcome == "unreachable"
+    down[0] = False
+    clock[0] += 3600
+    step()
+    step()
+    assert attempts[-2:] == ["Report 1", "Report 2"]
+    assert state.pending_result_receipts() == [] and state.attempts.last("deliver:telegram:44") is None
 
 
 def test_status_names_results_telegram_refused(tmp_path):
@@ -1066,14 +1115,14 @@ def test_status_names_results_telegram_refused(tmp_path):
     assert "Refused by Telegram (24h): telegram:99: message thread not found" in reply
 
 
-def test_status_exposes_undeliverable_receipts(tmp_path):
+def test_status_names_what_is_held_and_why(tmp_path):
     commands = _status_commands(tmp_path)
-    commands.state.save_result_receipt({
-        "owner": "telegram:99", "task_id": None, "source_key": "target_result:missing",
-        "result_text": "Retained", "delivery_error": "route is not a configured Telegram topic",
-    })
+    commands.state.attempts.settle(
+        Attempt("deliver:telegram:99", "route is not a configured Telegram topic"),
+        "refused", "route is not a configured Telegram topic")
     reply = commands("status", None, 1, 42, 7)
-    assert "Undeliverable results: telegram:99: route is not a configured Telegram topic" in reply
+    assert "deliver:telegram:99: route is not a configured Telegram topic" in reply
+    assert "/retry <owner>" in reply
 
 
 def test_status_counts_what_rhythms_recorded_without_sending(tmp_path):
@@ -1091,19 +1140,23 @@ def test_status_counts_what_rhythms_recorded_without_sending(tmp_path):
     assert "Recorded, not sent (24h): 3: rhythm:rem, rhythm:staging" in reply
 
 
-def test_result_diagnostic_write_failure_defers_discovery(tmp_path, monkeypatch):
-    config = _config(tmp_path)
+def test_result_route_write_failure_defers_discovery(tmp_path, monkeypatch):
+    config = StewardConfig.model_validate({
+        **_config(tmp_path).model_dump(),
+        "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"operator": 42}},
+    })
     state = StateDatabase(config.provider.state_db)
     state.save_result_receipt({
         "owner": None, "task_id": None, "target": "external",
         "source_key": "target_result:external", "result_text": "Retained",
     })
-    _, queued, step = _result_pass(tmp_path, config, state)
+    daemon, ran, step = _result_pass(tmp_path, config, state)
+    daemon._telegram = SimpleNamespace(config=config.telegram)
     def unavailable(_receipt):
         raise OSError("receipt store temporarily unavailable")
     monkeypatch.setattr(state, "save_result_receipt", unavailable)
     step()
-    assert not [key for key, _ in queued if key[0] == "result"]
+    assert not [owner for owner in ran if owner.startswith("deliver:")]
     assert not state.result_receipt("target_result:external").get("done")
 
 
@@ -1129,7 +1182,6 @@ def test_task_cards_and_short_commands_keep_the_existing_git_identity(tmp_path):
 
 
 def test_retained_result_progresses_with_every_cognition_worker_occupied(tmp_path):
-    from steward_harness.kernel import Dispatch
     config = StewardConfig.model_validate({
         **_config(tmp_path).model_dump(),
         "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"operator": 42}},
@@ -1138,14 +1190,14 @@ def test_retained_result_progresses_with_every_cognition_worker_occupied(tmp_pat
     state.save_result_receipt({"owner": "telegram:42", "task_id": None,
                                "source_key": "notify:retained", "result_text": "Already known",
                                "reply": "Already known"})
-    dispatch = Dispatch(2)
+    dispatch = Dispatch(2, state.attempts)
     release = threading.Event()
     started = [threading.Event(), threading.Event()]
     def occupy(event):
         event.set()
         assert release.wait(5)
     for n, event in enumerate(started):
-        dispatch.submit(("task", n), lambda event=event: occupy(event))
+        dispatch.submit(Attempt(f"task:{n}"), lambda event=event: occupy(event))
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
     delivered = threading.Event()
     daemon._telegram = SimpleNamespace(config=config.telegram,
@@ -1219,26 +1271,21 @@ def test_world_notices_refresh_only_scoped_repository_labels(tmp_path, monkeypat
             return self
     monkeypatch.setenv('STEWARD_WORLD_EVENTS_URL', 'https://example.test/events')
     monkeypatch.setattr('steward_harness.daemon.Subscription', Subscription)
-    _, queued, step = _result_pass(tmp_path, config, state)
+    _, ran, step = _result_pass(tmp_path, config, state)
     step()
-    assert not [key for key, _ in queued if key[0] == 'repository-reader']
+    assert 'repository-reader:company' not in ran
     callbacks[0]([{'repository': 'two/org-world', 'ref': 'refs/heads/main'},
                   {'repository': 'one/org-world', 'ref': 'refs/heads/other'}])
-    queued.clear()
     step()
-    assert not [key for key, _ in queued if key[0] == 'repository-reader']
+    assert 'repository-reader:company' not in ran
     callbacks[0]([{'repository': 'public/core', 'ref': 'refs/heads/main'}])
-    queued.clear()
     step()
-    work = [work for key, work in queued if key == ('repository-reader', 'company')]
-    assert len(work) == 1
-    work[0]()
+    assert ran.count('repository-reader:company') == 1
     assert state.tasks.transports['company'].upstream_exchange.fallback == 3600
     assert state.tasks.transports['company'].upstream_exchange.pending.is_set()
     assert calls == [config.repositories['company'].path]
-    queued.clear()
     step()
-    assert not [key for key, _ in queued if key[0] == 'repository-reader']
+    assert ran.count('repository-reader:company') == 1
 
 
 def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, monkeypatch):
@@ -1260,21 +1307,21 @@ def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, m
         world=SimpleNamespace(input_cursor=lambda: head[0]), converge=converge)
     monkeypatch.setenv('STEWARD_WORLD_EVENTS_URL', 'https://example.test/events')
     monkeypatch.setattr('steward_harness.daemon.Subscription', Subscription)
-    _, queued, step = _result_pass(tmp_path, config, state, checkpoint)
-    def world_work():
-        queued.clear()
+    _, ran, step = _result_pass(tmp_path, config, state, checkpoint)
+    def exchanged():
+        ran.clear()
         step()
-        return [work for key, work in queued if key == ('world', 'remote')]
-    world_work()[0]()
-    assert not world_work()
+        return 'world:remote' in ran
+    assert exchanged()
+    assert not exchanged()
     callbacks[0]([{'repository': 'unrelated/org-world', 'ref': 'refs/heads/main'}])
-    assert not world_work()
+    assert not exchanged()
     callbacks[0]([{'repository': 'one/org-world', 'ref': 'refs/heads/main'}])
-    world_work()[0]()
+    assert exchanged()
     head[0] = 'b'
-    world_work()[0]()
+    assert exchanged()
     assert exchanges == ['a', 'a', 'b']
-    assert not world_work()
+    assert not exchanged()
 
 
 def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stalls(tmp_path) -> None:
@@ -1316,25 +1363,34 @@ def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stall
     assert daemon._rhythm_health["stalled"] == ["x-posting"]
 
 
-@pytest.mark.parametrize("failure", [
-    RuntimeError("1 task branch(es) could not publish and remain local: task-a"),
-    TimeoutError("task Git push timed out after 120 s"),
-])
-def test_a_failed_task_sync_reaches_the_operator_from_the_pass(tmp_path, failure) -> None:
-    """Startup has no transport to alert through; the pass does, and says so once."""
+def test_task_intake_that_cannot_proceed_is_held_and_one_nobody_answered_is_retried(tmp_path, monkeypatch) -> None:
+    from steward_harness import attempts as attempts_module
+    from steward_harness.task_store import TaskRemoteUnreachable
     config = StewardConfig.model_validate({
         **_config(tmp_path).model_dump(),
         "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"incidents": 42}},
     })
     state = StateDatabase(config.provider.state_db)
+    daemon, ran, step = _result_pass(tmp_path, config, state)
+    daemon._telegram = SimpleNamespace(config=config.telegram, send_result=lambda *args: None)
+    failure = [RuntimeError("divergent task decisions: refs/heads/tasks/task-a")]
     def failing_sync():
-        raise failure
+        raise failure[0]
     state.tasks.sync = failing_sync
-    daemon, queued, step = _result_pass(tmp_path, config, state)
-    for _ in range(2):  # The same condition is said once.
-        queued.clear()
+    for _ in range(3):
+        step()  # Recorded, never raised into the pass.
+    assert ran.count("task-intake") == 1
+    [text] = reports(state)
+    assert "Held task-intake" in text and "divergent task decisions" in text
+
+    # The remote not answering is not a refusal: it is asked again, later each time.
+    state.attempts.release("task-intake")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(attempts_module.time, "time", lambda: clock[0])
+    failure[0] = TaskRemoteUnreachable("task Git fetch failed (exit 128): could not resolve host")
+    ran.clear()
+    for _ in range(60):
         step()
-        [intake] = [work for key, work in queued if key == ("task-intake", "git")]
-        intake()  # Deferred, never raised into the dispatch.
-    [text] = sorted(reports(state))
-    assert "Task store did not sync" in text and str(failure) in text
+        clock[0] += 5
+    assert 4 <= ran.count("task-intake") <= 8
+    assert len(reports(state)) == 1 and state.attempts.held() == []

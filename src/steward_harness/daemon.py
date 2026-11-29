@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import subprocess
@@ -13,6 +14,7 @@ from typing import cast
 from itertools import chain
 from pathlib import Path
 
+from steward_harness.attempts import Attempt, Held, Outcome, unreachable
 from steward_harness.retention import maintain_git, prune_tasks, prune_world_sessions, retire_native_homes
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.cognition import Cognition, CognitionRequest
@@ -21,7 +23,6 @@ from steward_harness.config.schema import (
     TelegramAdapterCommandConfig,
 )
 from steward_harness.conversations import ConversationService
-from steward_harness.telegram.api import TelegramAPIError
 from steward_harness.inbox import EventLog, InboundMessage, Inbox, InboxDrain, Source
 from steward_harness.git import redact_command_output
 from steward_harness.git_transport import (
@@ -54,12 +55,14 @@ from steward_harness.telegram.service import (
     TelegramService,
 )
 from steward_harness.telegram.tasks import app_link, task_card
-from steward_harness.web.health import HealthServer
+from steward_harness.web.health import HealthServer, release_sha
 from steward_harness.web.tasks import TaskBoard, TaskWeb
 from steward_harness.world_events import ExchangeDue, Subscription, github_repository
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Busy, Lease
-from steward_harness.world.turn_checkpoint import WorldTurnCheckpoint, WorldContentConflict, WorldUpdatePending
+from steward_harness.world.turn_checkpoint import (
+    WorldTurnCheckpoint, WorldContentConflict, WorldPathsUncommitted, WorldUpdatePending,
+)
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +113,22 @@ def deferral_cause(error: BaseException) -> str:
         captured = bytes(captured).decode("utf-8", "replace")
     captured = redact_command_output(str(captured), tail=True).strip()
     return f"{detail}: {captured}" if captured else detail
+
+
+#: Failures of an external operation. They end an attempt, never the process.
+OPERATIONAL = (RuntimeError, OSError, subprocess.SubprocessError)
+
+
+def attempted(work: Callable[[], object], declared: tuple[type[BaseException], ...] = OPERATIONAL,
+              ) -> Callable[[], tuple[Outcome, str] | None]:
+    """Lane work whose operational failure is how the attempt ended, for `Dispatch.reap` to record."""
+    def run() -> tuple[Outcome, str] | None:
+        try:
+            work()
+        except declared as error:
+            return ("unreachable" if unreachable(error) else "refused"), deferral_cause(error)
+        return None
+    return run
 
 
 def _controller_executable_refusal(executable: Path) -> str | None:
@@ -167,12 +186,8 @@ class KernelCommands:
         if name == "status":
             owners = tuple(sorted(locked_tasks(
                 self.state.tasks.locks_root)))
-            blocked = [r for r in self.state.pending_result_receipts() if r.get("delivery_error")]
-            delivery = "" if not blocked else "\nUndeliverable results: " + "; ".join(
-                f"{r.get('owner') or r.get('target', 'unowned')}: {r['delivery_error']}"
-                for r in blocked[:10]
-            )
             # Rhythms are silent unless they ask, so their silence is counted.
+            delivery = ""
             refused = self.state.refused_results(time.time() - 86_400)
             if refused:
                 delivery += "\nRefused by Telegram (24h): " + "; ".join(
@@ -541,7 +556,10 @@ class StewardDaemon:
         self._world_events = None
         self._inbox: InboxDrain | None = None
         self._telegram: TelegramService | None = None
-        self._result_dispatch = Dispatch(1)
+        self._result_dispatch: Dispatch | None = None
+        # What an owner with no input of its own is attempted on.
+        self._boot = hashlib.sha256(
+            (release_sha() + config.model_dump_json()).encode()).hexdigest()[:16]
         self._kernel: StewardKernel | None = None
         self._health: HealthServer | None = None
         self._rhythm_health: dict = {}
@@ -583,6 +601,8 @@ class StewardDaemon:
 
     def _start_owned(self) -> Callable[[], None]:
         state = StateDatabase(Path(self.config.provider.state_db).resolve())
+        # A drain takes in-flight children with it: once stopping, a failure records nothing.
+        state.attempts.stopping = self._stop
         state.tasks.remote = self.config.tasks.remote_url
         state.tasks.repositories = set(self.config.repositories)
         state.tasks.default_provider = self.config.provider.default_family
@@ -713,7 +733,7 @@ class StewardDaemon:
             state,
             reconciler,
             tasks,
-            dispatch=Dispatch(self.config.controller.workers),
+            dispatch=Dispatch(self.config.controller.workers, state.attempts, self._boot),
         )
         self._kernel = kernel
 
@@ -744,7 +764,7 @@ class StewardDaemon:
             self._telegram.source if self._telegram is not None else None, desk,
         ) if source is not None]
         if sources:
-            self._inbox = InboxDrain(sources)
+            self._inbox = InboxDrain(sources, state.attempts)
             self._inbox.start()
         return self._pass(state, conversations, kernel, incidents, desk_events, checkpoint)
 
@@ -845,6 +865,8 @@ class StewardDaemon:
         """
         dispatch = kernel.dispatch
         paused = state.paused
+        if self._result_dispatch is None:
+            self._result_dispatch = Dispatch(1, state.attempts, self._boot)
 
         def deliver_result(owner: ConversationId) -> None:
             """Report one finished task back to the transport that admitted it."""
@@ -854,12 +876,11 @@ class StewardDaemon:
                 sending.append(source_key)
                 if owner.kind == "desk" and desk_events is not None:
                     desk_events.append("reply", text, source_key)
-                elif owner.kind == "telegram" and self._telegram is not None:
+                else:
+                    assert self._telegram is not None  # `route_error` named anything else
                     self._telegram.send_result(
                         self._telegram.config.chat_id, int(owner.reference), text, source_key,
                     )
-                else:
-                    raise OSError(f"result transport unavailable for {owner}")
             try:
                 conversations.deliver_task_result(owner, send=send)
             except TelegramContentRejected as error:
@@ -868,20 +889,21 @@ class StewardDaemon:
                 # it would keep every later result for this owner behind it.
                 receipt = state.result_receipt(sending[-1]) if sending else {}
                 if receipt:
-                    receipt.pop("delivery_error", None)
                     receipt.update(done=True, rejected=str(error), rejected_at=time.time())
                     state.save_result_receipt(receipt)
-                log.error("task result for %s refused by Telegram: %s", owner, error)
-            except (Busy, ConversationBusy, GitTransportError, TelegramAPIError,
-                    OSError, subprocess.TimeoutExpired, WorldContentConflict,
-                    WorldUpdatePending, subprocess.CalledProcessError) as error:
-                log.info("task result deferred: %s", deferral_cause(error))
+                state.attempts.report(f"deliver:{owner}", f"⚠️ Telegram refused a result for {owner}, "
+                                      f"so it is settled and not sent again: {error}")
+
+        def undeliverable(owner: ConversationId, error: str) -> tuple[Outcome, str]:
+            # Freeze the selected outcome before its route's diagnostic.
+            state.retain_pending_result(owner)
+            return "refused", error
 
         def probes() -> Iterator[Owner]:
             if paused():
                 return
             for name in self.config.pipelines:
-                yield ("probe", name), lambda name=name: incidents.observe(name)
+                yield Attempt(f"probe:{name}"), lambda name=name: incidents.observe(name)
 
         def rhythm() -> Iterator[Owner]:
             now = time.time()
@@ -902,15 +924,16 @@ class StewardDaemon:
                     f"{int(observations[name]['evidence_age_seconds'] // 60)} minutes despite an "
                     f"unconditional {self.config.rhythms[name].schedule}s schedule. Admission may be "
                     f"silently broken; check `/rhythm list` and the controller log.")
-            yield ("rhythms",), self._procedures.advance_rhythms
+            yield Attempt("rhythms"), self._procedures.advance_rhythms
             # One world writer; choose fresh due work when its queued slot runs.
             if any(value['eligible'] for value in observations.values()):
-                yield ("rhythm", "world"), lambda: self._procedures.advance_world_rhythm(conversations)
+                yield (Attempt("rhythm:world", model=True),
+                       lambda: self._procedures.advance_world_rhythm(conversations))
 
         def targets() -> Iterator[Owner]:
             for name in self.config.targets:
                 if self._targets.due(name):
-                    yield ("target", name), lambda name=name: log.info(self._targets.advance(name))
+                    yield Attempt(f"target:{name}"), lambda name=name: log.info(self._targets.advance(name))
 
         def route_error(owner: ConversationId) -> str | None:
             if owner.kind == "telegram":
@@ -929,12 +952,6 @@ class StewardDaemon:
             elif owner.kind != "desk" or desk_events is None:
                 return f"result transport unavailable for {owner}"
             return None
-
-        def record_error(receipt: dict, error: str) -> None:
-            if receipt.get("delivery_error") != error:
-                receipt["delivery_error"] = error
-                state.save_result_receipt(receipt)
-                log.warning("result %s deferred: %s", receipt["source_key"], error)
 
         reminded = [None]
 
@@ -959,23 +976,20 @@ class StewardDaemon:
                 route = (("telegram", str(topic)) if topic is not None else
                          ("desk", "operator") if desk_events is not None else None)
                 if route is None:
-                    record_error(receipt, "no configured operator result route")
-                    continue
+                    continue  # Nowhere to say so either; it waits for a route.
                 owner = state.get_or_create_conversation(
                     *route, provider=state.tasks.default_provider,
                     profile=state.tasks.default_profile,
                 ).conversation_id
                 receipt["owner"] = str(owner)
-                receipt.pop("delivery_error", None)
                 state.save_result_receipt(receipt)
             for owner in state.pending_task_result_conversations():
+                # The route is this attempt's input: a result held for want of
+                # one is delivered on the pass that finds it usable again.
                 error = route_error(owner)
-                if error:
-                    receipt = state.retain_pending_result(owner)
-                    if receipt is not None:
-                        record_error(receipt, error)
-                    continue
-                yield ("result", owner), lambda owner=owner: deliver_result(owner)
+                yield (Attempt(f"deliver:{owner}", error or "routable"),
+                       (lambda owner=owner, error=error: undeliverable(owner, error)) if error
+                       else attempted(lambda owner=owner: deliver_result(owner)))
 
         def results() -> Iterator[Owner]:
             try:
@@ -1025,49 +1039,45 @@ class StewardDaemon:
             exchange.begin()
             try:
                 published = checkpoint.converge()
-            except (Busy, GitTransportError, OSError, RuntimeError,
-                    subprocess.TimeoutExpired, WorldContentConflict, WorldUpdatePending) as error:
+            except (Held, WorldPathsUncommitted, WorldContentConflict):
+                # The fetch answered; only the integration or push is held.
+                # Continue observing both sides on notices and the fallback.
+                exchange.finish(checkpoint.world.input_cursor(), True)
+                return
+            except BaseException:
                 exchange.finish(None, False)
-                log.warning("world remote deferred: %s", deferral_cause(error))
-            else:
-                observed = checkpoint.transport.observed_tip()
-                exchange.finish(published or (observed[0] if observed else None), bool(published or observed))
-                if published:
-                    log.info("world published %s", published)
+                raise
+            observed = checkpoint.transport.observed_tip()
+            exchange.finish(published or (observed[0] if observed else None), bool(published or observed))
+            if published:
+                log.info("world published %s", published)
 
         def world_remote() -> Iterator[Owner]:
             # Publication, like repository publication, continues while paused.
             if checkpoint is None or checkpoint.transport is None:
                 return
-            if exchange.due(checkpoint.world.input_cursor()):
-                yield ("world", "remote"), converge_world
+            head = checkpoint.world.input_cursor()
+            if exchange.due(head):
+                yield Attempt("world:remote", head), attempted(converge_world)
 
         def refresh_reader(name, transport, due):
             due.begin()
             try:
                 with repository_lease(state, name):
                     transport.sync_remote_to_agent(self.config.repositories[name].path, self.broker)
-            except (Busy, GitTransportError, OSError, RuntimeError) as error:
+            except BaseException:
                 due.finish(None, False)
-                log.warning("repository reader %s deferred: %s", name, deferral_cause(error))
-            else:
-                due.finish(None, True)
+                raise
+            due.finish(None, True)
 
         def repository_notices() -> Iterator[Owner]:
             for name, (transport, due) in readers.items():
                 # Only a scoped notice confirms that this reader is subscribed.
                 if (due.pending.is_set() or due.deadline) and due.due(None):
-                    yield ("repository-reader", name), lambda n=name, t=transport, d=due: refresh_reader(n, t, d)
+                    yield (Attempt(f"repository-reader:{name}"),
+                           attempted(lambda n=name, t=transport, d=due: refresh_reader(n, t, d)))
 
         lanes = (kernel.owners, probes, rhythm, targets, world_remote, repository_notices)
-
-        def sync_tasks():
-            try:
-                state.tasks.sync()
-            except (RuntimeError, ValueError, OSError) as error:
-                log.warning("task intake deferred: %s", deferral_cause(error))
-                state.attempts.report("tasks-sync", "⚠️ Task store did not sync: "
-                                      + deferral_cause(error)[:1500])
 
         next_retention = 0.0
 
@@ -1093,19 +1103,21 @@ class StewardDaemon:
         def step() -> None:
             nonlocal next_retention
             if time.monotonic() >= next_retention:
-                dispatch.submit(("workspace-retention",), retain_workspaces)
+                dispatch.submit(Attempt("workspace-retention"), retain_workspaces)
                 next_retention = time.monotonic() + 3600
             elif self._storage_short.is_set():
                 self._storage_short.clear()
-                dispatch.submit(("workspace-retention",), reclaim_sessions)
-            kernel.dispatch.submit(("task-intake", "git"), sync_tasks)
+                dispatch.submit(Attempt("workspace-retention"), reclaim_sessions)
+            # A branch the remote refuses is held by `sync` itself; what is
+            # left to fail here is the store or its remote as a whole.
+            dispatch.submit(Attempt("task-intake"), attempted(state.tasks.sync, (*OPERATIONAL, ValueError)))
             dispatch.reap()
             self._result_dispatch.reap()
-            for key, work in results():
-                self._result_dispatch.submit(key, work)
+            for attempt, work in results():
+                self._result_dispatch.submit(attempt, work)
             kernel.tasks.flush_inputs()
-            for key, work in chain.from_iterable(lane() for lane in lanes):
-                dispatch.submit(key, work)
+            for attempt, work in chain.from_iterable(lane() for lane in lanes):
+                dispatch.submit(attempt, work)
 
         return step
 
@@ -1235,7 +1247,8 @@ class StewardDaemon:
             # on them indefinitely unless they are asked to end first.
             self._kernel.tasks.interrupt_running()
             self._kernel.stop()
-        self._result_dispatch.stop()
+        if self._result_dispatch is not None:
+            self._result_dispatch.stop()
         # Inbound answers reply through Telegram, so they finish before it closes.
         if self._inbox is not None:
             self._inbox.stop()

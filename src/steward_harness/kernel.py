@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 
+from .attempts import Attempt, Attempts
 from .config.schema import ControllerConfig
 from .repository_reconciler import RepositoryReconciler
 from .state import StateDatabase
 from .task_runner import TaskRunner
 from .lease import Busy, Lease
 
-# What a lane yields: who the work belongs to, and the work.
-Owner = tuple[Hashable, Callable[[], object]]
+# What a lane yields: the attempt, and the work that makes it. Work that ended
+# short of moving returns how and why, as `(outcome, detail)`.
+Owner = tuple[Attempt, Callable[[], object]]
 
 
 def repository_lease(state: StateDatabase, repository: str) -> Lease:
@@ -52,13 +54,19 @@ class Dispatch:
     a pass does not enqueue a second copy of a job already queued, which would
     grow the backlog by one entry per poll. With it the backlog holds at most
     one entry per owner, so nobody waits behind a duplicate of themselves.
+
+    Whether an owner is attempted at all is the one attempt rule: `submit`
+    asks it and `reap` records how the work ended, so no lane keeps a retry
+    clock of its own. An owner that names no input is attempted on the
+    running release and configuration.
     """
 
-    def __init__(self, workers: int) -> None:
+    def __init__(self, workers: int, attempts: Attempts, boot: str = "") -> None:
         self._pool = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="steward"
         )
-        self._inflight: dict[Hashable, Future] = {}
+        self.attempts, self.boot = attempts, boot
+        self._inflight: dict[str, tuple[Attempt, Future]] = {}
 
     def reap(self) -> None:
         """Free finished slots, re-raising a worker's exception in the caller.
@@ -66,20 +74,25 @@ class Dispatch:
         This is the whole of fault propagation. A fault leaves the pass, then
         `run_forever`, then the process, and the service manager restarts it.
         """
-        for key in [key for key, job in self._inflight.items() if job.done()]:
-            self._inflight.pop(key).result()
+        for owner in [owner for owner, (_, job) in self._inflight.items() if job.done()]:
+            attempt, job = self._inflight.pop(owner)
+            ended = job.result()
+            self.attempts.settle(attempt, *(ended if isinstance(ended, tuple) else ("moved",)))
 
-    def submit(self, key: Hashable, work: Callable[[], object]) -> None:
-        if key not in self._inflight:
-            self._inflight[key] = self._pool.submit(work)
+    def submit(self, attempt: Attempt, work: Callable[[], object]) -> None:
+        if not attempt.input:
+            attempt = Attempt(attempt.owner, self.boot, attempt.model, attempt.cause)
+        if attempt.owner not in self._inflight and self.attempts.due(attempt):
+            self._inflight[attempt.owner] = attempt, self._pool.submit(work)
 
     def observation(self) -> dict:
         """Current worker pressure, derived from the executor's existing futures."""
-        return {"running": sum(job.running() for job in self._inflight.values()),
-                "queued": sum(not job.running() and not job.done() for job in self._inflight.values()),
-                "world": ("running" if self._inflight[("rhythm", "world")].running() else "queued")
-                if ("rhythm", "world") in self._inflight and not self._inflight[("rhythm", "world")].done()
-                else "idle"}
+        jobs = {owner: job for owner, (_, job) in self._inflight.items()}
+        world = jobs.get("rhythm:world")
+        return {"running": sum(job.running() for job in jobs.values()),
+                "queued": sum(not job.running() and not job.done() for job in jobs.values()),
+                "world": "idle" if world is None or world.done()
+                else "running" if world.running() else "queued"}
 
     def stop(self) -> None:
         # Queued owners remain derivable from durable state after restart.
@@ -102,7 +115,7 @@ class StewardKernel:
         self.reconciler = reconciler
         self.tasks = tasks
         # Shared with every other thing the steward schedules for itself.
-        self.dispatch = dispatch or Dispatch(ControllerConfig().workers)
+        self.dispatch = dispatch or Dispatch(ControllerConfig().workers, state.attempts)
 
     def owners(self) -> Iterator[Owner]:
         """Every owner this kernel would advance right now, as work to run.
@@ -124,16 +137,15 @@ class StewardKernel:
         returns having done nothing when nothing is owed.
         """
         if not self.state.paused():
-            owed = (task.task_id for task in self.state.tasks.all()
-                    if task.dispatchable)
-            for task_id in owed:
-                yield ("task", task_id), lambda task_id=task_id: self.tasks.prepare(
-                    task_id
-                )
+            for task in self.state.tasks.all():
+                if task.dispatchable:
+                    # Every decision and input is a commit on the task's ref.
+                    yield (Attempt(f"task:{task.task_id}", task.revision, model=True),
+                           lambda task_id=task.task_id: self.tasks.prepare(task_id))
 
         for repository in self.reconciler.repositories:
             yield (
-                ("repository", repository),
+                Attempt(f"repository:{repository}"),
                 lambda repository=repository: self._advance_repository(repository),
             )
 

@@ -33,8 +33,6 @@ def test_target_feedback_follows_exact_owner_transitions_and_restarts(tmp_path, 
     # sees every one of them, just up to SATISFIED_REOBSERVE_SECONDS later; the
     # subject here is which receipts reach which owner, so observe every pass.
     monkeypatch.setattr("steward_harness.targets.SATISFIED_REOBSERVE_SECONDS", 0.0)
-    # Likewise the failure here is an outcome at once, not after five minutes.
-    monkeypatch.setattr("steward_harness.targets.FAILURE_PERSISTS_SECONDS", 0.0)
     bare, clone = _repository(tmp_path)
     adapter = InvestigationAdapter()
     root = tmp_path / "state"

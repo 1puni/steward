@@ -63,7 +63,7 @@ def _drain(service: "TelegramService", timeout: float = 10.0) -> None:
     A message deferred forever keeps it busy, so such a test arranges for
     request_stop() to be reached.
     """
-    drain = InboxDrain([service.source])
+    drain = InboxDrain([service.source], service._state.attempts)
     drain.start()
     deadline = time.monotonic() + timeout
     try:
@@ -933,7 +933,7 @@ def test_controller_command_overtakes_an_already_active_turn(
     # a real network request inside this bounded concurrency regression.
     monkeypatch.setattr(service.api, "send_chat_action", lambda *args, **kwargs: None)
 
-    drain = InboxDrain([service.source])
+    drain = InboxDrain([service.source], service._state.attempts)
     service.start()
     drain.start()
     try:

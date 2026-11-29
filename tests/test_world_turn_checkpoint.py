@@ -829,3 +829,90 @@ def test_a_checkout_cut_short_leaves_nothing_to_resume(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(checkpoint, "_git", git)
     assert (checkpoint.checkout(workspace_id="owner").path / "kept.md").read_text() == "the world\n"
+
+
+def _retained(checkpoint):
+    """The one prepared turn still waiting to be applied, and how to accept it."""
+    [row] = checkpoint.state.pending_turns()
+    event_id = row["turn_id"]
+    return event_id, lambda: checkpoint.state.accept_turn(event_id)
+
+
+def test_an_application_a_stray_edit_refuses_is_attempted_once_until_the_edit_goes(tmp_path, monkeypatch):
+    """One attempt and one report per blocked input; clearing the path needs no operator.
+
+    2026-09-19: one untracked file refused every world turn, retried every
+    35 seconds. 2026-10-07..12: a stray live-world edit refused one Staging
+    candidate every 16 seconds for five days.
+    """
+    from state_fixtures import reports
+    world = _git_world(tmp_path / "world")
+    (world.root / "note.md").write_text("committed\n")
+    _commit_all(world.root, "seed note.md")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="conversation-first")
+    (turn.path / "note.md").write_text("from the turn\n")
+    (world.root / "note.md").write_text("edited in place, uncommitted\n")
+    with pytest.raises(WorldUpdatePending, match="uncommitted work on paths"):
+        _finish(checkpoint, turn, "turn_" + "e" * 32, "hi", "hello there")
+    event_id, accept = _retained(checkpoint)
+
+    # Every later message, rhythm pass and restart asks again. None of them
+    # reaches the world: the answer on this input is already known.
+    for _replay in range(3):
+        restarted = _checkpoint(world, tmp_path)
+        merges = []
+        monkeypatch.setattr(restarted, "_apply_revision", merges.append)
+        with pytest.raises(WorldUpdatePending, match="is held: .*note.md"):
+            restarted.apply(event_id, accept)
+        assert merges == []
+    [text] = reports(checkpoint.state)
+    assert f"Held apply:{event_id}" in text and "note.md" in text
+
+    # Unrelated dirt is not this application's input.
+    (world.root / "delivery.png").write_bytes(b"\x89PNG")
+    with pytest.raises(WorldUpdatePending, match="is held"):
+        checkpoint.apply(event_id, accept)
+
+    _git("checkout", "--", "note.md", cwd=world.root)
+    checkpoint.apply(event_id, accept)
+    assert (world.root / "note.md").read_text() == "from the turn\n"
+    assert len(_episodes(world.root)) == 1
+    assert checkpoint.state.attempts.held() == [] and len(reports(checkpoint.state)) == 1
+
+
+def test_an_unresolved_conflict_runs_its_resolver_once_per_world_head(tmp_path):
+    """A retained candidate is not reconciled again on the input that already refused it.
+
+    Each replay of a conflicted turn (a requeued message every second, the
+    remote exchange every minute) used to start the resolver model again.
+    """
+    from state_fixtures import reports
+    world = _git_world(tmp_path / "world")
+    (world.root / "shared.md").write_text("value: 0\n")
+    _commit_all(world.root, "seed shared.md")
+    checkpoint = _checkpoint(world, tmp_path)
+    resolver_runs = []
+    checkpoint.resolve_turn = resolver_runs.append
+    turn = checkpoint.checkout(workspace_id="conversation-first")
+    (world.root / "shared.md").write_text("value: 1\n")
+    _commit_all(world.root, "steward: checkpoint turn_conflict")
+    (turn.path / "shared.md").write_text("value: 2\n")
+    with pytest.raises(RuntimeError, match="world content conflict"):
+        _finish(checkpoint, turn, "turn_" + "c" * 32, "hi", "hello there")
+    event_id, accept = _retained(checkpoint)
+    ran = len(resolver_runs)
+    assert ran >= 1
+
+    for _replay in range(4):
+        with pytest.raises(WorldUpdatePending, match="is held: .*world content conflict"):
+            checkpoint.apply(event_id, accept)
+    assert len(resolver_runs) == ran and len(reports(checkpoint.state)) == 1
+    assert not list(checkpoint.worktrees_root.glob("integration-*"))
+
+    # The world moving is new input: one more attempt, and one more answer.
+    (world.root / "other.md").write_text("from someone else\n")
+    _commit_all(world.root, "steward: checkpoint turn_other")
+    with pytest.raises(RuntimeError, match="world content conflict"):
+        checkpoint.apply(event_id, accept)
+    assert len(resolver_runs) == 2 * ran

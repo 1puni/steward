@@ -406,7 +406,7 @@ class TelegramService:
             return
         settle(Source(self.inbox, partial(
             self.answer, max_wait_seconds=_POLL_THREAD_MAX_WAIT, live=live,
-        ), self.defers), message)
+        ), self.defers), message, self._state.attempts)
 
     def _admits(self, chat_id: object, user_id: object, topic_id: object) -> bool | None:
         """This chat, an admitted sender, and not a passive topic.

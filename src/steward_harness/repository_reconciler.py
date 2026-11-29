@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+from steward_harness.attempts import Attempt
 from steward_harness.config.schema import RepositoryConfig
 from steward_harness.git_transport import (
     ControllerGitTransport,
@@ -133,6 +134,13 @@ class RepositoryReconciler:
         and never reaches here again.
         """
         base = transport.sync_remote_to_agent(repository.path, self.broker)
+        # Gated work is pushed once per remote tip: a remote that refused it
+        # without moving answers the same again, and the gates are not free.
+        attempt = Attempt(f"publish:{task.task_id}", f"{head}:{base}")
+        if not self.state.attempts.due(attempt):
+            self.last_outcome[task.repository] = (
+                f"{task.task_id}: publication held until the task or {transport.branch} moves")
+            return None
         # A fresh machine may have only the accepted task graph.
         try:
             self.state.tasks.restore_work(task.task_id, repository, self.broker)
@@ -186,8 +194,15 @@ class RepositoryReconciler:
             if not landed:
                 self.last_outcome[task.repository] = f"{task.task_id}: remote moved or refused; candidate will be revalidated"
                 # The remote moved first, or refused. Both leave the branch exactly
-                # as it was, which still says there is work to publish.
+                # as it was, which still says there is work to publish. A remote
+                # that moved is a new input; one that did not has answered no.
+                observed = transport.observed_tip()
+                if observed is not None and observed[0] == prepared.base_sha:
+                    self.state.attempts.settle(attempt, "refused", (
+                        f"{transport.branch} of {task.repository} did not take "
+                        f"{prepared.tested_sha} and did not move"))
                 return None
+            self.state.attempts.settle(attempt, "moved")
             self.last_outcome[task.repository] = f"{task.task_id}: published {prepared.tested_sha}"
             return task.task_id
         finally:

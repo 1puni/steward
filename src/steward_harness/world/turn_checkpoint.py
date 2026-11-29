@@ -13,10 +13,12 @@ import re
 import subprocess
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from steward_harness.attempts import Attempt, Held
 from steward_harness.git import (
     git_operation_paths,
     ISOLATED_GIT_ENV,
@@ -42,6 +44,15 @@ _NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py"
 
 class WorldUpdatePending(RuntimeError):
     """An exact world application must be recovered before another writer."""
+
+    #: The world moved or is occupied; see `attempts.unreachable`.
+    unreachable = True
+
+
+class WorldPathsUncommitted(WorldUpdatePending):
+    """Uncommitted world work sits on paths this revision writes: the same answer until they change."""
+
+    unreachable = False
 
 
 class WorldContentConflict(RuntimeError):
@@ -268,12 +279,33 @@ class WorldTurnCheckpoint:
 
         The world branch only fast-forwards under the lease, so its history
         since the turn's base answers whether the turn already applied.
+
+        One application is one attempt on the candidate, the world head and
+        the uncommitted paths in its way. Refused on those (a conflict the
+        resolver could not settle, a stray edit), it is held until one of
+        them changes, so no replay runs the resolver on the same input again.
         """
+        with self.lease:
+            row = self.state.prepared_turn(event_id)
+            if row is None or row["world_root"] != str(self.world.root):
+                raise ValueError("prepared turn belongs to another world")
+            head = self.world.input_cursor()
+            if row["state"] == "completed" or self._applied(event_id, row["base_sha"], head):
+                self.state.attempts.settle(Attempt(f"apply:{event_id}"), "moved")
+                return finalize()
+            blocking = sorted(self._dirty_paths() & self._paths_applied_by(row["candidate_sha"]))
+            attempt = Attempt(f"apply:{event_id}", hashlib.sha256(json.dumps(
+                [row["candidate_sha"], head, blocking]).encode()).hexdigest(), model=True)
+        try:
+            with self.state.attempts.attempting(attempt):
+                return self._apply(event_id, finalize)
+        except Held as held:
+            raise WorldUpdatePending(f"{held}; candidate retained") from None
+
+    def _apply(self, event_id: str, finalize: Callable[[], object]) -> object:
         for _round in range(2):
             with self.lease:
                 row = self.state.prepared_turn(event_id)
-                if row is None or row["world_root"] != str(self.world.root):
-                    raise ValueError("prepared turn belongs to another world")
                 if row["state"] == "completed":
                     return finalize()
                 head = self.world.input_cursor()
@@ -320,41 +352,53 @@ class WorldTurnCheckpoint:
             return None
         remote = self.transport.fetch()
         ref = self.transport.remote_ref
+        # The fetch is an observation. A refused merge must keep observing
+        # both writers so that a changed remote or a cleared path can unblock it.
+        owner = "world:integrate"
         for _round in range(2):
-            with self.lease:
-                self.transport.push_to_agent(self.world.root, self.broker, f"+{ref}:{ref}")
-                head = self.world.input_cursor()
-                if self._is_ancestor(remote, head):
-                    break
-                if self._is_ancestor(head, remote):
-                    self._apply_revision(remote)
-                    return None
-                integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
-                self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
-                          timeout=MATERIALIZE_SECONDS)
-            try:
-                error = merge_git(integration, ref, "world-remote", broker=self.broker,
-                                  resolve_turn=self.resolve_turn)
-                if error is not None:
-                    raise WorldContentConflict(f"world remote conflicts with the world: {error}")
-                merged = self._git(integration, "rev-parse", "HEAD").stdout.strip()
+            with ExitStack() as integration_attempt:
                 with self.lease:
-                    # A turn may have been accepted while the merge ran.
-                    if self.world.input_cursor() != head:
-                        continue
-                    self._apply_revision(merged)
-                    head = merged
-                    break
-            finally:
-                self._remove_worktree(integration)
+                    self.transport.push_to_agent(self.world.root, self.broker, f"+{ref}:{ref}")
+                    head = self.world.input_cursor()
+                    if self._is_ancestor(remote, head):
+                        self.state.attempts.settle(Attempt(owner), "moved")
+                        break
+                    fast_forward = self._is_ancestor(head, remote)
+                    blocking = sorted(self._dirty_paths() & self._paths_applied_by(remote))
+                    attempt = Attempt(owner, json.dumps([head, remote, blocking]), model=not fast_forward)
+                    integration_attempt.enter_context(self.state.attempts.attempting(attempt))
+                    if fast_forward:
+                        self._apply_revision(remote)
+                        return None
+                    integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
+                    self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
+                              timeout=MATERIALIZE_SECONDS)
+                try:
+                    error = merge_git(integration, remote, "world-remote", broker=self.broker,
+                                      resolve_turn=self.resolve_turn)
+                    if error is not None:
+                        raise WorldContentConflict(f"world remote conflicts with the world: {error}")
+                    merged = self._git(integration, "rev-parse", "HEAD").stdout.strip()
+                    with self.lease:
+                        if self.world.input_cursor() != head:
+                            continue
+                        self._apply_revision(merged)
+                        head = merged
+                        break
+                finally:
+                    self._remove_worktree(integration)
         else:
             raise WorldUpdatePending("world moved while taking in its remote; retried next pass")
         if head == remote:
+            self.state.attempts.settle(Attempt("world:publish"), "moved")
             return None
-        self.transport.fetch_from_agent(self.world.root, self.broker,
-                                        f"+{head}:refs/steward/world/published")
-        if not self.transport.push_candidate(head, remote):
-            raise WorldUpdatePending("world remote moved during publication; retried next pass")
+        with self.state.attempts.attempting(Attempt("world:publish", f"{head}:{remote}")):
+            self.transport.fetch_from_agent(self.world.root, self.broker,
+                                            f"+{head}:refs/steward/world/published")
+            if not self.transport.push_candidate(head, remote):
+                if self.transport.fetch() != remote:
+                    raise WorldUpdatePending("world remote moved during publication; retried next pass")
+                raise WorldContentConflict("world remote refused publication of the same revision")
         return head
 
     def _is_ancestor(self, ancestor: str, descendant: str) -> bool:
@@ -377,7 +421,7 @@ class WorldTurnCheckpoint:
     def _apply_revision(self, sha: str) -> None:
         collisions = self._dirty_paths() & self._paths_applied_by(sha)
         if collisions:
-            raise WorldUpdatePending(
+            raise WorldPathsUncommitted(
                 "world has uncommitted work on paths this revision applies; "
                 f"application retained: {', '.join(sorted(collisions)[:5])}"
             )

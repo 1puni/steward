@@ -90,6 +90,11 @@ class Hold:
 class Held(Exception):
     """This owner is not attempted now: held on its input, waiting, or already running."""
 
+    def __init__(self, message: str, refused: bool = False) -> None:
+        super().__init__(message)
+        #: The other side answered no to this input; waiting will not change it.
+        self.refused = refused
+
 
 def backoff(count: int) -> float:
     return min(2.0 ** min(count, 12), BACKOFF_CAP_SECONDS)
@@ -123,6 +128,7 @@ class Attempts:
         #: children with it, so a failure seen from then on established nothing.
         self.stopping = threading.Event()
         self._lock = threading.Lock()
+        self._notice_lock = threading.Lock()
         self._running: set[str] = set()
 
     def _rows(self, where: str = "", *arguments: str) -> list[Last]:
@@ -146,7 +152,7 @@ class Attempts:
     def due(self, attempt: Attempt) -> bool:
         return self.verdict(attempt) is None
 
-    def settle(self, attempt: Attempt, outcome: Outcome, detail: str = "") -> None:
+    def settle(self, attempt: Attempt, outcome: Outcome, detail: str = "", *, report_hold: bool = True) -> None:
         """Record how an attempt ended, and say a new hold once."""
         previous = self.last(attempt.owner)
         if outcome == "moved":
@@ -160,29 +166,47 @@ class Attempts:
         repeated = (previous is not None and previous.outcome == outcome
                     and (outcome == "unreachable" or previous.input == attempt.input))
         count = previous.count + 1 if repeated else 1
-        now = datetime.now(UTC).isoformat()
+        now = datetime.fromtimestamp(time.time(), UTC).isoformat()
         first_at = previous.first_at if repeated else now
         detail = redact_command_output(detail, tail=True) or outcome
         owner = attempt.owner
-        if outcome in HELD and not repeated:
-            self.report(owner, (
+        notice = None
+        if outcome in HELD and not repeated and report_hold:
+            notice = (
                 f"⚠️ Held {owner}: {detail}\n"
                 + (f"Caused by {attempt.cause}. " if attempt.cause else "")
                 + "It is not attempted again until its input changes"
                 + ("" if attempt.model else ", or once a day")
-                + f", or `/retry {owner}`."), f"{attempt.input}:{first_at}")
+                + f", or `/retry {owner}`.")
         elif outcome == "unreachable" and backoff(count - 1) < BACKOFF_CAP_SECONDS == backoff(count):
-            self.report(owner, (
+            notice = (
                 f"⚠️ {owner} has had no answer in {count} attempts since {first_at[:16]}Z: "
-                f"{detail}\nIt is still tried every hour, or at once on `/retry {owner}`."),
-                f"{attempt.input}:{first_at}")
+                f"{detail}\nIt is still tried every hour, or at once on `/retry {owner}`.")
         with self._state.connect(write=True) as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (owner, attempt.input, outcome, detail, count, first_at, now))
 
+            if notice:
+                connection.execute(
+                    "INSERT INTO attempt_notices VALUES (?, ?, ?)",
+                    (owner, f"{attempt.input}:{first_at}", notice))
+        if notice:
+            self.flush_reports()
+
+    def flush_reports(self) -> None:
+        """Finish receipt writes interrupted after the attempt was recorded."""
+        with self._notice_lock:
+            with self._state.connect() as connection:
+                pending = connection.execute("SELECT * FROM attempt_notices").fetchall()
+            for owner, identity, notice in pending:
+                self.report(owner, notice, identity)
+                with self._state.connect(write=True) as connection:
+                    connection.execute("DELETE FROM attempt_notices WHERE owner=? AND identity=?",
+                                       (owner, identity))
+
     @contextmanager
-    def attempting(self, attempt: Attempt) -> Iterator[None]:
+    def attempting(self, attempt: Attempt, *, report_hold: bool = True) -> Iterator[None]:
         """Run the body as one attempt: refused while held, settled by how it ends."""
         with self._lock:
             if attempt.owner in self._running:
@@ -190,15 +214,16 @@ class Attempts:
             self._running.add(attempt.owner)
         try:
             verdict = self.verdict(attempt)
+            if isinstance(verdict, Hold):
+                raise Held(f"{attempt.owner} is held: {verdict.detail}", refused=True)
             if verdict is not None:
-                raise Held(f"{attempt.owner} is held: {verdict.detail}" if isinstance(verdict, Hold)
-                           else f"{attempt.owner} waits {verdict.until - time.time():.0f}s "
-                                "after an attempt nobody answered")
+                raise Held(f"{attempt.owner} waits {verdict.until - time.time():.0f}s "
+                           "after an attempt nobody answered")
             try:
                 yield
             except Exception as error:
                 self.settle(attempt, "unreachable" if unreachable(error) else "refused",
-                            f"{type(error).__name__}: {error}")
+                            f"{type(error).__name__}: {error}", report_hold=report_hold)
                 raise
             self.settle(attempt, "moved")
         finally:

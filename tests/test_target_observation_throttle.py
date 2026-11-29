@@ -168,46 +168,63 @@ def test_progress_is_never_delivered_and_live_is_delivered_once(tmp_path, monkey
         assert live["owner"] is None and live["task_id"] is None
 
 
-def test_a_failure_that_recovers_before_it_persists_is_never_told(tmp_path, monkeypatch):
+def test_shutdown_driver_failures_are_not_delivered(tmp_path, monkeypatch):
     with _harness(tmp_path) as (daemon, _clone, _calls):
         target = _Script(daemon._targets, monkeypatch)
-        target.step("ready", at=0)
-        # The controller's shutdown drain: observe exits 1 for a pass or two.
-        target.step("failed", at=10)
-        target.step("failed", at=20)
-        target.step("ready", at=30)
-        # Flapping under the window is not a stream of outages.
-        for at in range(40, 1000, 20):
-            target.step("failed" if at % 40 else "ready", at=at)
+        target.step("ready")
+        daemon._targets.state.attempts.stopping.set()
+        target.step("failed")
         assert [r["observation"][1] for r in target.receipts()] == ["satisfied"]
 
 
-def test_a_persistent_failure_is_told_once_and_its_recovery_once(tmp_path, monkeypatch):
+def test_pending_apply_wait_grows_across_retries_and_restart(tmp_path, monkeypatch):
+    from steward_harness import attempts
+
     with _harness(tmp_path) as (daemon, _clone, _calls):
-        target = _Script(daemon._targets, monkeypatch)
-        target.step("ready", at=0)
-        target.step("failed", at=10)
-        # Busy in between does not restart the clock on a failing target.
-        target.step("busy", at=200)
-        target.step("failed", at=299)
-        assert len(target.receipts()) == 1
-        target.step("failed", at=310)
-        # Driver-reported block and an exception are the same outcome.
-        target.step("blocked", at=320)
-        target.step("failed", at=900)
-        live, failed = target.receipts()
-        assert failed["observation"] == [live["observation"][0], "failed"]
-        assert failed["reply"].startswith("production is not reaching ")
-        assert "observe failed (exit 1)" in failed["reply"]
-        target.step("ready", at=910)
-        target.step("ready", at=920)
-        assert len(target.receipts()) == 3
-        assert target.receipts()[-1]["reply"].startswith("production recovered and reached ")
+        targets = daemon._targets
+        target = _Script(targets, monkeypatch)
+        monkeypatch.setattr(attempts, "time", SimpleNamespace(time=lambda: target.now))
+        target.step("pending", at=0)
+        target.step("pending", at=1)
+        assert targets.state.attempts.last("target-apply:production").count == 1
+        restarted = Targets(targets.config, targets.state, targets.transports, targets.procedures)
+        target = _Script(restarted, monkeypatch)
+        target.step("pending", at=2)
+        target.step("pending", at=5)
+        assert targets.state.attempts.last("target-apply:production").count == 2
+        target.step("ready", at=5)
+        assert targets.state.attempts.last("target-apply:production") is None
+
+
+def test_refused_apply_waits_for_new_revision_and_delivers_one_outcome(tmp_path, monkeypatch):
+    with _harness(tmp_path) as (daemon, clone, _calls):
+        targets = daemon._targets
+        applies = []
+
+        def refuse(name, operation, repository, revision):
+            if operation == "apply":
+                applies.append(revision)
+                raise RuntimeError("driver refused apply")
+            return Observation(revision=None, ready=False)
+
+        for _ in range(2):
+            monkeypatch.setattr(targets, "call", refuse)
+            targets.advance("production")
+            targets = Targets(targets.config, targets.state, targets.transports, targets.procedures)
+        assert len(applies) == 1
+        [receipt] = targets.state.pending_result_receipts()
+        assert receipt["observation"] == [applies[0], "failed"]
+
+        (clone / "README.md").write_text("changed revision\n")
+        _git("commit", "-qam", "move target", cwd=clone)
+        _git("push", "-q", "origin", "main", cwd=clone)
+        monkeypatch.setattr(targets, "call", refuse)
+        targets.advance("production")
+        assert len(set(applies)) == 2
 
 
 def test_a_told_failure_survives_restart_without_being_told_again(tmp_path, monkeypatch):
     with _harness(tmp_path) as (daemon, _clone, _calls):
-        monkeypatch.setattr(targets_module, "FAILURE_PERSISTS_SECONDS", 0.0)
         target = _Script(daemon._targets, monkeypatch)
         target.step("blocked")
         target.step("blocked")

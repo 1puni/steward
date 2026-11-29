@@ -114,8 +114,8 @@ def advance(kernel):
     where it is honestly labelled as test scaffolding.
     """
     kernel.dispatch.reap()
-    for key, work in kernel.owners():
-        kernel.dispatch.submit(key, work)
+    for attempt, work in kernel.owners():
+        kernel.dispatch.submit(attempt, work)
 
 
 @contextmanager

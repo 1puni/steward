@@ -432,13 +432,15 @@ def test_sync_publishes_the_rest_when_one_branch_is_refused(tmp_path):
     lock = task_remote / "refs" / "heads" / "tasks" / f"{second}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text("")
-    with pytest.raises(RuntimeError, match=f"1 task branch.*{second}"):
-        state.tasks.sync()
+    state.tasks.sync()
     published = _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
     assert str(first) in published and str(second) not in published
+    [hold] = state.attempts.held()
+    assert hold.owner == f"push:refs/heads/tasks/{second}"
     lock.unlink()
-    state.tasks._refused.clear()  # As after its quiet period, or a restart.
+    state.attempts.release(hold.owner)  # As `/retry` does, or its daily probe.
     state.tasks.sync()
+    assert state.attempts.held() == []
     assert str(second) in _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
     state.tasks.sync()  # Nothing unpublished: no push, no error.
 
@@ -478,14 +480,15 @@ def test_sync_republishes_what_a_replaced_remote_no_longer_has(tmp_path):
     assert str(first) in published and str(second) in published
 
 
-def test_sync_leaves_a_refused_branch_alone_until_it_changes(tmp_path, monkeypatch):
-    """A refused (ref, sha) is named on every sync and pushed on none of them.
+def test_a_refused_branch_is_pushed_once_and_reported_once_until_it_changes(tmp_path, monkeypatch):
+    """A refused (ref, sha) is attempted once and said once, across syncs and restarts.
 
-    Sync runs every poll under the task lease; re-pushing a 150 MB record the
-    remote refuses, twice each time, would upload it continuously.
+    Sync runs every poll under the task lease. In November 2026 a 186 MB record
+    the remote refused was pushed twice per sync, on every poll and after each
+    of 1500 restarts; re-pushing it would upload it continuously.
     """
-    from state_fixtures import admit_task
-    import steward_harness.task_store as task_store
+    from state_fixtures import admit_task, reports
+    from steward_harness.state import StateDatabase
     bare, clone = _repository(tmp_path)
     task_remote = tmp_path / "tasks.git"
     _git("init", "--bare", str(task_remote), cwd=tmp_path)
@@ -496,37 +499,33 @@ def test_sync_leaves_a_refused_branch_alone_until_it_changes(tmp_path, monkeypat
     lock = task_remote / "refs" / "heads" / "tasks" / f"{second}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text("")
-    with pytest.raises(RuntimeError, match=f"1 task branch.*{second}"):
-        state.tasks.sync()
+    state.tasks.sync()
     pushed = _pushes(state.tasks, monkeypatch)
     for _ in range(3):
-        with pytest.raises(RuntimeError, match=f"1 task branch.*{second}"):
-            state.tasks.sync()
-    assert pushed == []
+        state.tasks.sync()
+    # A restart keeps the hold: the record is beside the state, not in memory.
+    restarted = StateDatabase(state.path)
+    restarted.tasks.remote = str(task_remote)
+    again = _pushes(restarted.tasks, monkeypatch)
+    for _ in range(2):
+        restarted.tasks.sync()
+    assert pushed == [] and again == []
+    [text] = reports(state)
+    assert f"Held push:refs/heads/tasks/{second}" in text and "task Git push failed" in text
     # Other decisions still publish past it, without it.
     third = admit_task(state, TaskSpec("app", "Third", "Three")).task_id
-    with pytest.raises(RuntimeError, match=f"1 task branch.*{second}"):
-        state.tasks.sync()
+    state.tasks.sync()
     assert len(pushed) == 1 and str(second) not in " ".join(pushed[0])
     assert str(third) in _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
-    # A new sha is a new question for the remote.
+    # A new sha is a new question for the remote, with no operator action.
     lock.unlink()
     pushed.clear()
     state.tasks.hold(second, "cancelled", "withdrawn")
     state.tasks.sync()
-    assert len(pushed) == 1
+    assert len(pushed) == 1 and state.attempts.held() == []
     assert str(second) in _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
-    # And the same sha is asked again once its quiet period has passed.
-    fourth = admit_task(state, TaskSpec("app", "Fourth", "Four")).task_id
-    lock = task_remote / "refs" / "heads" / "tasks" / f"{fourth}.lock"
-    lock.write_text("")
-    with pytest.raises(RuntimeError, match=f"1 task branch.*{fourth}"):
-        state.tasks.sync()
-    lock.unlink()
-    monkeypatch.setattr(task_store, "REFUSED_RETRY_SECONDS", 0)
-    state.tasks.sync()
-    assert str(fourth) in _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
     assert str(first) in _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
+    assert len(reports(state)) == 1
 
 
 def test_a_push_that_times_out_is_a_failed_sync_not_a_crash(tmp_path, monkeypatch):
@@ -547,10 +546,11 @@ def test_a_push_that_times_out_is_a_failed_sync_not_a_crash(tmp_path, monkeypatc
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run(argv, **kwargs)
     monkeypatch.setattr(task_store.subprocess, "run", slow_push)
-    # The slow branch is named and set aside; nothing escapes as TimeoutExpired.
+    # The slow branch is held and set aside; nothing escapes as TimeoutExpired.
     for _ in range(2):
-        with pytest.raises(RuntimeError, match=f"1 task branch.*{slow}.*timed out after 120 s"):
-            state.tasks.sync()
+        state.tasks.sync()
+    last = state.attempts.last(f"push:refs/heads/tasks/{slow}")
+    assert last.outcome == "unreachable" and "timed out after 120 s" in last.detail
     assert str(quick) in _git("ls-remote", str(task_remote), "refs/heads/tasks/*", cwd=tmp_path)
     # A fetch that times out is an OSError, which every caller of sync handles.
     def slow_fetch(argv, **kwargs):

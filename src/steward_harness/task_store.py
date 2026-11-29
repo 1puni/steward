@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -18,6 +17,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from steward_harness.attempts import Attempt
 from steward_harness.git import (
     hardened_git_argv, steward_accept_subject, validate_git_remote_url, validate_object_id,
 )
@@ -32,8 +32,12 @@ from steward_harness.lease import Busy, Lease
 PREFIX = "refs/heads/tasks/"
 ZERO = "0" * 40
 GIT_TIMEOUT_SECONDS = 120
-#: How long a branch the remote refused is left alone before one more attempt.
-REFUSED_RETRY_SECONDS = 3600
+
+
+class TaskRemoteUnreachable(RuntimeError):
+    """The task remote could not be read, so nothing was learned about any branch."""
+
+    unreachable = True
 
 
 class TaskWorkConflict(RuntimeError):
@@ -240,8 +244,8 @@ class GitTaskStore:
         self.locks_root = path.with_name(path.name + ".locks")
         self.default_provider = "codex"
         self.default_profile = "balanced"
-        # (ref, sha) the remote refused -> (when, cause); see `sync`.
-        self._refused: dict[tuple[str, str], tuple[float, str]] = {}
+        # Where a branch the remote refused is held; the owning state supplies it.
+        self.attempts = None
         self.lease = Lease(
             path.parent, lock_name=f".{path.name}.lock", require_existing=not create,
         )
@@ -682,8 +686,8 @@ class GitTaskStore:
         """Fast-forward only; deletion retains custody, divergence stops intake.
 
         This remote is trusted admission configuration, never a task field.
-        A non-force push publishes accepted decisions. Failed/ambiguous pushes
-        leave local refs intact and repeat safely on the next sync.
+        A non-force push publishes accepted decisions. A failed push leaves
+        local refs intact; the branch is pushed again when it moves.
         """
         if self.remote is None:
             return
@@ -691,8 +695,11 @@ class GitTaskStore:
         with self.lease:
             # Pruned, so a branch the remote no longer has counts as
             # unpublished again: a replaced or emptied remote is refilled.
-            self.git("fetch", "--no-tags", "--no-write-fetch-head", "--atomic", "--prune", "--",
-                     self.remote, "+refs/heads/tasks/*:refs/steward/incoming/*")
+            try:
+                self.git("fetch", "--no-tags", "--no-write-fetch-head", "--atomic", "--prune", "--",
+                         self.remote, "+refs/heads/tasks/*:refs/steward/incoming/*")
+            except RuntimeError as error:
+                raise TaskRemoteUnreachable(str(error)) from None
             local = self.refs()
             for ref, remote_sha in self.refs("refs/steward/incoming/").items():
                 target = PREFIX + ref.removeprefix("refs/steward/incoming/")
@@ -707,42 +714,41 @@ class GitTaskStore:
                 self.git("update-ref", target, remote_sha, previous or ZERO)
             # Validate all accepted records before publishing any local decision.
             self.all()
-            refs = self.refs()
             incoming = self.refs("refs/steward/incoming/")
-            unpublished = {ref: sha for ref, sha in refs.items()
-                           if incoming.get("refs/steward/incoming/" + ref.removeprefix(PREFIX)) != sha}
-            # A branch the remote refused waits out its quiet period unless its
-            # sha changes: pushed again on every sync, a 150 MB record would
-            # upload continuously under this lease.
-            now = time.monotonic()
-            self._refused = {(ref, sha): (at, cause) for (ref, sha), (at, cause) in self._refused.items()
-                             if now - at < REFUSED_RETRY_SECONDS and unpublished.get(ref) == sha}
-            refused = {ref: cause for (ref, _sha), (_at, cause) in self._refused.items()}
-            attempt = {ref: sha for ref, sha in unpublished.items() if (ref, sha) not in self._refused}
-            if attempt:
-                try:
-                    self.git("push", "--atomic", "--", self.remote,
-                             *(f"{sha}:{ref}" for ref, sha in attempt.items()))
-                except (RuntimeError, TimeoutError):
-                    # One refused branch must not keep every other decision local:
-                    # on 2026-11-16 a record the remote would not take held back
-                    # 681 branches for ten days. Publish the rest one by one and
-                    # name what stays behind.
-                    for ref, sha in attempt.items():
-                        try:
-                            self.git("push", "--", self.remote, f"{sha}:{ref}")
-                        except (RuntimeError, TimeoutError) as error:
-                            refused[ref] = str(error)
-                            self._refused[ref, sha] = now, str(error)
-                            if isinstance(error, TimeoutError):
-                                # One slow branch per sync: the rest go out
-                                # together next time, without it.
-                                break
-            if refused:
-                names = ", ".join(sorted(ref.removeprefix(PREFIX) for ref in refused))
-                raise RuntimeError(
-                    f"{len(refused)} task branch(es) could not publish and remain local: "
-                    f"{names}; first cause: {next(iter(refused.values()))}")
+            # A branch is pushed once per sha: what the remote refused (a
+            # 150 MB record, say) is held until the branch moves, not uploaded
+            # again under this lease on every sync.
+            owed = {ref: Attempt(f"push:{ref}", sha) for ref, sha in self.refs().items()
+                    if incoming.get("refs/steward/incoming/" + ref.removeprefix(PREFIX)) != sha}
+            for hold in self.attempts.held():
+                if hold.owner.startswith("push:") and hold.owner.removeprefix("push:") not in owed:
+                    self.attempts.release(hold.owner)  # Published or deleted since.
+            owed = {ref: attempt for ref, attempt in owed.items() if self.attempts.due(attempt)}
+            if not owed:
+                return
+            try:
+                self.git("push", "--atomic", "--", self.remote,
+                         *(f"{attempt.input}:{ref}" for ref, attempt in owed.items()))
+            except (RuntimeError, TimeoutError):
+                # One refused branch must not keep every other decision local:
+                # on 2026-11-16 a record the remote would not take held back
+                # 681 branches for ten days. Publish the rest one by one; the
+                # refused one is held and named to the operator once.
+                for ref, attempt in owed.items():
+                    try:
+                        self.git("push", "--", self.remote, f"{attempt.input}:{ref}")
+                    except (RuntimeError, TimeoutError) as error:
+                        outcome = "unreachable" if isinstance(error, TimeoutError) else "refused"
+                        self.attempts.settle(attempt, outcome, str(error))
+                        if isinstance(error, TimeoutError):
+                            # One slow branch per sync: the rest go out
+                            # together next time, without it.
+                            break
+                    else:
+                        self.attempts.settle(attempt, "moved")
+            else:
+                for attempt in owed.values():
+                    self.attempts.settle(attempt, "moved")
 
     def retain_work(self, repository, broker, sha):
         """Fetch one exact agent commit's closure into this store, checking every object."""

@@ -205,20 +205,19 @@ class Subscription:
 
 
 class ExchangeDue:
-    """Local changes + remote notices, with a slow fallback and bounded failure retry."""
+    """Local changes + remote notices, with a slow fallback. A failed exchange stays owed."""
     def __init__(self, fallback=3600):
         self.fallback = fallback
         self.deadline = 0.0
         self.head = None
         self.pending = threading.Event()
-        self.retry_at = 0.0
 
     def notify(self, _sources=None):
         self.pending.set()
 
     def due(self, head, now=None):
         now = time.monotonic() if now is None else now
-        return now >= self.retry_at and (head != self.head or self.pending.is_set() or now >= self.deadline)
+        return head != self.head or self.pending.is_set() or now >= self.deadline
 
     def begin(self):
         self.pending.clear()  # Notices arriving during the exchange stay pending.
@@ -228,10 +227,8 @@ class ExchangeDue:
         if success:
             self.head = head
             self.deadline = now + self.fallback
-            self.retry_at = 0
         else:
             self.pending.set()
-            self.retry_at = now + 60
 
 
 def main():

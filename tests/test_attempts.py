@@ -82,6 +82,21 @@ def test_success_forgets_the_owner_and_a_later_hold_is_said_again(tmp_path) -> N
     assert len(reports(state)) == 2
 
 
+def test_crash_between_settlement_and_receipt_recovers_the_notice(tmp_path, monkeypatch):
+    state = StateDatabase(tmp_path / "state.db")
+    attempt = Attempt("push:tasks/a", "head")
+    def crash(*args):
+        raise OSError("receipt disk full")
+    monkeypatch.setattr(state.attempts, "report", crash)
+    with pytest.raises(OSError):
+        state.attempts.settle(attempt, "refused", "permission denied")
+    reopened = StateDatabase(state.path)
+    assert not reopened.attempts.due(attempt)
+    reopened.attempts.flush_reports()
+    reopened.attempts.flush_reports()
+    assert len(reports(reopened)) == 1
+
+
 def test_an_attempt_settles_by_how_its_body_ends(tmp_path) -> None:
     state = StateDatabase(tmp_path / "state.db")
     attempt = Attempt("apply:turn-1", "fingerprint", model=True)
