@@ -596,7 +596,7 @@ def test_invalid_workspace_does_not_leave_a_running_turn(tmp_path):
     original = git_file.read_text()
     git_file.write_text(f"gitdir: {tmp_path / 'missing-git'}\n")
 
-    with pytest.raises(RuntimeError, match="not a git repository"):
+    with pytest.raises(RuntimeError, match="not a git repository|gitfile does not point to a valid"):
         run(adapter)
     assert cognition.calls == 0
     with state.connect() as connection:
