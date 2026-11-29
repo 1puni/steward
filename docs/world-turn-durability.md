@@ -151,10 +151,12 @@ unrelated operator work is not permission to reset the world.
 ## Idle session retention
 
 An hourly controller pass retires owner checkouts after
-`controller.world_session_idle_seconds` (default 86400, one day) since the
+`controller.world_session_idle_seconds` (default 3600, one hour) since the
 latest completed turn. Each checkout is a full copy of the world's files and
-recreating one takes seconds (8 s for gg's 1.1 GB world), so one day keeps a
-conversation in use warm without holding a week of copies. Owners without a
+recreating one takes seconds (about 30 s for gg's 3.6 GB world), so an hour
+keeps a conversation in use warm. The default was a day while that world was
+1.1 GB; at 3.6 GB a day of owners held 62 GB of identical files, most of them
+for rhythms that would not run again until the next day. Owners without a
 completed latest turn stay materialized.
 
 The idle period is not what bounds the disk. Every owner active within it holds

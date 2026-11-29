@@ -20,7 +20,7 @@ controller:
   # publication, deployment, rhythms, desk messages, probes, result delivery.
   workers: 8
   # Hourly retention preserves dirty/unaccepted work; retire clean idle world sessions.
-  world_session_idle_seconds: 604800 # seven days
+  world_session_idle_seconds: 3600 # one hour; each idle owner holds a full copy of the world
   # Loopback healthz reporting the running release SHA (STEWARD_RELEASE_SHA);
   # the deploy gate below requires an exact match before keeping a release.
   health_bind: "127.0.0.1:8420"
