@@ -233,7 +233,8 @@ def test_refresh_does_not_autostash_overlapping_local_work(tmp_path: Path) -> No
     _git("config", "merge.autostash", "true", cwd=agent)
     (agent / "file").write_text("unfinished local work\n")
     (source / "file").write_text("published change\n")
-    _git("commit", "-am", "change existing file", cwd=source)
+    _git("-c", "user.name=T", "-c", "user.email=t@example.invalid",
+         "commit", "-am", "change existing file", cwd=source)
     newer = _git("rev-parse", "HEAD", cwd=source)
     _git("push", "-q", str(remote), "HEAD:main", cwd=source)
     transport = ControllerGitTransport(
