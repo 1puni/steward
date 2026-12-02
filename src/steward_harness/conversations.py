@@ -213,7 +213,7 @@ class ConversationService:
                 transport=transport,
                 orientation=orientation,
                 event_id=event_id,
-                outcomes=self._state.recent_task_outcomes(turn, notify_owner),
+                outcomes=self._state.recent_task_outcomes(turn),
                 telegram_actions=self._telegram_actions,
                 delivery_roots=self._delivery_roots,
             )

@@ -1412,17 +1412,22 @@ class StateDatabase:
                                  receipt.get("sequence", 0), receipt["source_key"]),
         )
 
-    def recent_task_outcomes(self, turn: Turn, notify_owner: str | None = None) -> tuple[str, ...]:
-        """Retained outcomes since the last successfully completed execution began."""
+    def recent_task_outcomes(self, turn: Turn) -> tuple[str, ...]:
+        """Outcomes of this conversation's own tasks since its last completed execution began.
+
+        A rhythm owns no tasks. Keyed on the owner it notifies, every rhythm
+        sharing that owner was handed the outcomes of work it had no part in;
+        one that drives tasks inspects them with list and show.
+        """
+        if turn.conversation_id.kind == "rhythm":
+            return ()
         with self.connect() as connection:
             since = connection.execute(
                 "SELECT MAX(started_at) FROM turns WHERE conversation_id=? "
                 "AND execution_turn_id IS NULL AND state='completed' AND started_at<?",
                 (str(turn.conversation_id), turn.started_at),
             ).fetchone()[0] or ""
-        owner = notify_owner if turn.conversation_id.kind == "rhythm" else str(turn.conversation_id)
-        if not owner:
-            return ()
+        owner = str(turn.conversation_id)
         since_timestamp = datetime.fromisoformat(since).timestamp() if since else 0
         recent = []
         for path in self.result_receipt_path("").parent.glob("*.json"):

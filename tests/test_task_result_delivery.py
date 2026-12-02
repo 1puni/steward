@@ -266,8 +266,14 @@ def test_outcome_summary_is_scoped_to_the_owner(tmp_path):
     service.run_turn(transport="telegram", transport_key="other", operator_id="operator",
                      source_event_key="other-topic", text="Update", notify_owner=str(owner))
     assert "Private owner question?" not in cognition.requests[-1].prompt
+    # A rhythm that notifies this owner is not the owner's conversation.
     service.run_turn(transport="rhythm", transport_key="configured", operator_id="harness:rhythm",
                      source_event_key="tick", text="Check progress", notify_owner=str(owner))
+    assert "Private owner question?" not in cognition.requests[-1].prompt
+    assert "Recent task outcomes" not in cognition.requests[-1].prompt
+    cognition.replies.append(_reply("Owner"))
+    _turn(service, "owner-follow-up")
+    assert "Recent task outcomes" in cognition.requests[-1].prompt
     assert "Private owner question?" in cognition.requests[-1].prompt
 
 
