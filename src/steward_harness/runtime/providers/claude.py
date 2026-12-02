@@ -873,7 +873,8 @@ class ClaudeRuntime:
             if request.task_call_socket:
                 servers["steward_tasks"] = server_config(request.task_call_socket, request.task_call_operations)
             command.extend(("--strict-mcp-config", "--mcp-config",
-                            json.dumps({"mcpServers": servers}, separators=(",", ":"))))
+                            json.dumps({"mcpServers": servers}, separators=(",", ":"),
+                                       ensure_ascii=False)))
         for root in request.writable_roots:
             command.extend(("--add-dir", str(root)))
         if session_id is not None:

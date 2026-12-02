@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,12 +17,13 @@ from steward_harness.cognition import Cognition, CognitionRequest
 from steward_harness.config.schema import ProviderConfig, StewardConfig, UntrustedExecutionConfig
 from steward_harness.conversations import ConversationService
 from steward_harness.runtime.contracts import (
-    ResolvedModel, RuntimeExecutionError, RuntimeRequest, RuntimeResult, ToolServer, resolve_model,
+    ResolvedModel, RuntimeRequest, RuntimeResult, RuntimeUnavailable, ToolServer, resolve_model,
 )
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.native_workspace import native_workspace
 from steward_harness.runtime.providers import build_runtimes
-from steward_harness.runtime.providers.codex_app_server import tool_server_arguments
+from steward_harness.runtime.process import ProcessController
+from steward_harness.runtime.providers.codex_app_server import CodexAppServerRuntime, tool_server_arguments
 from steward_harness.state import StateDatabase
 
 BROWSER = ToolServer("browser", "/usr/local/bin/browser-mcp", ("--profile", "/srv/browser"),
@@ -83,7 +87,7 @@ def request(tmp_path: Path, provider: str, **overrides) -> RuntimeRequest:
 def runtimes(tmp_path: Path):
     homes = {name: str(tmp_path / name) for name in ("codex", "claude", "glm")}
     for path in homes.values():
-        Path(path).mkdir()
+        Path(path).mkdir(exist_ok=True)
     token = tmp_path / "token"
     token.write_text("router-token")
     return build_runtimes(ProviderConfig(native_homes=homes, glm_credential_path=str(token)),
@@ -132,13 +136,13 @@ def overrides(arguments: list[str]) -> dict[str, object]:
             (argument.partition("=") for argument in arguments[1::2])}
 
 
-def test_codex_launch_switches_off_account_additions_and_undeclared_servers(tmp_path) -> None:
+def test_codex_launch_switches_off_account_additions_and_configured_servers(tmp_path) -> None:
     settings = overrides(tool_server_arguments(
-        request(tmp_path, "codex", tool_servers=(BROKER,)), ("broker", "browser", "steward_tasks")))
+        request(tmp_path, "codex", tool_servers=(BROKER,)), ("browser", "steward_tasks")))
     assert settings == {
         "features.apps": False, "features.plugins": False, "features.remote_plugin": False,
         "features.tool_suggest": False, "features.skill_mcp_dependency_install": False,
-        # Configured in the native home but not declared for this run.
+        # Resolved by Codex from its own configuration, declared by nobody.
         "mcp_servers.browser.enabled": False,
         "mcp_servers.broker.command": BROKER.command, "mcp_servers.broker.args": [],
         "mcp_servers.broker.enabled": True, "mcp_servers.broker.startup_timeout_sec": 45,
@@ -147,31 +151,128 @@ def test_codex_launch_switches_off_account_additions_and_undeclared_servers(tmp_
     assert declared["mcp_servers.browser.args"] == list(BROWSER.args)
     assert declared["mcp_servers.browser.tool_timeout_sec"] == 60
     assert "mcp_servers.browser.startup_timeout_sec" not in declared
-    bare = overrides(tool_server_arguments(request(tmp_path, "codex"), ("browser", "broker")))
-    assert {key: value for key, value in bare.items() if key.startswith("mcp_servers.")} == {
-        "mcp_servers.browser.enabled": False, "mcp_servers.broker.enabled": False}
+    assert not [key for key in overrides(tool_server_arguments(request(tmp_path, "codex"), ()))
+                if key.startswith("mcp_servers.")]
 
 
-def test_codex_reads_configured_servers_from_its_home_and_the_workspace(tmp_path) -> None:
-    runtime = runtimes(tmp_path)["codex"]
-    home, workspace = tmp_path / "codex", tmp_path / "workspace"
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_declared_arguments_reach_the_provider_as_written(tmp_path, provider) -> None:
+    server = ToolServer("notes", "/usr/local/bin/notes-mcp", ("--katalog", "/srv/anteckningar/åäö"))
+    run = request(tmp_path, provider, tool_servers=(server,))
+    if provider == "codex":
+        arguments = tool_server_arguments(run, ())
+        assert 'mcp_servers.notes.args=["--katalog", "/srv/anteckningar/åäö"]' in arguments
+    else:
+        config, = option(runtimes(tmp_path)[provider]._command(run, None), "--mcp-config")
+        assert "/srv/anteckningar/åäö" in config
+        assert json.loads(config)["mcpServers"]["notes"]["args"] == list(server.args)
+
+
+def fake_codex(tmp_path: Path, listing: object, *, status: int = 0) -> Path:
+    """A `codex` that answers `mcp list --json` the way the native CLI does."""
+    executable = tmp_path / "fake-codex"
+    executable.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "assert sys.argv[1:] == ['mcp', 'list', '--json'], sys.argv\n"
+        f"print(json.dumps({{'home': os.environ['CODEX_HOME'], 'cwd': os.getcwd()}}), file=sys.stderr)\n"
+        f"print({json.dumps(listing)!r} if isinstance({listing!r}, str) else json.dumps({listing!r}))\n"
+        f"sys.exit({status})\n")
+    executable.chmod(0o755)
+    return executable
+
+
+def listed_server(name: str, *, enabled: bool = True) -> dict:
+    return {"name": name, "enabled": enabled, "disabled_reason": None,
+            "transport": {"type": "stdio", "command": "/bin/" + name, "args": []}}
+
+
+def codex_runtime(tmp_path: Path, listing: object, **fake) -> CodexAppServerRuntime:
+    home = tmp_path / "codex-home"
+    home.mkdir(exist_ok=True)
+    return CodexAppServerRuntime(
+        fake_codex(tmp_path, listing, **fake), native_home=home,
+        controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())))
+
+
+def test_codex_is_asked_which_servers_it_resolves_for_the_launch(tmp_path) -> None:
+    runtime = codex_runtime(tmp_path, [
+        listed_server("browser"), listed_server("project-tool"), listed_server("retired", enabled=False),
+        listed_server("steward_tasks")])
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    launch_home = tmp_path / "launch-home"
+    launch_home.mkdir()
+    # Only what Codex reports enabled is switched off: a file the harness could
+    # read but Codex does not load (an untrusted workspace's) is never named.
+    assert runtime._configured_servers(
+        launch_home, request(workspace, "codex"), runtime.environment({})) == ("browser", "project-tool")
+
+
+def test_codex_lists_with_the_launch_home_and_working_directory(tmp_path) -> None:
+    runtime = codex_runtime(tmp_path, [])
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    listed = runtime._controller.run(
+        [str(runtime.executable), "mcp", "list", "--json"], cwd=workspace,
+        env={**runtime.environment({}), "CODEX_HOME": str(tmp_path / "launch-home")}, timeout_seconds=10)
+    assert json.loads(listed.stderr) == {"home": str(tmp_path / "launch-home"),
+                                         "cwd": str(workspace.resolve())}
+
+
+@pytest.mark.parametrize("listing,fake,message", [
+    ([listed_server("broker")], {}, "'broker' is declared by the instance and also configured in .*"
+                                    "codex-home/config.toml or .*/.codex/config.toml"),
+    ([listed_server("broker", enabled=False)], {}, "'broker' is declared by the instance and also"),
+    ([listed_server("a.b")], {}, "'a.b' in .*codex-home/config.toml or .*has a name no Codex override"),
+    ("not json", {}, "could not list the tool servers"),
+    ([], {"status": 1}, "could not list the tool servers"),
+    ({"servers": []}, {}, "could not list the tool servers"),
+])
+def test_codex_declines_a_run_it_cannot_give_exactly_its_declared_servers(
+        tmp_path, listing, fake, message) -> None:
+    runtime = codex_runtime(tmp_path, listing, **fake)
+    # Declining lets the next configured provider take the run.
+    with pytest.raises(RuntimeUnavailable, match=message):
+        runtime._configured_servers(
+            runtime.native_home, request(tmp_path, "codex", tool_servers=(BROKER,)), runtime.environment({}))
+
+
+@pytest.mark.skipif(shutil.which("codex") is None, reason="needs the native Codex CLI")
+def test_the_native_codex_accepts_the_composed_arguments(tmp_path) -> None:
+    """Contract with the installed CLI: no model call, a private home."""
+    home, workspace = tmp_path / "codex-home", tmp_path / "workspace"
     (workspace / ".codex").mkdir(parents=True)
-    run = request(workspace, "codex")
-    assert runtime._configured_servers(home, run) == ()
+    home.mkdir()
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    # A home entry in TOML that Python's parser rejects, and a server in a
+    # workspace Codex does not trust: Codex loads the first and not the second.
     (home / "config.toml").write_text(
-        'model = "m"\n[mcp_servers.browser]\ncommand = "/bin/browser"\n'
-        '[mcp_servers.broker]\ncommand = "/bin/broker"\nargs = ["x"]\n')
-    (workspace / ".codex/config.toml").write_text('[mcp_servers.project-tool]\ncommand = "/bin/p"\n')
-    assert runtime._configured_servers(home, run) == ("broker", "browser", "project-tool")
-
-
-@pytest.mark.parametrize("config", ["[mcp_servers\n", '[mcp_servers."a b"]\ncommand = "/bin/x"\n',
-                                    'mcp_servers = "none"\n'])
-def test_codex_does_not_start_when_it_cannot_scope_configured_servers(tmp_path, config) -> None:
-    runtime = runtimes(tmp_path)["codex"]
-    (tmp_path / "codex/config.toml").write_text(config)
-    with pytest.raises(RuntimeExecutionError, match="cannot scope"):
-        runtime._configured_servers(tmp_path / "codex", request(tmp_path, "codex"))
+        '[mcp_servers.home-tool]\ncommand = "/bin/true"\nenv = {\n  A = "1",\n}\n')
+    (workspace / ".codex/config.toml").write_text('[mcp_servers.untrusted-tool]\ncommand = "/bin/true"\n')
+    runtime = CodexAppServerRuntime(
+        Path(shutil.which("codex")), native_home=home,
+        controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())))
+    run = request(workspace, "codex", tool_servers=(BROWSER,),
+                  task_call_socket="/run/tasks.sock", task_call_operations=("notify",))
+    environment = runtime.environment({"PATH": os.environ["PATH"], "HOME": str(tmp_path)})
+    configured = runtime._configured_servers(home, run, environment)
+    assert configured == ("home-tool",)
+    from steward_harness.runtime.task_call_mcp import codex_arguments
+    arguments = [*tool_server_arguments(run, configured),
+                 *codex_arguments(run.task_call_socket, run.task_call_operations)]
+    native = dict(cwd=workspace, env={**environment, "CODEX_HOME": str(home)},
+                  capture_output=True, text=True, timeout=60)
+    # The same configuration load an app-server launch performs.
+    resolved = subprocess.run([str(runtime.executable), *arguments, "mcp", "list", "--json"], **native)
+    assert resolved.returncode == 0, resolved.stderr
+    assert {server["name"]: server["enabled"] for server in json.loads(resolved.stdout)} == {
+        "home-tool": False, "browser": True, "steward_tasks": True}
+    started = subprocess.run(
+        [str(runtime.executable), "app-server", "--stdio", "-c", "sqlite_home=" + json.dumps(str(home)),
+         *arguments],
+        input=json.dumps({"id": 1, "method": "initialize",
+                          "params": {"clientInfo": {"name": "contract", "version": "0"}}}) + "\n", **native)
+    assert "result" in json.loads(started.stdout.splitlines()[0]), started.stderr
 
 
 def test_text_only_inference_takes_no_tool_servers(tmp_path) -> None:

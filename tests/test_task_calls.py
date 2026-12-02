@@ -127,6 +127,7 @@ def test_native_provider_launch_to_mcp_to_controller(tmp_path, family, cancel_pa
 import json, os, subprocess, sys
 from pathlib import Path
 family = FAMILY
+if sys.argv[1:3] == ['mcp', 'list']: print('[]'); sys.exit(0)
 session = '11111111-1111-4111-8111-111111111111'
 def emit(value):
     print(json.dumps(value), flush=True)

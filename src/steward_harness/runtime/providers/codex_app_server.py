@@ -7,7 +7,6 @@ from steward_harness.runtime.task_call_mcp import codex_arguments
 import json
 import os
 import re
-import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from dataclasses import replace
@@ -41,32 +40,27 @@ _ACCOUNT_FEATURES = ("apps", "plugins", "remote_plugin", "tool_suggest",
                      "skill_mcp_dependency_install")
 
 # Codex merges `-c` overrides into its configuration tables, so no override can
-# empty `mcp_servers`: each server its files configure is switched off by name.
-_CONFIGURED_SERVERS = r'''
-import json, pathlib, sys, tomllib
-names = set()
-for path in json.load(sys.stdin):
-    try:
-        text = pathlib.Path(path).read_text()
-    except FileNotFoundError:
-        continue
-    servers = tomllib.loads(text).get('mcp_servers', {})
-    if not isinstance(servers, dict):
-        raise ValueError('mcp_servers is not a table in ' + path)
-    names.update(servers)
-print(json.dumps(sorted(names)))
-'''
+# empty `mcp_servers`: each server Codex itself resolves is switched off by name.
+# Only Codex is asked which those are. It alone knows which files it reads, which
+# workspaces it trusts and what its TOML dialect accepts, and an override naming a
+# server it never loaded is a configuration error that stops the launch.
+_ADDRESSABLE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _setting(value: object) -> str:
+    """A TOML value for `-c`: JSON's strings, arrays, numbers and booleans are TOML's."""
+    return json.dumps(value, ensure_ascii=False)
 
 
 def tool_server_arguments(request: RuntimeRequest, configured: tuple[str, ...]) -> list[str]:
     """Overrides that leave a session the harness's and the declared servers only.
 
-    `configured` names the servers Codex's own configuration files would load.
+    `configured` names the enabled servers Codex resolved from its own
+    configuration for this home and workspace; none of them is declared.
     """
     settings: dict[str, object] = {f"features.{name}": False for name in _ACCOUNT_FEATURES}
-    declared = {server.name for server in request.tool_servers}
     for name in configured:
-        if name not in declared and name != "steward_tasks":
+        if name != "steward_tasks":
             settings[f"mcp_servers.{name}.enabled"] = False
     for server in request.tool_servers:
         prefix = f"mcp_servers.{server.name}."
@@ -77,7 +71,7 @@ def tool_server_arguments(request: RuntimeRequest, configured: tuple[str, ...]) 
         if server.tool_timeout_seconds is not None:
             settings[prefix + "tool_timeout_sec"] = server.tool_timeout_seconds
     return [argument for key, value in settings.items()
-            for argument in ("-c", f"{key}={json.dumps(value)}")]
+            for argument in ("-c", f"{key}={_setting(value)}")]
 
 
 def _declines_turn(message: str) -> bool:
@@ -169,27 +163,53 @@ class CodexAppServerRuntime:
                 session_id=thread_id,
             )
 
-    def _configured_servers(self, home: Path, request: RuntimeRequest) -> tuple[str, ...]:
-        """Names of the tool servers Codex would load from its home and this workspace."""
+    def _resolved_servers(self, home: Path, cwd: Path, environment: Mapping[str, str],
+                          timeout_seconds: int) -> list[dict]:
+        """What `codex mcp list` reports for this home and working directory."""
+        where = f"Codex home {home} and workspace {cwd}"
         try:
-            result = self._controller.broker.run(
-                [self._controller.broker.python_executable, "-I", "-c", _CONFIGURED_SERVERS],
-                cwd=request.cwd, timeout=min(30, request.timeout_seconds or 30),
-                input_text=json.dumps([str(home / "config.toml"),
-                                       str(request.cwd / ".codex" / "config.toml")]))
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise RuntimeExecutionError(
-                "Codex configuration could not be read", session_id=request.provider_session_id,
-            ) from error
-        names = None if result.returncode else json.loads(result.stdout)
-        # An unreadable name cannot be switched off, so the run does not start.
-        if names is None or any(re.fullmatch(r"[A-Za-z0-9_-]+", name) is None for name in names):
-            raise RuntimeExecutionError(
-                "Codex configuration declares tool servers the harness cannot scope: "
-                + (result.stderr.strip()[-300:] or "invalid server name"),
-                session_id=request.provider_session_id,
-            )
-        return tuple(names)
+            listed = self._controller.run(
+                [str(self.executable), "mcp", "list", "--json"], cwd=cwd,
+                env={**environment, "CODEX_HOME": str(home)}, timeout_seconds=timeout_seconds,
+                storage_paths=(home,))
+        except RuntimeExecutionError as error:
+            raise RuntimeUnavailable(f"Codex could not list the tool servers of {where}: {error}") from error
+        try:
+            servers = json.loads(listed.stdout) if listed.returncode == 0 else None
+        except ValueError:
+            servers = None
+        if not isinstance(servers, list) or any(
+                not isinstance(server, dict) or not isinstance(server.get("name"), str) for server in servers):
+            raise RuntimeUnavailable(
+                f"Codex could not list the tool servers of {where}: "
+                + (listed.stderr.strip()[-300:] or "unreadable listing"))
+        return servers
+
+    def _configured_servers(self, home: Path, request: RuntimeRequest,
+                            environment: Mapping[str, str]) -> tuple[str, ...]:
+        """Enabled servers Codex's own configuration adds to this run, to switch off.
+
+        A run that cannot be given exactly its declared servers is not started
+        on Codex; the next configured provider takes it.
+        """
+        servers = self._resolved_servers(home, request.cwd, environment,
+                                         min(30, request.timeout_seconds or 30))
+        files = f"{home / 'config.toml'} or {request.cwd / '.codex' / 'config.toml'}"
+        declared = {server.name for server in request.tool_servers}
+        for server in servers:
+            name = server["name"]
+            if name in declared:
+                # Codex would merge the two key by key: a `url` or `env` of the
+                # file's entry would reach, or break, the declared command.
+                raise RuntimeUnavailable(
+                    f"Tool server {name!r} is declared by the instance and also configured in "
+                    f"{files}; remove it from the Codex configuration")
+            if _ADDRESSABLE.fullmatch(name) is None:
+                raise RuntimeUnavailable(
+                    f"Tool server {name!r} in {files} has a name no Codex override can address, "
+                    "so it cannot be withheld; rename or remove it")
+        return tuple(sorted(server["name"] for server in servers
+                            if server.get("enabled", True) and server["name"] != "steward_tasks"))
 
     def execute(self, request: RuntimeRequest) -> RuntimeResult:
         if request.text_only:
@@ -224,7 +244,8 @@ class CodexAppServerRuntime:
                     [str(self.executable), "app-server", "--stdio", "-c",
                      "sqlite_home=" + json.dumps(str(workspace.home)),
                      *(["--strict-config"] if request.text_only else [
-                         *tool_server_arguments(request, self._configured_servers(workspace.home, request)),
+                         *tool_server_arguments(
+                             request, self._configured_servers(workspace.home, request, environment)),
                          *codex_arguments(request.task_call_socket, request.task_call_operations)])],
                     cwd=request.cwd,
                     storage_paths=(workspace.home, request.cwd),
