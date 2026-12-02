@@ -525,6 +525,7 @@ class TaskRunner:
                 operator_context=operator_context,
                 read_only=bool(procedure and procedure.access == "read-only"),
                 understanding=None if procedure else task.revision,
+                reported=not procedure,
             ),
             cwd=execution_cwd,
             # Task cognition may work for days. A procedure run is a

@@ -258,6 +258,9 @@ def test_a_turn_is_pointed_at_the_charter_named_for_its_transport(tmp_path: Path
     service.run_turn(transport="desk", transport_key="desk", source_event_key="desk-1",
                      operator_id="operator", text="Please help")
     assert "-CHARTER.md" not in cognition.requests[2].prompt
+    for request in cognition.requests:
+        # Telegram and desk replies are read by a person.
+        assert request.prompt.count("## References for people") == 1
 
 
 @pytest.mark.parametrize("marker", [

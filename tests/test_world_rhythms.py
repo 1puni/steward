@@ -67,6 +67,8 @@ def test_world_rhythm_runs_once_per_interval_as_a_world_turn(tmp_path):
     assert request.prompt.count("Final replies from automatic runs are recorded only.") == 1
     # History is the world's Git, not a section of its files.
     assert "The world is Git." in request.prompt and "delete freely" in request.prompt
+    # Its reply is recorded, so it carries no guidance for labelling evidence to a reader.
+    assert "## References for people" not in request.prompt
     # A rhythm receives a notification capability; it cannot admit tasks.
     assert request.task_call_socket is not None
     assert state.tasks.all() == []

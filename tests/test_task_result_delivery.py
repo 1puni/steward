@@ -288,6 +288,8 @@ def test_procedure_worker_uses_git_instead_of_injected_peer_state(tmp_path):
     runner.prepare(task)
     prompt = adapter.requests[-1].prompt
     assert "git log" in prompt and "git show" in prompt
+    # A procedure run's findings are read by its gate, not sent as a report.
+    assert "## References for people" not in prompt
     assert "Git activity captured at admission" not in prompt
     assert str(peer) not in prompt and "Unrelated peer context" not in prompt
     assert "Provenance map" not in prompt

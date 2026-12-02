@@ -5,18 +5,19 @@ from __future__ import annotations
 from steward_harness.task_calls import NOTIFY_DIRECTIVE
 
 
+#: For runs whose final text a person reads: a conversation's reply and an
+#: ordinary task's findings. A run whose reply is only recorded has no reader
+#: to label evidence for, and cites by exact identifier.
 READABLE_REFERENCES = """\
 ## References for people
-In replies, notifications and documents, cite evidence with Markdown links labeled
-by its task title, subject or original date. Keep exact IDs in commands, code,
-quoted evidence and provenance fields.
-Use `steward cite REF --repo /path/to/owning/repository` when available to resolve
-turn IDs, commit hashes or accepted task refs; `--label` supplies a contextual label.
-Choose the repository that owns the evidence. Task snapshots belong to their task
-store, not the product repository. Use existing task-card links for current status.
-The utility reads local Git; it does not prove publication. Link only to an observed
-published destination. If the utility is unavailable, inspect git log/git show and
-the owning remote. If a reference is missing, ambiguous, inaccessible or unpublished,
+In replies and documents, cite evidence with Markdown links labeled by its task
+title, subject or original date. Keep exact IDs in commands, code, quoted evidence
+and provenance fields.
+Resolve turn IDs, commit hashes and accepted task refs with git log and git show in
+the repository that owns the evidence. Task snapshots belong to their task store,
+not the product repository. Use existing task-card links for current status.
+Local Git does not prove publication: link only to an observed published
+destination. If a reference is missing, ambiguous, inaccessible or unpublished,
 retain its exact identifier and explain the limitation instead of inventing a link.
 The current turn may not yet have an accepted commit. Preserve original dates and
 history; improve labels in new writing without amending old commits."""
@@ -190,7 +191,8 @@ def build_turn_prompt(
     return "\n\n".join(
         section for section in (
             "\n".join(interface),
-            _event_block(event_id), orientation, READABLE_REFERENCES,
+            _event_block(event_id), orientation,
+            "" if transport == "rhythm" else READABLE_REFERENCES,
             ("Recent task outcomes (use steward_tasks show for detail):\n" + "\n".join(outcomes)) if outcomes else "",
             f"## Request\n{text.strip()}",
         ) if section
@@ -207,11 +209,13 @@ def build_task_prompt(
     *,
     read_only: bool = False,
     understanding: str | None = None,
+    reported: bool = True,
 ) -> str:
     """One accepted task execution in its retained worktree.
 
     ``procedure_scope`` is the extra boundary a read-only procedure run adds,
-    and is empty for an ordinary task.
+    and is empty for an ordinary task. ``reported`` is false for a procedure
+    run, whose findings are recorded or read by a gate, not sent as a report.
     """
     sections = [
         _event_block(event_id),
@@ -222,7 +226,7 @@ def build_task_prompt(
             f"## Brief\n{brief.strip()}",
         ) if part),
         _operator_context_block(operator_context),
-        READABLE_REFERENCES,
+        READABLE_REFERENCES if reported else "",
         "Earlier slices' findings are the messages of this branch's commits. "
         "Inspect this retained branch and any existing provider-session context, "
         "preserve completed work, and finish only what remains of the accepted task.",
