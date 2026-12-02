@@ -109,7 +109,8 @@ class TaskCalls:
     def __init__(self, state, turn_id, *, cancel=lambda _execution: False, notify_owner=None,
                  telegram_admin=None, drive_tasks=False, reply_delivered=False, references=None):
         self.state = state
-        self.references = references
+        # Offered only when something can resolve for this run.
+        self.references = references if references is not None and references.resolves else None
         self.telegram_admin = telegram_admin
         self.cancel = cancel
         self.turn_id = str(turn_id)
@@ -501,9 +502,12 @@ class TaskExecutionCalls:
         # The controller's config decides; the rhythm, not this run, owns the keys.
         self.rhythm = task.procedure.event.split(":")[1] if recorded else None
         self.drive_tasks = bool(drive_tasks and self.rhythm and self.owner)
-        # A person reads an ordinary task's findings and what a rhythm's task
-        # notifies or publishes; a review's findings are read by its gate.
-        self.references = references if not task.procedure or recorded else None
+        # A person reads an ordinary task's findings, and what a rhythm's run
+        # notifies its owner or publishes from its worktree. A review's
+        # findings are read by its gate, and a read-only rhythm run with no
+        # owner writes nothing anyone reads.
+        read = not task.procedure or (recorded and (bool(self.owner) or not task.read_only))
+        self.references = references if read and references is not None and references.resolves else None
         self.repository = task.repository
         self.repositories = set(repositories)
         # Only a repository review has a verdict for anything to read.

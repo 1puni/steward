@@ -7,7 +7,9 @@ from steward_harness.task_calls import notify_directive
 
 #: For runs whose text a person reads: a conversation's reply, an ordinary
 #: task's findings, and what a rhythm notifies or writes into world documents.
-#: It names an operation, so only a run offered that operation is given it.
+#: It names an operation, and that operation is offered to exactly those runs
+#: (`ConversationService._execute_turn`, `TaskExecutionCalls`), so the offer
+#: is the only condition here.
 #: Titles and published destinations live in stores the controller owns, which
 #: is why the run asks instead of looking: see `references.References`.
 READABLE_REFERENCES = '''\
@@ -195,9 +197,6 @@ def build_turn_prompt(
     ``notify_owner`` is the conversation a rhythm's notifications reach.
     ``operations`` are the task-tool operations this run was offered.
     """
-    # A conversation's reply is read. A rhythm's is recorded only: a person
-    # reads what it notifies its owner or writes into the world's documents.
-    read = transport != "rhythm" or bool(notify_owner) or world_checkout
     # Rhythms speak to their configured owner only through explicit notification.
     # Opted-in task-driving runs return task results through that same owner.
     interface = []
@@ -246,7 +245,7 @@ def build_turn_prompt(
         section for section in (
             "\n".join(interface),
             _event_block(event_id), orientation,
-            readable_references(operations) if read else "",
+            readable_references(operations),
             ("Recent task outcomes (use steward_tasks show for detail):\n" + "\n".join(outcomes)) if outcomes else "",
             f"## Request\n{text.strip()}",
         ) if section

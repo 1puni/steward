@@ -30,8 +30,11 @@ decision that gets reused.
 A run whose text a person reads is told, in one short paragraph of its prompt,
 to use `cite` on its `steward_tasks` tool: a conversation turn, an ordinary
 task, and a rhythm run that notifies an owner or writes world documents. The
-paragraph is given only with the operation it names. A review whose findings
-only a gate reads is offered neither. The run calls `operation="cite"` with `reference` set to a task id (full or `#short`),
+paragraph is given only with the operation it names, and the operation is
+offered only to those runs, and only when the instance has a published world or
+a configured repository for a reference to resolve in. A review whose findings
+only a gate reads is offered neither, nor is a rhythm run that has no owner and
+writes nothing. The run calls `operation="cite"` with `reference` set to a task id (full or `#short`),
 a native turn id or a commit hash, and writes the returned `markdown` in place of
 the bare identifier. Exact identifiers remain in commands, code and quoted
 evidence. No instance-specific opt-in is needed.

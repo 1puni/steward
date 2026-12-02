@@ -77,6 +77,16 @@ class References:
         # Where a person opens a task is the transport's knowledge, not Git's.
         self.task_link = task_link
 
+    @property
+    def resolves(self) -> bool:
+        """Whether any reference can resolve at all.
+
+        Tasks exist only in configured repositories, and turns and commits
+        only in a published world or repository, so with neither there is
+        nothing to ask for and the operation is not offered.
+        """
+        return bool(self.world or self.repositories)
+
     @staticmethod
     def names_turn(reference: str) -> bool:
         return bool(TURN_REFERENCE.fullmatch(reference))

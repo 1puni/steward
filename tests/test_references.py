@@ -135,8 +135,14 @@ def test_a_task_without_a_destination_keeps_its_exact_id_beside_its_title(tmp_pa
     chat = state.open_conversation(ConversationId("desk:main"), provider="codex", profile="balanced")
     turn, _ = state.start_turn(chat.conversation_id, "call", "operator", "Hello")
     mine, _ = state.tasks.create(TaskSpec("app", "Owned work", "Read me"), owner="desk:main")
-    calls = TaskCalls(state, turn.turn_id, reply_delivered=True, references=References())
+    app = ControllerGitTransport(tmp_path / "controller.db", "app", "https://github.com/example/app.git", "main")
+    calls = TaskCalls(state, turn.turn_id, reply_delivered=True, references=References(repositories={"app": app}))
     assert calls({"operation": "cite", "reference": str(mine)})["markdown"] == f"Owned work (`{mine}`)"
+    # With no published world and no repository, nothing could resolve: not offered.
+    nothing = TaskCalls(state, turn.turn_id, reply_delivered=True, references=References())
+    assert "cite" in calls.operations and "cite" not in nothing.operations
+    with pytest.raises(ValueError, match="unknown operation"):
+        nothing({"operation": "cite", "reference": str(mine)})
     with pytest.raises(ValueError, match="name the configured repository"):
         calls({"operation": "cite", "reference": "abc1234"})
     with pytest.raises(ValueError, match="the world has no configured published history"):
@@ -164,14 +170,10 @@ def test_a_run_is_told_nothing_about_a_call_it_is_not_offered(tmp_path):
                      operator_id="operator", text="Hello")
     [(prompt, operations)] = prompts
     assert "cite" not in operations and 'operation="cite"' not in prompt
-    offered = ("notify", "cite")
-    # A worldless rhythm with no owner writes nothing a person reads.
-    assert 'operation="cite"' not in build_turn_prompt("run", transport="rhythm", operations=offered)
-    for reader in (dict(notify_owner="telegram:3"), dict(world_checkout=True)):
-        assert build_turn_prompt("run", transport="rhythm", operations=offered, **reader).count(
+    # The offer is the one condition: the paragraph follows it for every kind of turn.
+    for transport in ("telegram", "desk", "rhythm"):
+        assert build_turn_prompt("hi", transport=transport, operations=("notify", "cite")).count(
             READABLE_REFERENCES) == 1
-    for transport in ("telegram", "desk"):
-        assert build_turn_prompt("hi", transport=transport, operations=offered).count(READABLE_REFERENCES) == 1
         assert 'operation="cite"' not in build_turn_prompt("hi", transport=transport, operations=("list",))
     assert READABLE_REFERENCES in build_task_prompt("t", "b", "", "app", operations=("query", "cite"))
     assert 'operation="cite"' not in build_task_prompt("t", "b", "", "app", operations=("query", "close"))
@@ -181,7 +183,7 @@ def test_a_run_is_told_nothing_about_a_call_it_is_not_offered(tmp_path):
 def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path, published):
     from test_task_calls import call
     from test_task_no_changes import setup_task
-    from test_task_runner_kernel import EditingAdapter, run_task
+    from test_task_runner_kernel import EditingAdapter
     seen = {}
 
     class Worker(EditingAdapter):
@@ -213,7 +215,7 @@ def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path, 
             raise PermissionError("store detail that must not reach the caller")
         return read(wanted)
     state.tasks.get = guarded
-    run_task(runner)
+    runner.prepare(task_id)  # This task, whatever else is queued beside it.
     assert "not world turns" in seen["turn"]["error"] and "Preserve" not in json.dumps(seen["turn"])
     # A finished task of a configured repository is citable, whoever owns it.
     assert seen["finished"]["title"] == "Finished elsewhere"
@@ -230,6 +232,8 @@ def test_a_slow_history_lookup_holds_no_task_store_lease(tmp_path):
     reading, release = Event(), Event()
 
     class SlowReferences(References):
+        resolves = True
+
         def evidence(self, reference, repository=None):
             reading.set()
             assert release.wait(30)

@@ -615,7 +615,13 @@ def test_an_ownerless_rhythm_is_given_no_tool_and_told_nothing_is_sent(tmp_path)
         seen.append(request)
         if request.task_call_socket:
             receipts.append(call(request.task_call_socket, operation='notify', key='k', text='Hello'))
+    from steward_harness.git_transport import ControllerGitTransport
+    from steward_harness.references import References
     service = _service(tmp_path, CallingCognition(during))
+    # The daemon hands every service a reference reader; this instance has a
+    # configured repository, so the reader can resolve something.
+    service._references = References(repositories={'app': ControllerGitTransport(
+        tmp_path / 'controller.db', 'app', 'https://github.com/example/app.git', 'main')})
     # Configured to drive tasks, it still has no owner to drive them for.
     service.run_turn(transport='rhythm', transport_key='quiet', source_event_key='tick',
                      operator_id='harness:rhythm', text='Run', drive_tasks=True)
@@ -624,7 +630,8 @@ def test_an_ownerless_rhythm_is_given_no_tool_and_told_nothing_is_sent(tmp_path)
     alone, owned = seen
     assert alone.task_call_socket is None and alone.task_call_operations == ()
     assert 'no configured\nowner' in alone.prompt and 'steward_tasks' not in alone.prompt
-    assert owned.task_call_operations == ('notify', 'list', 'show')
+    assert owned.task_call_operations == ('notify', 'list', 'show', 'cite')
+    assert 'operation="cite"' in owned.prompt
     assert 'notify (key, text)' in _tool_description(owned.task_call_operations)
     assert [receipt['owner'] for receipt in receipts] == ['telegram:5']
 

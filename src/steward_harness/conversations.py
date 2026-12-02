@@ -305,9 +305,13 @@ class ConversationService:
             nonlocal worktree, withdrawn, task_calls
             # The prompt describes the operations this run is offered, so
             # what it may call is decided first.
+            # A conversation's reply is read. A rhythm's is recorded only: a
+            # person reads what it notifies its owner or writes into the world.
+            read = (conversation.conversation_id.kind != "rhythm" or bool(notify_owner)
+                    or checkpoint is not None)
             calls = TaskCalls(self._state, turn.turn_id, cancel=self.cancel,
                               notify_owner=notify_owner, telegram_admin=self._telegram_admin,
-                              drive_tasks=drive_tasks, references=self._references,
+                              drive_tasks=drive_tasks, references=self._references if read else None,
                               reply_delivered=conversation.conversation_id.kind != "rhythm")
             prompt = build_prompt(calls.operations)
             if checkpoint is not None:

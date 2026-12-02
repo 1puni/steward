@@ -872,14 +872,14 @@ def test_only_a_driving_rhythm_run_may_submit(tmp_path):
     state = StateDatabase(tmp_path / "state.db")
     state.tasks.repositories = {"app"}
 
-    def run(task_id, event, owner="telegram:3"):
+    def run(task_id, event, owner="telegram:3", access="read-only"):
         task_id = TaskId(task_id)
         state.tasks.create(TaskSpec("app", "Review", "Review."), task_id=task_id, owner=owner)
         state.open_conversation(ConversationId.for_task(task_id), provider="codex", profile="balanced")
         if event:
             revision = state.tasks.read(task_id)[0]
             procedure = ProcedureRun(name="review", event=event, instructions="Review.", provider="codex",
-                                     model={"model": "gpt"}, access="read-only", identity="a" * 64,
+                                     model={"model": "gpt"}, access=access, identity="a" * 64,
                                      candidate=revision, base=revision)
             state.tasks.change(task_id, lambda d: d.model_copy(update={"procedure": procedure}), message="review")
         return task_id
@@ -911,10 +911,19 @@ def test_only_a_driving_rhythm_run_may_submit(tmp_path):
         calls(dict(operation="notify", key="k", text="Anyone?"))
     # A gate reads a review's findings; a person reads what a rhythm's run publishes.
     from steward_harness.references import References
-    review = TaskExecutionCalls(state, run("task-review", "requirement:abc"), {"app"}, references=References())
-    recorded = TaskExecutionCalls(state, run("task-nightly", "rhythm:light:quiet:4"), {"app"},
-                                  references=References())
-    assert "cite" not in review.operations and "cite" in recorded.operations
+    from steward_harness.git_transport import ControllerGitTransport
+    reader = References(repositories={"app": ControllerGitTransport(
+        tmp_path / "controller.db", "app", "https://github.com/example/app.git", "main")})
+
+    def offered(task_id, event, **kind):
+        return "cite" in TaskExecutionCalls(state, run(task_id, event, **kind), {"app"}, references=reader).operations
+    assert not offered("task-review", "requirement:abc")
+    assert offered("task-nightly", "rhythm:light:quiet:4")
+    # With no owner, a writing run still publishes what it writes; a reading one reaches no one.
+    assert offered("task-writes-alone", "rhythm:light:quiet:5", owner=None, access="workspace-write")
+    assert not offered("task-reads-alone", "rhythm:light:quiet:6", owner=None)
+    assert "cite" not in TaskExecutionCalls(state, run("task-no-reader", "rhythm:light:quiet:7"), {"app"},
+                                            references=References()).operations
 
 
 def test_writing_org_rhythm_that_changed_and_found_nothing_lands_nothing(tmp_path):
