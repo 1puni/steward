@@ -19,7 +19,7 @@ OPERATIONS = ['submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel', 'qu
 # a run reads nothing about an operation it cannot call. What an action sends,
 # and where, belongs to the prompt of the run that may send it.
 DESCRIBED = {
-    'telegram': 'telegram (action, key, text) acts in the configured Telegram chat; action=info with empty text returns the chat and the actions enabled.',
+    'telegram': 'telegram (action, key, text) acts in the configured Telegram chat; action=info with empty text returns the chat and the actions enabled; text is the description for set_description, or an absolute PNG/JPEG path beneath a delivery root for set_photo.',
     'notify': 'notify (key, text) durably queues a message to this run\'s owner; its final reply is recorded, not sent.',
     'submit': 'submit (key, repository, title, brief) admits a task in a configured repository.',
     'list': 'list returns the owner\'s tasks.',
