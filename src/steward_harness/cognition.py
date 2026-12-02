@@ -68,6 +68,8 @@ class CognitionRequest:
     task_call_operations: tuple[str, ...] = ()
     # The instance's declared tool servers for this operation; see RuntimeRequest.
     tool_servers: tuple[ToolServer, ...] = ()
+    # Provider automatic memory takes part; see RuntimeRequest.
+    native_memory: bool = True
     on_process_started: Callable[[int, str | None], None] = lambda _pid, _unit: None
     on_session_started: Callable[[ProviderFamily, str], None] = (
         lambda _provider, _session_id: None
@@ -260,6 +262,7 @@ class Cognition:
                         task_call_socket=request.task_call_socket,
                         task_call_operations=request.task_call_operations,
                         tool_servers=request.tool_servers,
+                        native_memory=request.native_memory,
                         on_process_started=request.on_process_started,
                         on_session_started=session_started,
                         on_started=lambda stop: self._register(

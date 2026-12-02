@@ -92,10 +92,13 @@ mappings are:
 
 ```text
 private Codex home/sessions  → worktree/artefacts/codex/sessions
-private Codex home/memories  → worktree/memories/codex
 private Claude home/projects → worktree/artefacts/claude/projects
 Claude autoMemoryDirectory  = worktree/memories/claude
 ```
+
+The memory directory applies to conversations and ordinary tasks only. Rhythm
+turns and procedure runs take no provider memory, and Codex, whose memory
+feature is off by default, is given no directory.
 
 GLM uses the Claude transport with `glm` as its provider directory. The symlinks
 live in private runtime storage; the tracked worktree contains regular native

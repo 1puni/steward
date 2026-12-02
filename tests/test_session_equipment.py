@@ -252,7 +252,7 @@ def test_the_native_codex_accepts_the_composed_arguments(tmp_path) -> None:
     runtime = CodexAppServerRuntime(
         Path(shutil.which("codex")), native_home=home,
         controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())))
-    run = request(workspace, "codex", tool_servers=(BROWSER,),
+    run = request(workspace, "codex", tool_servers=(BROWSER,), native_memory=False,
                   task_call_socket="/run/tasks.sock", task_call_operations=("notify",))
     environment = runtime.environment({"PATH": os.environ["PATH"], "HOME": str(tmp_path)})
     configured = runtime._configured_servers(home, run, environment)
@@ -362,6 +362,65 @@ def test_startup_names_what_provider_homes_and_accounts_hold_that_no_run_is_offe
     assert "broker" not in claude_line + codex_line and "retired" not in codex_line
     # Inspection informs an operator; it never decides whether the steward starts.
     assert broken_line == "could not inspect what glm executions are not offered: home unreadable"
+
+
+# Provider memory: a scheduled or procedure run neither receives nor writes it.
+
+def memory_settings(tmp_path, provider, **overrides) -> tuple[bool, str]:
+    runtime = runtimes(tmp_path)[provider]
+    run = request(tmp_path, provider, **overrides)
+    settings = json.loads(option(runtime._command(run, None), "--settings")[0])
+
+    class Stop(Exception):
+        pass
+
+    class Controller:
+        broker = runtime._controller.broker
+
+        def run(self, command, *, env, **_):
+            raise Stop(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
+
+    runtime._controller = Controller()
+    with pytest.raises(Stop) as launched:
+        runtime._execute(run, None, runtime.environment({}))
+    return settings["autoMemoryEnabled"], str(launched.value)
+
+
+@pytest.mark.parametrize("provider", ["claude", "glm"])
+def test_claude_memory_takes_part_only_in_writable_runs_that_keep_notes(tmp_path, provider) -> None:
+    writable = dict(sandbox_mode="workspace-write")
+    # A conversation or an ordinary task.
+    assert memory_settings(tmp_path, provider, **writable) == (True, "0")
+    # A rhythm turn or a procedure run.
+    assert memory_settings(tmp_path, provider, native_memory=False, **writable) == (False, "1")
+    assert memory_settings(tmp_path, provider) == (False, "1")
+
+
+def test_codex_memory_stays_off_for_a_run_that_keeps_no_notes(tmp_path) -> None:
+    from steward_harness.runtime.native_evidence import record_mappings
+    assert "features.memories" not in overrides(tool_server_arguments(request(tmp_path, "codex"), ()))
+    assert overrides(tool_server_arguments(
+        request(tmp_path, "codex", native_memory=False), ()))["features.memories"] is False
+    # Codex is given no memory directory in the world: its feature is off by default.
+    assert "memories" not in record_mappings("codex")
+    assert not [path for path in record_mappings("codex").values() if path.startswith("memories")]
+
+
+def test_only_conversations_take_provider_memory(tmp_path) -> None:
+    cognition = FakeCognition()
+    service = ConversationService(
+        StateDatabase(tmp_path / "state.db"), cognition,  # type: ignore[arg-type]
+        provider_order=("codex",), profile="balanced", workspace=tmp_path, timeout_seconds=30)
+    turn = dict(operator_id="operator", text="work")
+    service.run_turn(transport="telegram", transport_key="chat", source_event_key="one", **turn)
+    service.run_turn(transport="desk", transport_key="1", source_event_key="two", **turn)
+    service.run_turn(transport="rhythm", transport_key="sleep", source_event_key="three", **turn)
+    assert [request.native_memory for request in cognition.requests] == [True, True, False]
+    adapter = RecordingAdapter()
+    Cognition({"codex": adapter}).run(CognitionRequest(
+        execution_id="e", profile="fast", prompt="work", cwd=tmp_path, timeout_seconds=10,
+        provider_order=("codex",), native_memory=False))
+    assert adapter.requests[0].native_memory is False
 
 
 # Skills: the overlay each launch home receives.

@@ -264,6 +264,9 @@ class RuntimeRequest:
     task_call_operations: tuple[str, ...] = ()
     # Declared by the instance for this execution; nothing else is loaded.
     tool_servers: tuple[ToolServer, ...] = ()
+    # Whether the provider's own automatic memory takes part: its index is
+    # given to the session and the session may write notes to it.
+    native_memory: bool = True
     on_process_started: Callable[[int, str | None], None] = lambda _pid, _unit: None
     on_session_started: Callable[[str], None] = lambda _session_id: None
     on_started: Callable[[Callable[[], None]], None] | None = None

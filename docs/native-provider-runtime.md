@@ -444,8 +444,12 @@ safe mode and do not suppress settings. Writable turns allow the native Agent
 tool alongside search, file, and shell tools. The native sandbox and request-specific permission mode remain
 enforced. Read-only turns retain their limited tool grants.
 
-For writable Claude/GLM native turns, `autoMemoryDirectory` points to
-`<current-worktree>/memories/<provider>` and automatic memory is enabled.
+For writable Claude/GLM conversation turns and ordinary tasks,
+`autoMemoryDirectory` points to `<current-worktree>/memories/<provider>` and
+automatic memory is enabled. A rhythm turn or a procedure run takes no provider
+memory: its work is set by its procedure, so it neither receives the notes of
+unrelated sessions nor leaves its own. Codex's memory feature is off by default
+and is given no directory; the harness also switches it off for those runs.
 These ordinary files follow the same checkpoint and acceptance as other edits.
 An isolated conversation/rhythm turn cannot change the accepted world's memory
 before acceptance; a later checkout inherits the accepted files. Concurrent
@@ -486,9 +490,10 @@ available without modifying the configured skill links. Writable owners map
 native records in their home and capture them into their retained candidate:
 
 - Codex `sessions/` and `archived_sessions/` hold native rollouts, captured beneath
-  `artefacts/codex/`; `memories/` links to `memories/codex/` in the candidate.
+  `artefacts/codex/`.
 - Claude/GLM `projects/` holds native project/session files, captured beneath
-  `artefacts/<provider>/projects/`; the memory setting points to `memories/<provider>/`.
+  `artefacts/<provider>/projects/`; for conversations and ordinary tasks the memory
+  setting points to `memories/<provider>/`.
 
 The provider writes original files directly; the harness writes no
 `thread/read` snapshots of its own. Capture stages the home's files into the

@@ -59,6 +59,8 @@ def tool_server_arguments(request: RuntimeRequest, configured: tuple[str, ...]) 
     configuration for this home and workspace; none of them is declared.
     """
     settings: dict[str, object] = {f"features.{name}": False for name in _ACCOUNT_FEATURES}
+    if not request.native_memory:
+        settings["features.memories"] = False
     for name in configured:
         if name != "steward_tasks":
             settings[f"mcp_servers.{name}.enabled"] = False

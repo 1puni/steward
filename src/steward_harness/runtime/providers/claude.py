@@ -721,7 +721,7 @@ class ClaudeRuntime:
     def _execute(self, request, session_id, environment, *, resume=None):
         command = self._command(request, resume or session_id,
                                 native_tmp=environment.get("CLAUDE_CODE_TMPDIR"))
-        if request.sandbox_mode == "workspace-write":
+        if _native_memory(request):
             environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         # Any configured router token must never survive into recorded events.
         stream = self._stream(request, session_id, environment.get("ANTHROPIC_AUTH_TOKEN"))
@@ -835,7 +835,7 @@ class ClaudeRuntime:
             # other aged home files; managed policy can override it. Inspected
             # retirement is still pending, so these retained homes can grow.
             cleanupPeriodDays=NATIVE_RETENTION_DAYS,
-            autoMemoryEnabled=request.sandbox_mode == "workspace-write",
+            autoMemoryEnabled=_native_memory(request),
             autoMemoryDirectory=str((request.record_checkout or request.cwd).resolve() / "memories" / self.family),
         )
         command = [
@@ -904,6 +904,15 @@ class ClaudeRuntime:
         if not token:
             raise ValueError(f"configured credential is empty at {path}")
         return token
+
+
+def _native_memory(request: RuntimeRequest) -> bool:
+    """Whether this run receives and may write the provider's memory directory.
+
+    Only a run that writes its workspace can keep the notes, and a run whose
+    work is set by a procedure neither needs another run's nor leaves its own.
+    """
+    return request.sandbox_mode == "workspace-write" and request.native_memory
 
 
 # The seed home's registrations and account traces, read as the execution user.

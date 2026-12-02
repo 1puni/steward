@@ -166,9 +166,10 @@ truth at the lowest scope that owns it, and an instance's own procedures can
 enforce it in prose, for example a reflection procedure stating that organisation
 facts belong in the organisation world and implementation facts in the repository.
 
-The provider-native storage wiring already exists. Writable Claude/GLM turns
-set `autoMemoryDirectory` to the current worktree's `memories/<provider>`;
-Codex maps native `memories/` into `memories/codex`. Native records likewise belong
+The provider-native storage wiring already exists. Writable Claude/GLM
+conversation turns and ordinary tasks set `autoMemoryDirectory` to the current
+worktree's `memories/<provider>`; rhythm turns and procedure runs take no
+provider memory, and Codex is given none. Native records likewise belong
 to the candidate; credentials and configuration stay private. Tests cover direct
 writes, concurrent workspaces, cleanup, and missing transcripts.
 

@@ -549,6 +549,8 @@ class TaskRunner:
         request = CognitionRequest(
             execution_id=execution_id,
             native_owner=str(task.session_id),
+            # A procedure run starts from no provider notes and leaves none.
+            native_memory=not procedure,
             native_generation=lambda provider: execution_generation + (provider != execution_provider),
             # A read-only review, or one reading the organisation root, still
             # commits its own record: on the task branch, with its evidence.

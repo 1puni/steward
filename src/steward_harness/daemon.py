@@ -695,7 +695,7 @@ class StewardDaemon:
                    else dict(timeout_seconds=self.config.provider.timeout_seconds)),
                 **(procedure.routing(self.config.provider.family_order) if procedure
                    else dict(provider_order=self.config.provider.family_order)),
-                sandbox_mode="workspace-write"))
+                sandbox_mode="workspace-write", native_memory=False))
 
         checkpoint = self._world_checkpoint(state, resolve)
         # Every origin admits through the accepted task Git store.

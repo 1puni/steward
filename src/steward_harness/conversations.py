@@ -357,6 +357,9 @@ class ConversationService:
                 # it, never the servers declared for operator conversations.
                 tool_servers=tool_servers if tool_servers is not None else (
                     () if conversation.conversation_id.kind == "rhythm" else self._tool_servers),
+                # A scheduled run's work is its procedure: it starts from no
+                # provider notes and leaves none.
+                native_memory=conversation.conversation_id.kind != "rhythm",
                 native_owner=str(conversation.conversation_id),
                 native_generation=lambda provider: lineage_generation + (provider != lineage_provider),
                 profile=cast(ProviderProfile, conversation.profile),
