@@ -195,3 +195,61 @@ def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path):
     # The fixture's remote is a local path: no published web destination, so no link.
     assert "error" in seen["commit"] and "GitHub" in seen["commit"]["error"]
     assert "outside configured read authority" in seen["outside"]["error"]
+
+
+def test_a_slow_history_lookup_holds_no_task_store_lease(tmp_path):
+    """The lease's other users wait five seconds at most; a Git read may take longer."""
+    from threading import Event, Thread
+    reading, release = Event(), Event()
+
+    class SlowReferences(References):
+        def evidence(self, reference, repository=None):
+            reading.set()
+            assert release.wait(30)
+            return {"operation": "cite", "reference": reference}
+
+    state = StateDatabase(tmp_path / "state.db")
+    state.tasks.repositories = {"app"}
+    chat = state.open_conversation(ConversationId("desk:main"), provider="codex", profile="balanced")
+    turn, _ = state.start_turn(chat.conversation_id, "call", "operator", "Hello")
+    calls = TaskCalls(state, turn.turn_id, reply_delivered=True, references=SlowReferences())
+    answers = []
+    lookup = Thread(target=lambda: answers.append(calls({"operation": "cite", "reference": TURN})))
+    lookup.start()
+    try:
+        assert reading.wait(10)
+        # Another task-store user gets the lease at once, and a write completes.
+        with state.tasks.lease:
+            pass
+        receipt = calls(dict(operation="submit", key="k", repository="app", title="T", brief="B"))
+        assert receipt["accepted"] and not answers
+    finally:
+        release.set()
+        lookup.join(10)
+    assert answers == [{"operation": "cite", "reference": TURN}]
+    # An unauthorized lookup is refused before any read is started.
+    reading.clear()
+    state.clear_conversation(chat.conversation_id)
+    with pytest.raises(ValueError, match="active execution"):
+        calls({"operation": "cite", "reference": TURN})
+    assert not reading.is_set()
+
+
+def test_one_lookup_is_bounded_and_does_not_read_the_whole_history(published, monkeypatch):
+    import time
+    from steward_harness import references
+    from steward_harness.citations import GitCitations
+    world, sha, _local = published
+    commands = []
+    git_read = GitCitations._git
+    monkeypatch.setattr(GitCitations, "_git", lambda self, *args: commands.append(args) or git_read(self, *args))
+    assert References(world=world).evidence(TURN)["commit"] == sha
+    [log] = [args for args in commands if args[0] == "log"]
+    assert "--fixed-strings" in log and f"--grep={TURN}" in log
+    # Out of time is a refusal with a reason, never a stall or an unknown outcome.
+    assert references.CITE_SECONDS < 120 / 2  # well inside the bridge client's wait
+    monkeypatch.setattr(references, "CITE_SECONDS", -1.0)
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="out of time|unavailable"):
+        References(world=world).evidence(TURN)
+    assert time.monotonic() - started < 5

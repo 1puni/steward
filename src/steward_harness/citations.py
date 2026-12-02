@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import textwrap
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property
@@ -59,9 +60,11 @@ class GitCitations:
     """Resolve within one explicitly chosen repository and history boundary."""
 
     def __init__(self, repo: str | Path = ".", *, web_url: str | None = None,
-                 revision: str = "HEAD") -> None:
+                 revision: str = "HEAD", deadline: float | None = None) -> None:
         self.repo = Path(repo)
         self.revision = revision
+        # A `time.monotonic()` instant after which no further Git read starts.
+        self.deadline = deadline
         remote = web_url or self._git("remote", "get-url", "origin").strip()
         if remote.startswith("git@github.com:"):
             remote = "https://github.com/" + remote.removeprefix("git@github.com:")
@@ -79,8 +82,16 @@ class GitCitations:
     def _git(self, *args: str) -> str:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env["GIT_NO_LAZY_FETCH"] = "1"
-        result = subprocess.run(hardened_git_argv("-C", str(self.repo), *args),
-                                capture_output=True, text=True, timeout=60, env=env)
+        timeout = 60.0 if self.deadline is None else min(60.0, self.deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError(f"cannot resolve Git evidence ({args[0]}): out of time")
+        try:
+            result = subprocess.run(hardened_git_argv("-C", str(self.repo), *args),
+                                    capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            if self.deadline is None:
+                raise
+            raise ValueError(f"cannot resolve Git evidence ({args[0]}): out of time") from None
         if result.returncode:
             raise ValueError(f"cannot resolve Git evidence ({args[0]}): {result.stderr.strip()}")
         return result.stdout
@@ -110,13 +121,15 @@ class GitCitations:
     def _revision(self) -> str:
         return self._git("rev-parse", "--verify", "--end-of-options", self.revision + "^{commit}").strip()
 
-    @cached_property
-    def _turns(self) -> dict[str, list[Citation]]:
-        turns: dict[str, list[Citation]] = {}
-        for item in self._log(self._revision):
-            if item.reference != item.commit:
-                turns.setdefault(item.reference, []).append(item)
-        return turns
+    def _turn(self, reference: str) -> list[Citation]:
+        """The commits whose turn is exactly this one, without reading the whole history.
+
+        Git narrows to the few commits whose message contains the id at all;
+        the trailer, or a legacy subject, then has to name it exactly, so a
+        body that merely mentions a turn is still not its provenance.
+        """
+        mentioned = self._log("--fixed-strings", f"--grep={reference}", self._revision)
+        return [item for item in mentioned if item.reference == reference]
 
     def resolve(self, reference: str) -> Citation:
         if re.fullmatch(r"[0-9a-f]{7,40}", reference):
@@ -140,7 +153,7 @@ class GitCitations:
             return replace(self._log(commit, limit=1)[0], reference=reference,
                            title=header["title"].strip(), url=f"{self.web_url}/blob/{commit}/task.md")
         validate_turn_id(reference)
-        matches = self._turns.get(reference, [])
+        matches = self._turn(reference)
         if not matches:
             raise ValueError(f"no Steward-Turn trailer for {reference} in this history")
         if len(matches) != 1:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -170,6 +171,14 @@ class TaskCalls:
                     reason=task.reason)
 
     def __call__(self, request):
+        result = self._accepted(request)
+        # A published-history lookup reads the controller's Git mirrors, which
+        # can be slow. It runs here, after the task-store lease is released:
+        # every other task-store user waits at most five seconds for that lease.
+        return result() if callable(result) else result
+
+    def _accepted(self, request):
+        """The operation's result, or a read to make once the lease is released."""
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
         operation = request.get("operation")
@@ -239,7 +248,8 @@ class TaskCalls:
             if operation == "cite":
                 reference = request["reference"]
                 if References.names_evidence(reference):
-                    return self.references.evidence(reference, request.get("repository"))
+                    # Authorized above; the read itself needs no task-store state.
+                    return functools.partial(self.references.evidence, reference, request.get("repository"))
                 if "repository" in request:
                     raise ValueError("repository names where a commit is; a task needs none")
                 if self.owner.kind == "rhythm" and not self.notify_owner:

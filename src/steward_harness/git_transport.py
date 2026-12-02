@@ -91,7 +91,7 @@ class ControllerGitTransport:
     def remote_ref(self) -> str:
         return f"refs/steward/remote/{self.branch}"
 
-    def observed_tip(self) -> tuple[str, datetime] | None:
+    def observed_tip(self, *, timeout: float = 120) -> tuple[str, datetime] | None:
         """The mirrored remote tip and its committer date, or None if never seen.
 
         A local read. The pass has already fetched under the lease it still
@@ -104,6 +104,7 @@ class ControllerGitTransport:
             "for-each-ref",
             "--format=%(refname) %(objectname) %(committerdate:unix)",
             self.remote_ref,
+            timeout=timeout,
         )
         # for-each-ref also matches descendants: preview/topic is not preview.
         for line in lines.splitlines():
@@ -508,8 +509,8 @@ class ControllerGitTransport:
         self._assert_control_file(self.git_dir / "config")
         self._assert_control_file(self.git_dir / "steward-transport.json")
 
-    def _run(self, *args: str) -> str:
-        result = self._run_result(*args)
+    def _run(self, *args: str, timeout: float = 120) -> str:
+        result = self._run_result(*args, timeout=timeout)
         if result.returncode != 0:
             operation = args[0] if args else "operation"
             if result.returncode < 0:

@@ -74,6 +74,14 @@ def test_body_mentions_do_not_become_provenance(world):
         cite("turn_fake", repo=world)
 
 
+def test_a_longer_id_or_a_quoting_commit_is_not_the_turn(world):
+    """The lookup narrows by the id's text, then requires the trailer to name it exactly."""
+    git(world, "commit", "--allow-empty", "-m", "Later\n\nSteward-Turn: turn_original_again")
+    git(world, "commit", "--allow-empty", "-m", "Quote\n\nSee Steward-Turn: turn_original above.\n\nSteward-Turn: turn_quoting")
+    assert "Preserve originals" in cite("turn_original", repo=world)
+    assert GitCitations(world).resolve("turn_original_again").title == "Later"
+
+
 def test_labels_escape_markdown_and_html(world):
     output = cite("turn_original", repo=world, label="V's [direction] <script> *now*\nagain")
     assert output.startswith("[V's \\[direction\\] &lt;script&gt; \\*now\\* again](https://")

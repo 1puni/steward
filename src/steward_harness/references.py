@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 
 from collections.abc import Callable
 
@@ -44,17 +45,25 @@ def published_web_url(remote: str) -> str:
     return "https://github.com/" + ssh[2]
 
 
-def published_history(transport: ControllerGitTransport) -> GitCitations | None:
+#: One lookup's whole budget for Git reads. The bridge's client waits 120 s
+#: and a run waits on the answer, so a slow store is a refusal, not a stall.
+CITE_SECONDS = 20.0
+
+
+def published_history(transport: ControllerGitTransport, *,
+                      deadline: float | None = None) -> GitCitations | None:
     """A reader pinned to the remote tip the controller last observed, if any.
 
     This reads the controller-owned store. It never inspects an agent's
-    mutable checkout and never fetches just to label a reference.
+    mutable checkout and never fetches just to label a reference. ``deadline``
+    is a `time.monotonic()` instant that bounds every read the reader makes.
     """
-    observed = transport.observed_tip()
+    observed = (transport.observed_tip() if deadline is None
+                else transport.observed_tip(timeout=max(0.1, deadline - time.monotonic())))
     if observed is None:
         return None
     return GitCitations(transport.git_dir, web_url=published_web_url(transport.remote_url),
-                        revision=observed[0])
+                        revision=observed[0], deadline=deadline)
 
 
 class References:
@@ -103,13 +112,13 @@ class References:
                 "name the configured repository that owns this commit" if not turn and repository is None
                 else f"{where} has no configured published history")
         try:
-            reader = published_history(transport)
+            reader = published_history(transport, deadline=time.monotonic() + CITE_SECONDS)
             if reader is None:
                 raise ValueError(f"no published history of {where} has been observed")
             citation = reader.resolve(reference)
             if not turn:
                 try:
-                    reader._git("merge-base", "--is-ancestor", citation.commit, reader.revision)
+                    reader._git("merge-base", "--is-ancestor", citation.commit, reader._revision)
                 except ValueError:
                     raise ValueError(f"{reference} is not in the published history of {where}") from None
         except (OSError, subprocess.SubprocessError, GitTransportError) as error:
