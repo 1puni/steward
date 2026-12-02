@@ -650,6 +650,40 @@ def test_bridge_names_the_failure_when_the_socket_is_unreachable():
     assert 'No such file or directory' in reply['content'][0]['text']
 
 
+def _tool_description(operations):
+    from steward_harness.runtime.task_call_mcp import CLIENT
+    listing = subprocess.run(
+        ['python3', '-c', CLIENT, '/nonexistent/call.sock', ','.join(operations)],
+        input=json.dumps(dict(jsonrpc='2.0', id=1, method='tools/list')) + '\n',
+        text=True, capture_output=True, check=True)
+    [tool] = json.loads(listing.stdout)['result']['tools']
+    assert tool['inputSchema']['properties']['operation']['enum'] == [
+        name for name in ('submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel', 'query',
+                          'notify', 'close', 'verdict', 'telegram', 'understanding') if name in operations]
+    return tool['description']
+
+
+def test_the_native_tool_describes_only_the_operations_its_run_was_offered():
+    """One description served every kind of run and opened with Telegram sends."""
+    rhythm = _tool_description(('notify', 'list', 'show'))
+    task = _tool_description(('query', 'close', 'understanding'))
+    review = _tool_description(('query', 'close', 'notify', 'verdict'))
+    desk = _tool_description(('submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel'))
+    telegram = _tool_description(('telegram', *('submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel')))
+    for description in (rhythm, task, review, desk):
+        assert 'telegram' not in description.lower()
+    assert 'telegram (action, key, text)' in telegram and 'action=info' in telegram
+    # What a send takes is the Telegram turn's own prompt text, stated once there.
+    for description in (rhythm, task, review, desk, telegram):
+        assert 'send_image' not in description and 'delivery_roots' not in description
+        assert description.startswith('Operate on Steward tasks')
+        assert 'same key' in description
+    assert 'notify (key, text)' in rhythm and 'submit' not in rhythm and 'close' not in rhythm
+    assert 'understanding (key, body, base)' in task and 'verdict' not in task and 'notify' not in task
+    assert 'verdict (key, verdict=pass or fail)' in review and 'understanding' not in review
+    assert 'submit (key, repository, title, brief)' in desk and 'query' not in desk
+
+
 def test_observation_rooted_run_can_look_and_tell_but_not_steer(tmp_path):
     """A controller observation of a task result authorizes no new or resumed work.
 
