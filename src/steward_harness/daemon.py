@@ -1078,18 +1078,37 @@ class StewardDaemon:
         next_retention = 0.0
         reports_restored = False
 
+        reclaiming = threading.Lock()
+
         def reclaim_sessions() -> None:
-            if checkpoint is not None:
-                prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
+            # The hourly pass and a storage-short reclaim never retire the
+            # same checkout at once; the second waits and then finds less to do.
+            with reclaiming:
+                if checkpoint is not None:
+                    prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
+
+        def reclaim_for_storage() -> None:
+            """Reclaim because a turn is waiting on the reserve; nothing recorded can stand in its way."""
+            try:
+                reclaim_sessions()
+            except OPERATIONAL as error:
+                log.warning("storage reclaim deferred: %s", deferral_cause(error))
 
         def retain_workspaces() -> None:
             nonlocal abandoned
+            # Reclaiming checkouts is what keeps the disk: it runs first, so
+            # nothing below can fail ahead of it.
+            reclaim_sessions()
             if checkpoint is not None:
-                checkpoint.cleanup_integrations(abandoned)
-                abandoned = ()
+                try:
+                    checkpoint.cleanup_integrations(abandoned)
+                    abandoned = ()
+                except Busy:
+                    # A turn materialising its checkout holds the world lease
+                    # for minutes. The scratch is as abandoned next hour.
+                    pass
             kernel.tasks.reconcile_worktrees()
             prune_tasks(kernel.tasks)
-            reclaim_sessions()
             retire_native_homes(
                 state, self.broker, self.config.provider.native_homes,
                 self.config.world.root if self.config.world else None,
@@ -1108,11 +1127,17 @@ class StewardDaemon:
                 state.attempts.flush_reports()
                 reports_restored = True
             if time.monotonic() >= next_retention:
-                dispatch.submit(Attempt("workspace-retention"), retain_workspaces)
+                # Each hour is its own input: a pass that failed is held and
+                # said for that hour only, never for the day a hold on the
+                # release would stand while the disk fills.
+                dispatch.submit(
+                    Attempt("workspace-retention", f"{self._boot}:{int(time.time() // 3600)}"),
+                    attempted(retain_workspaces))
                 next_retention = time.monotonic() + 3600
             elif self._storage_short.is_set():
                 self._storage_short.clear()
-                dispatch.submit(Attempt("workspace-retention"), reclaim_sessions)
+                # Its own owner, on an input never seen before: no hold applies.
+                dispatch.submit(Attempt("storage-reclaim", f"{time.time():.6f}"), reclaim_for_storage)
             # A branch the remote refuses is held by `sync` itself; what is
             # left to fail here is the store or its remote as a whole.
             dispatch.submit(Attempt("task-intake"), attempted(state.tasks.sync, (*OPERATIONAL, ValueError)))
