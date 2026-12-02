@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from steward_harness.runtime.contracts import (
     ResolvedModel, RuntimeExecutionError, RuntimeRequest, RuntimeResult, ToolServer, resolve_model,
 )
 from steward_harness.runtime.execution import UntrustedExecutionBroker
+from steward_harness.runtime.native_workspace import native_workspace
 from steward_harness.runtime.providers import build_runtimes
 from steward_harness.runtime.providers.codex_app_server import tool_server_arguments
 from steward_harness.state import StateDatabase
@@ -228,3 +230,126 @@ def test_conversations_and_rhythms_are_offered_their_own_servers(tmp_path) -> No
     service.run_turn(transport="rhythm", transport_key="finance", source_event_key="three",
                      tool_servers=(BROKER,), **turn)
     assert [request.tool_servers for request in cognition.requests] == [(BROWSER,), (), (BROKER,)]
+
+
+# Skills: the overlay each launch home receives.
+
+@pytest.fixture
+def seeded(tmp_path):
+    home = tmp_path / "home"
+    (home / "skills/instance-skill").mkdir(parents=True)
+    (home / "skills/instance-skill/SKILL.md").write_text("instance")
+    bucket = home / "skills/synced/account-bucket/office"
+    bucket.mkdir(parents=True)
+    (bucket / "SKILL.md").write_text("from the provider account")
+    world = checkout(tmp_path / "world", {"consolidate": "world skill", "commit": "world commit"})
+    return UntrustedExecutionBroker(UntrustedExecutionConfig()), home, world
+
+
+def checkout(root: Path, skills: dict[str, str]) -> Path:
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    for name, text in skills.items():
+        (root / ".agents/skills" / name).mkdir(parents=True)
+        (root / ".agents/skills" / name / "SKILL.md").write_text(text)
+    return root
+
+
+def launch(seeded, provider, *, cwd=None, owner="telegram:owner"):
+    broker, home, world = seeded
+    run = request(cwd or world, provider, sandbox_mode="workspace-write", native_owner=owner)
+    records = "sessions" if provider == "codex" else "projects"
+    return native_workspace(broker, run, home, mappings={records: f"artefacts/{provider}/{records}"},
+                            resume_pattern=f"artefacts/{provider}/{records}/**/{{session}}.jsonl")
+
+
+def listed(native) -> dict[str, str]:
+    return {entry.name: (entry / "SKILL.md").read_text()
+            for entry in (native.home / "skills").iterdir() if (entry / "SKILL.md").is_file()}
+
+
+BUNDLED = {path.parent.name: path.read_text() for path in
+           (Path(__file__).resolve().parents[1] / "src/steward_harness/skills").glob("*/SKILL.md")}
+
+
+@pytest.mark.parametrize("provider", ["claude", "glm", "deepseek"])
+def test_a_provider_that_does_not_find_workspace_skills_is_given_them(seeded, provider) -> None:
+    _, _, world = seeded
+    with launch(seeded, provider) as native:
+        skills = listed(native)
+        # The harness's and the instance's, plus the workspace's own; a
+        # workspace skill never takes a harness or instance name.
+        assert skills == {**BUNDLED, "instance-skill": "instance", "consolidate": "world skill"}
+        assert (native.home / "skills/consolidate").resolve() == world / ".agents/skills/consolidate"
+        # Only Claude Code keeps an account bucket under this name.
+        assert (native.home / "skills/synced").exists() == (provider == "deepseek")
+    assert (world / ".agents/skills/commit/SKILL.md").read_text() == "world commit"
+
+
+def test_codex_finds_workspace_skills_itself_and_is_given_no_links(seeded) -> None:
+    with launch(seeded, "codex") as native:
+        assert listed(native) == {**BUNDLED, "instance-skill": "instance"}
+        # Codex has no account bucket in its skills directory; nothing is withheld by name.
+        assert (native.home / "skills/synced").is_symlink()
+
+
+@pytest.mark.parametrize("provider", ["claude", "glm"])
+def test_every_provider_can_load_the_same_harness_instance_and_workspace_skills(seeded, provider) -> None:
+    _, _, world = seeded
+    with launch(seeded, "codex") as codex, launch(seeded, provider) as other:
+        natively_found = {entry.name: (entry / "SKILL.md").read_text()
+                          for entry in (world / ".agents/skills").iterdir()}
+        home = lambda native: {name: text for name, text in listed(native).items() if name != "synced"}
+        # Codex lists its home and the workspace; a shared name appears in both.
+        assert set(home(codex)) | set(natively_found) == set(home(other))
+
+
+def test_an_owner_home_follows_the_checkout_each_launch_runs_in(seeded, tmp_path) -> None:
+    _, _, world = seeded
+    with launch(seeded, "claude") as first:
+        assert (first.home / "skills/consolidate").resolve() == world / ".agents/skills/consolidate"
+    later = checkout(tmp_path / "later", {"outward": "another checkout"})
+    with launch(seeded, "claude", cwd=later) as second:
+        assert second.home == first.home
+        assert listed(second) == {**BUNDLED, "instance-skill": "instance", "outward": "another checkout"}
+        assert not (second.home / "skills/consolidate").is_symlink()
+    bare = checkout(tmp_path / "bare", {})
+    with launch(seeded, "claude", cwd=bare) as third:
+        assert listed(third) == {**BUNDLED, "instance-skill": "instance"}
+
+
+def test_an_instance_skill_added_later_takes_its_name_back_from_the_workspace(seeded) -> None:
+    _, home, world = seeded
+    with launch(seeded, "claude") as first:
+        assert listed(first)["consolidate"] == "world skill"
+    (home / "skills/consolidate").mkdir()
+    (home / "skills/consolidate/SKILL.md").write_text("instance consolidate")
+    with launch(seeded, "claude") as second:
+        assert second.home == first.home
+        assert listed(second)["consolidate"] == "instance consolidate"
+    assert (world / ".agents/skills/consolidate/SKILL.md").read_text() == "world skill"
+
+
+def test_an_owner_home_that_linked_the_account_bucket_lets_go_of_it(seeded) -> None:
+    _, home, _ = seeded
+    with launch(seeded, "claude") as native:
+        pass
+    # What every home prepared before this change holds.
+    (native.home / "skills/synced").symlink_to(home / "skills/synced", target_is_directory=True)
+    with launch(seeded, "claude") as again:
+        assert again.home == native.home
+        assert not (again.home / "skills/synced").exists()
+    assert (home / "skills/synced/account-bucket/office/SKILL.md").read_text() == "from the provider account"
+
+
+def test_workspace_skill_links_never_leave_the_workspace(seeded, tmp_path) -> None:
+    _, _, world = seeded
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("elsewhere")
+    (world / ".agents/skills/linked").symlink_to(outside, target_is_directory=True)
+    (world / ".agents/skills/.hidden").mkdir()
+    (world / ".agents/skills/.hidden/SKILL.md").write_text("hidden")
+    (world / ".agents/skills/empty").mkdir()
+    with launch(seeded, "claude") as native:
+        assert set(listed(native)) == {*BUNDLED, "instance-skill", "consolidate"}

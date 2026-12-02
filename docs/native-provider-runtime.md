@@ -337,6 +337,15 @@ launch owns the overlay, so it never mutates shared configuration or adds skill
 links to a candidate Git tree. Restricted
 non-native launches retain their existing customization limits.
 
+The skills a session can load belong to the harness, the instance and the
+workspace, whichever provider runs it. Codex finds the working repository's
+`.agents/skills/` itself. Every other provider's launch home is given a link to
+each of those skills, renewed at every launch for the checkout it runs in; a
+workspace skill never takes the name of a bundled or instance skill. What a
+provider account adds is withheld: Claude Code's `skills/synced` bucket is not
+linked into launch homes, and Codex launches switch off account plugins. To offer
+such a skill anyway, install it as an instance skill in the provider's seed home.
+
 Both providers' own discovery (`skills/list` on Codex, SDK initialization on
 Claude Code) reports the linked skills. The wheel includes both skills; discovery
 and cleanup are regression tested.
