@@ -259,8 +259,6 @@ def test_a_turn_is_pointed_at_the_charter_named_for_its_transport(tmp_path: Path
                      operator_id="operator", text="Please help")
     assert "-CHARTER.md" not in cognition.requests[2].prompt
     for request in cognition.requests:
-        # Telegram and desk replies are read by a person.
-        assert request.prompt.count("## References for people") == 1
         # The whole assembled prompt points at the workspace's entry files once.
         assert request.prompt.count("Read AGENTS.md and README.md") == 1
         assert request.prompt.count("AGENTS.md") == 1 and request.prompt.count("README.md") == 2

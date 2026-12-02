@@ -116,12 +116,12 @@ def test_read_only_review_carries_no_slice_or_publication_text() -> None:
         title="security-review: abc123", repository="app", brief="Execute security-review.",
         procedure_scope=prompts.build_procedure_scope(
             candidate="abc123", base="def456", read_only=True, full_tree=True, verdict=True),
-        read_only=True, reported=False,
+        read_only=True, operations=("query", "close", "verdict"),
     )
     for unusable in ("Earlier slices", "preserve completed work", 'disposition="continue"',
                      "checkpoint", "publication and deployment", "writer teardown",
                      "Durable repository knowledge", "## Finish this task execution",
-                     "sent when it finishes", "## References for people"):
+                     "sent when it finishes", 'operation="cite"'):
         assert unusable not in review
     # What a review can use stays: its boundary, its verdict, a wait and the ownership query.
     assert "This is a read-only procedure." in review

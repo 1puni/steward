@@ -705,7 +705,7 @@ def _tool_description(operations):
         text=True, capture_output=True, check=True)
     [tool] = json.loads(listing.stdout)['result']['tools']
     assert tool['inputSchema']['properties']['operation']['enum'] == [
-        name for name in ('submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel', 'query',
+        name for name in ('submit', 'list', 'show', 'cite', 'answer', 'retry', 'note', 'cancel', 'query',
                           'notify', 'close', 'verdict', 'telegram', 'understanding') if name in operations]
     return tool['description']
 

@@ -2,7 +2,7 @@
 
 import pytest
 
-from steward_harness.prompts import build_task_prompt, build_turn_prompt
+from steward_harness.prompts import READABLE_REFERENCES, build_task_prompt, build_turn_prompt
 
 
 def test_turn_contains_current_interface_and_observations() -> None:
@@ -113,32 +113,27 @@ def test_only_a_world_rhythm_is_told_its_history_is_git() -> None:
 
 @pytest.mark.parametrize("transport", ["telegram", "desk", "rhythm"])
 @pytest.mark.parametrize("orientation", [None, "Worldless read-only workspace"])
-def test_readable_references_reach_only_turns_whose_reply_a_person_reads(transport, orientation):
+def test_reference_guidance_sits_between_the_interface_and_the_request(transport, orientation):
+    """Who receives it, and that its operation answers, is tests/test_references.py."""
     prompt = build_turn_prompt(
         "Inspect turn_missing; do not invent its destination.",
         orientation=orientation, event_id="turn_current", transport=transport,
+        notify_owner="telegram:3", operations=("cite",),
     )
-    # A rhythm's reply is recorded only: it has no reader to label evidence for.
-    assert prompt.count("## References for people") == (0 if transport == "rhythm" else 1)
-    assert ("does not prove publication" in prompt) is (transport != "rhythm")
-    assert ("retain its exact identifier" in prompt) is (transport != "rhythm")
+    assert prompt.count(READABLE_REFERENCES) == 1 and "## References for people" not in prompt
+    assert prompt.index("Turn id: turn_current") < prompt.index(READABLE_REFERENCES)
     # The harness does not put its own CLI on an execution's PATH.
     assert "steward cite" not in prompt and "when available" not in prompt
-    assert "Turn id: turn_current" in prompt
     assert prompt.endswith("## Request\nInspect turn_missing; do not invent its destination.")
 
 
 @pytest.mark.parametrize("read_only", [False, True])
-@pytest.mark.parametrize("reported", [True, False])
-def test_reference_guidance_reaches_only_tasks_whose_findings_are_a_report(read_only, reported):
+def test_task_prompt_keeps_its_boundary_beside_reference_guidance(read_only):
     prompt = build_task_prompt(
         title="Investigate history", brief="Inspect abc1234.", repository="app",
-        procedure_scope="", event_id="turn_task", read_only=read_only, reported=reported,
+        procedure_scope="", event_id="turn_task", read_only=read_only, operations=("cite",),
     )
-    assert prompt.count("## References for people") == int(reported)
-    assert ("Task snapshots belong to their task" in prompt) is reported
-    assert ("Keep exact IDs in commands" in prompt) is reported
-    assert "steward cite" not in prompt
+    assert prompt.count(READABLE_REFERENCES) == 1 and "steward cite" not in prompt
     assert "Turn id: turn_task" in prompt
     assert "Inspect abc1234." in prompt
     if read_only:

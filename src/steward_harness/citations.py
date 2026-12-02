@@ -30,6 +30,12 @@ def readable_subject(text: str, fallback: str = "Recorded conversation") -> str:
     return fallback
 
 
+def markdown_label(text: str) -> str:
+    """One line of link text that cannot close its own link or start markup."""
+    label = html.escape(" ".join(text.split()), quote=False)
+    return re.sub(r"([\\`*_{\[\]}])", r"\\\1", label)
+
+
 @dataclass(frozen=True)
 class Citation:
     reference: str
@@ -46,11 +52,7 @@ class Citation:
         return f"{self.title} · {date:%Y-%m-%d %H:%M %z}"
 
     def markdown(self, label: str | None = None) -> str:
-        if label is None:
-            label = self.label
-        label = html.escape(" ".join(label.split()), quote=False)
-        label = re.sub(r"([\\`*_{\[\]}])", r"\\\1", label)
-        return f"[{label}]({self.url})"
+        return f"[{markdown_label(self.label if label is None else label)}]({self.url})"
 
 
 class GitCitations:

@@ -5,22 +5,21 @@ from __future__ import annotations
 from steward_harness.task_calls import notify_directive
 
 
-#: For runs whose final text a person reads: a conversation's reply and an
-#: ordinary task's findings. A run whose reply is only recorded has no reader
-#: to label evidence for, and cites by exact identifier.
-READABLE_REFERENCES = """\
-## References for people
-In replies and documents, cite evidence with Markdown links labeled by its task
-title, subject or original date. Keep exact IDs in commands, code, quoted evidence
-and provenance fields.
-Resolve turn IDs, commit hashes and accepted task refs with git log and git show in
-the repository that owns the evidence. Task snapshots belong to their task store,
-not the product repository. Use existing task-card links for current status.
-Local Git does not prove publication: link only to an observed published
-destination. If a reference is missing, ambiguous, inaccessible or unpublished,
-retain its exact identifier and explain the limitation instead of inventing a link.
-The current turn may not yet have an accepted commit. Preserve original dates and
-history; improve labels in new writing without amending old commits."""
+#: For runs whose text a person reads: a conversation's reply, an ordinary
+#: task's findings, and what a rhythm notifies or writes into world documents.
+#: It names an operation, so only a run offered that operation is given it.
+#: Titles and published destinations live in stores the controller owns, which
+#: is why the run asks instead of looking: see `references.References`.
+READABLE_REFERENCES = '''\
+Where text a person will read names a task, a turn or a commit, call the native
+steward_tasks task tool with operation="cite" and reference set to its id (add
+repository for a commit in another configured repository) and write the Markdown
+it returns in place of the bare id. If the call is refused, keep the exact id;
+ids in commands, code and quoted evidence stay as they are.'''
+
+
+def readable_references(operations: tuple[str, ...]) -> str:
+    return READABLE_REFERENCES if "cite" in operations else ""
 
 
 REPOSITORY_KNOWLEDGE_DIRECTIVE = """\
@@ -177,13 +176,18 @@ def build_turn_prompt(
     delivery_roots: tuple[str, ...] = (),
     world_checkout: bool = False,
     notify_owner: str | None = None,
+    operations: tuple[str, ...] = (),
 ) -> str:
     """Current machine interface, observations, and input for every execution.
 
     ``world_checkout`` says the turn edits its own checkout of a Git world,
     accepted after it finishes; a worldless turn writes nothing.
     ``notify_owner`` is the conversation a rhythm's notifications reach.
+    ``operations`` are the task-tool operations this run was offered.
     """
+    # A conversation's reply is read. A rhythm's is recorded only: a person
+    # reads what it notifies its owner or writes into the world's documents.
+    read = transport != "rhythm" or bool(notify_owner) or world_checkout
     # Rhythms speak to their configured owner only through explicit notification.
     # Opted-in task-driving runs return task results through that same owner.
     interface = []
@@ -227,7 +231,7 @@ def build_turn_prompt(
         section for section in (
             "\n".join(interface),
             _event_block(event_id), orientation,
-            "" if transport == "rhythm" else READABLE_REFERENCES,
+            readable_references(operations) if read else "",
             ("Recent task outcomes (use steward_tasks show for detail):\n" + "\n".join(outcomes)) if outcomes else "",
             f"## Request\n{text.strip()}",
         ) if section
@@ -244,13 +248,13 @@ def build_task_prompt(
     *,
     read_only: bool = False,
     understanding: str | None = None,
-    reported: bool = True,
+    operations: tuple[str, ...] = (),
 ) -> str:
     """One accepted task execution in its retained worktree.
 
     ``procedure_scope`` is the extra boundary a read-only procedure run adds,
-    and is empty for an ordinary task. ``reported`` is false for a procedure
-    run, whose findings are recorded or read by a gate, not sent as a report.
+    and is empty for an ordinary task. ``operations`` are the task-tool
+    operations this execution was offered.
     """
     sections = [
         _event_block(event_id),
@@ -261,7 +265,7 @@ def build_task_prompt(
             f"## Brief\n{brief.strip()}",
         ) if part),
         _operator_context_block(operator_context),
-        READABLE_REFERENCES if reported else "",
+        readable_references(operations),
         # Every slice of a read-only review starts again from its candidate.
         "" if read_only else
         "Earlier slices' findings are the messages of this branch's commits. "
