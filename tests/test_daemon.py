@@ -831,6 +831,32 @@ def test_result_delivery_defers_instead_of_killing_the_pass(
     assert calls, "the result lane never ran"
 
 
+def test_every_started_run_kind_shares_the_controllers_reference_reader(tmp_path, monkeypatch):
+    """A run is told to cite only when offered it, so a dropped reader silences the guidance."""
+    from steward_harness.references import References
+    from steward_harness.task_runner import TaskRunner
+    given = {}
+    for service in (ConversationService, TaskRunner):
+        def init(self, *args, _init=service.__init__, _name=service.__name__, **kwargs):
+            given[_name] = kwargs.get("references")
+            _init(self, *args, **kwargs)
+        monkeypatch.setattr(service, "__init__", init)
+    world = make_world(tmp_path / "world")
+    native = tmp_path / "codex-home"
+    native.mkdir()
+    base = _config(tmp_path, fallback_families=[], native_homes={"codex": str(native)}).model_dump()
+    config = StewardConfig.model_validate({**base, "world": {"root": str(world.root)}})
+    daemon = StewardDaemon(config, tmp_path / "steward.yaml")
+    with daemon._daemon_lease():
+        try:
+            daemon._start_owned()
+        finally:
+            daemon.stop()
+    reader = given["ConversationService"]
+    assert isinstance(reader, References) and given["TaskRunner"] is reader
+    assert set(reader.repositories) == set(config.repositories)
+
+
 def test_rhythm_list_shows_quiet_policy_and_configured_runs_without_history(tmp_path):
     from steward_harness.config.schema import ProcedureRhythmConfig
 
