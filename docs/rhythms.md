@@ -173,8 +173,9 @@ protected procedure binding or configured publication/target requirements.
 Every rhythm explicitly declares `owner`. A configured `telegram:<topic>` or
 `desk:<conversation>` retains that protected result owner in each accepted task.
 Reportable completion, questions and failures enter the retained-result transport
-path independently of cognition. The next external turn sees recent outcomes for
-its owner. Transport retries use the frozen message in the delivery receipt.
+path independently of cognition. The owner's next conversation turn sees
+those recent outcomes; a rhythm turn does not, and one that drives tasks inspects
+them with `list` and `show`. Transport retries use the frozen message in the delivery receipt.
 
 A finished rhythm run queues a message only through a native `notify` call ([what a rhythm sends](#what-a-rhythm-sends)). The shared turn prompt supplies that tool
 contract once; the conversation runner supplies the capability. Procedures say

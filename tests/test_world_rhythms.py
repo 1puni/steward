@@ -65,8 +65,15 @@ def test_world_rhythm_runs_once_per_interval_as_a_world_turn(tmp_path):
     # It is told that nothing is sent unless it asks.
     assert request.prompt.count('operation="notify"') == 1
     assert request.prompt.count("Final replies from automatic runs are recorded only.") == 1
+    # It is told which conversation its notifications reach.
+    assert "This run's owner is the\nconversation telegram:3." in request.prompt
     # History is the world's Git, not a section of its files.
     assert "The world is Git." in request.prompt and "delete freely" in request.prompt
+    # Its reply is recorded, so it carries no guidance for labelling evidence to a reader.
+    assert "## References for people" not in request.prompt
+    # The harness points at the workspace's entry files once; the procedure adds its own text.
+    assert request.prompt.count("Read AGENTS.md and README.md") == 1
+    assert request.prompt.count("AGENTS.md") == 1 and request.prompt.count("README.md") == 2
     # A rhythm receives a notification capability; it cannot admit tasks.
     assert request.task_call_socket is not None
     assert state.tasks.all() == []
@@ -1343,7 +1350,11 @@ def test_driving_world_rhythm_submits_owned_task_through_live_capability(tmp_pat
     assert len(tasks) == 1
     assert tasks[0].owner == 'telegram:3'
     assert 'Live task operations' in seen[0].prompt
-    assert 'Task mutations and Telegram cosmetics are unavailable' not in seen[0].prompt
+    # It is shown the operations it may call, and no others: a rhythm has no
+    # Telegram capability and cannot cancel.
+    assert 'telegram' not in seen[0].prompt.lower().replace('conversation telegram:3', '')
+    assert '- answer, retry, note: operation' in seen[0].prompt and 'cancel withdraws' not in seen[0].prompt
+    assert seen[0].prompt.count('operation="notify"') == 1 and '- notify' not in seen[0].prompt
     assert state.result_receipt('rhythm:sleep:20')['recorded_only']
 
 

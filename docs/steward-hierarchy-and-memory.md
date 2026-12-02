@@ -133,7 +133,7 @@ or memory synchronisation protocol.
 
 Reflection passes (the bundled
 [reflection skill](../src/steward_harness/skills/steward-reflection/SKILL.md) knows
-three shapes: light, sleep and REM) are ordinary procedure tasks triggered by
+three shapes: intake, consolidation and reconsideration) are ordinary procedure tasks triggered by
 [rhythms](rhythms.md) the instance configures. They use the same provider runtime,
 retained worktrees and acceptance boundaries as any other task. Their meaning lives in
 procedure instructions and files; their schedule lives in controller configuration.

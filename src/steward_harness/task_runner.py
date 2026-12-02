@@ -21,7 +21,7 @@ from steward_harness.landing.checkpoint import (
 from steward_harness.landing.worktree import WorktreeError, WorktreeManager
 from steward_harness.runtime.native_evidence import CAPTURED_ROOT
 from steward_harness.runtime.native_workspace import capture_records
-from steward_harness.prompts import RHYTHM_FINDINGS, RHYTHM_SUBMIT, build_task_prompt, build_procedure_scope
+from steward_harness.prompts import RHYTHM_SUBMIT, build_task_prompt, build_procedure_scope
 from steward_harness.provider_types import ProviderFamily
 from steward_harness.runtime.contracts import (
     NativeInputClosed, RuntimeExecutionError, RuntimeInput, RuntimeInputResult, RuntimeUnavailable,
@@ -35,7 +35,7 @@ from steward_harness.state import (
     StateDatabase,
     TaskId,
 )
-from steward_harness.task_calls import TaskCallServer, TaskExecutionCalls
+from steward_harness.task_calls import TaskCallServer, TaskExecutionCalls, notify_directive
 from steward_harness.task_lock import task_lock
 from steward_harness.lease import Busy
 from steward_harness.task_store import Task
@@ -491,21 +491,23 @@ class TaskRunner:
             # moves only checkouts that fast-forward without touching local work.
             for name, transport in self.transports.items():
                 transport.sync_remote_to_agent(self.repositories[name].path, self.broker)
+            # Where the evidence is, never how much of it to read: the accepted
+            # procedure owns its scope, and may cover one repository.
             procedure_prompt = (
-                f"Reflect across the organisation. Its repositories are siblings beneath {procedure.workdir}; "
-                "read them there. Discover relevant evidence through their files and Git history. "
+                f"The organisation's repositories are siblings beneath {procedure.workdir}. Read there what "
+                "the accepted procedure covers, through their files and Git history. "
                 f"Consolidate what should be durable into {task.repository}, your working directory {worktree}; "
                 f"only its accepted changes publish. Edit nothing beneath {procedure.workdir}: those are "
                 "other checkouts, and nothing written there publishes. Change nothing when nothing material is new."
                 if writes else
-                "Reflect across the organisation from this root directory, with repositories beneath it as siblings. "
-                "Discover relevant evidence through their files and Git history. "
+                "Your working directory is the organisation root, with its repositories beneath it as siblings. "
+                "Read there what the accepted procedure covers, through their files and Git history. "
                 "Return findings and missing evidence, not a gate verdict."
             )
         drives = bool(procedure and procedure.event.startswith("rhythm:")
                       and procedure.event.split(":")[1] in self.driving_rhythms)
         if procedure and procedure.event.startswith("rhythm:"):
-            procedure_prompt = f"{procedure_prompt}\n\n{RHYTHM_FINDINGS}".strip()
+            procedure_prompt = f"{procedure_prompt}\n\n{notify_directive(task.owner)}".strip()
             if drives:
                 procedure_prompt += f"\n\n{RHYTHM_SUBMIT}"
         request = CognitionRequest(
@@ -525,6 +527,7 @@ class TaskRunner:
                 operator_context=operator_context,
                 read_only=bool(procedure and procedure.access == "read-only"),
                 understanding=None if procedure else task.revision,
+                reported=not procedure,
             ),
             cwd=execution_cwd,
             # Task cognition may work for days. A procedure run is a

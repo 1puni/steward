@@ -218,11 +218,13 @@ class Procedures:
             title = f"{name}: {candidate[:12]}"
             brief = f"Execute {name} on candidate {candidate} against base {base}."
             if event.startswith("rhythm:"):
-                title = f"{name}: organisation reflection ({event.rsplit(':', 1)[-1][:12]})"
+                # The accepted procedure owns its scope; a title or brief that
+                # names one contradicts every procedure scoped otherwise.
+                title = f"{name} ({event.rsplit(':', 1)[-1][:12]})"
                 brief = (
-                    f"Execute {name} across the organisation.\n\n"
-                    "Follow the accepted procedure across the relevant repositories; "
-                    "discover changes and provenance through Git and report unavailable evidence explicitly."
+                    f"Execute {name}.\n\n"
+                    "Follow the accepted procedure; discover changes and provenance through Git "
+                    "and report unavailable evidence explicitly."
                 )
             task_id, _ = self.state.tasks.create(
                 TaskSpec(repository, title, brief),

@@ -203,6 +203,47 @@ def test_delivery_artifact_in_the_world_root_does_not_block_application(
     assert len(_episodes(world.root)) == 1
 
 
+def test_delivery_artifact_also_created_in_the_turn_checkout_holds_its_application(
+    tmp_path: Path,
+) -> None:
+    """The turn prompt says so: the same path written in both places collides."""
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="conversation-first")
+    for root in (world.root, turn.path):
+        delivery = root / "artifacts" / "delivery" / "preview.png"
+        delivery.parent.mkdir(parents=True)
+        delivery.write_bytes(b"\x89PNG delivered mid-turn")
+
+    with pytest.raises(WorldUpdatePending, match="uncommitted work on paths"):
+        _finish(checkpoint, turn, "turn_" + "c" * 32, "hi", "sent it")
+
+
+def test_the_harness_commits_the_turn_on_top_of_whatever_the_run_left(tmp_path: Path) -> None:
+    """The rhythm prompt says the harness commits what the run leaves uncommitted.
+
+    A commit the run makes itself is not lost, and is not the turn either: it
+    enters the world beneath the turn's commit, carrying no turn trailer.
+    """
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="conversation-first")
+    (turn.path / "own.md").write_text("committed by the run\n")
+    own = _commit_all(turn.path, "a commit the run made itself")
+    (turn.path / "note.md").write_text("left uncommitted\n")
+    _finish(checkpoint, turn, "turn_" + "f" * 32, "hi", "hello there")
+
+    log = subprocess.run(
+        ["git", "log", "--format=%H%x00%(trailers:key=Steward-Turn,valueonly)", "-2"],
+        cwd=world.root, check=True, capture_output=True, text=True).stdout.split("\n")
+    (turn_sha, turn_trailer), (below_sha, below_trailer) = (
+        line.split("\0") for line in log if line.strip())
+    assert turn_trailer.strip() and below_sha == own and not below_trailer.strip()
+    changed = subprocess.run(["git", "show", "--format=", "--name-only", turn_sha],
+                             cwd=world.root, check=True, capture_output=True, text=True).stdout.split()
+    assert changed == ["note.md"]
+
+
 def test_uncommitted_work_on_an_applied_path_still_defers(tmp_path: Path) -> None:
     """The guard narrowed to collisions, so it must still catch a real one."""
     world = _git_world(tmp_path / "world")

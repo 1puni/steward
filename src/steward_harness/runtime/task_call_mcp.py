@@ -15,6 +15,24 @@ class Handler(urllib.request.HTTPHandler):
         return self.do_open(Connection, request)
 url = 'http://localhost/task'
 OPERATIONS = ['submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel', 'query', 'notify', 'close', 'verdict', 'telegram', 'understanding']
+# One sentence per operation, joined for the operations this run was offered:
+# a run reads nothing about an operation it cannot call. What an action sends,
+# and where, belongs to the prompt of the run that may send it.
+DESCRIBED = {
+    'telegram': 'telegram (action, key, text) acts in the configured Telegram chat; action=info with empty text returns the chat and the actions enabled; text is the description for set_description, or an absolute PNG/JPEG path beneath a delivery root for set_photo.',
+    'notify': 'notify (key, text) durably queues a message to this run\'s owner; its final reply is recorded, not sent.',
+    'submit': 'submit (key, repository, title, brief) admits a task in a configured repository.',
+    'list': 'list returns the owner\'s tasks.',
+    'show': 'show (task_id) returns one task with its brief and findings.',
+    'answer': 'answer (key, task_id, text) resumes waiting work.',
+    'retry': 'retry (key, task_id, text) resumes blocked or cancelled work.',
+    'note': 'note (key, task_id, text) adds context to a task.',
+    'cancel': 'cancel (key, task_id, text) withdraws a task.',
+    'query': 'query (repository, text) returns current accepted task ownership matching title words.',
+    'understanding': 'understanding (key, body, base) saves this task\'s account immediately; base comes from the task prompt or the preceding account response.',
+    'close': 'close (key, subject, disposition; question only for ask) records an explicit ask or continue, accepted only after successful native completion and writer teardown; successful completion itself needs no close call.',
+    'verdict': 'verdict (key, verdict=pass or fail) records this review\'s verdict; final prose is never read as one.',
+}
 offered = set(sys.argv[2].split(','))
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Handler())
 for line in sys.stdin:
@@ -32,7 +50,9 @@ for line in sys.stdin:
             result = {}
         elif method == 'tools/list':
             result = {'tools': [{'name': 'task',
-                'description': 'Operate on authorized Steward tasks. Telegram: operation=telegram, action=info/send_image/send_video/send_voice/send_document/pin_message/set_photo/set_description, key, text (empty for info; absolute path beneath delivery_roots for send_image, send_video, send_voice and send_document, or set_photo; numeric message id for pin_message; description for set_description). send_voice uses MP3, M4A or OGG/Opus for the native voice-note player; convert WAV first. Sends and pins reach the topic of the calling conversation at once; reply text is never parsed for them. pin_message and set_* need controller opt-in; fixed group only. Notify queues text to the bound owner using a stable key, and is offered only to runs whose final reply is recorded rather than sent. Ordinary task executions also permit understanding (key, body, base from the task prompt or preceding account response) to save their task account immediately. Task executions permit query (repository, text), notify (key, text) for rhythm tasks only, submit (key, repository, title, brief) for rhythms that drive tasks, close (key, subject, disposition; question only for ask), and, for read-only repository reviews, verdict (key, verdict=pass or fail); final prose is never read as a verdict. Successful native task completion needs no close call. Use close for explicit ask or continue; idle is optional compatibility. Close returns pending intent, accepted only after successful native completion and writer teardown. Mutations require a stable, distinct key per intent; retry identical requests with the same key. Accepted Git receipts survive parent failure. The operation enum lists exactly what this run may call.',
+                'description': ' '.join(['Operate on Steward tasks with the operations this run is authorized for.',
+                    *(DESCRIBED[op] for op in OPERATIONS if op in offered),
+                    'Mutations require a stable, distinct key per intent; retry an identical request with the same key. Accepted receipts survive parent failure.']),
                 'inputSchema': {'type': 'object', 'required': ['operation'],
                     'properties': {'operation': {'type': 'string', 'enum': [op for op in OPERATIONS if op in offered]},
                         **{k: {'type': 'string'} for k in ['action', 'source_id', 'key', 'repository', 'title', 'brief', 'task_id', 'text', 'subject', 'question', 'body', 'base']},

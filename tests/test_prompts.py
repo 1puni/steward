@@ -108,3 +108,27 @@ def test_task_context_keeps_the_newest_inputs_and_names_what_it_leaves_to_git() 
     )
     assert len(prompt) < 128_000
     assert "answer 99:" in prompt
+
+
+def test_read_only_review_carries_no_slice_or_publication_text() -> None:
+    """A review starts each slice from its candidate, and nothing of its own publishes."""
+    review = prompts.build_task_prompt(
+        title="security-review: abc123", repository="app", brief="Execute security-review.",
+        procedure_scope=prompts.build_procedure_scope(
+            candidate="abc123", base="def456", read_only=True, full_tree=True, verdict=True),
+        read_only=True, reported=False,
+    )
+    for unusable in ("Earlier slices", "preserve completed work", 'disposition="continue"',
+                     "checkpoint", "publication and deployment", "writer teardown",
+                     "Durable repository knowledge", "## Finish this task execution",
+                     "sent when it finishes", "## References for people"):
+        assert unusable not in review
+    # What a review can use stays: its boundary, its verdict, a wait and the ownership query.
+    assert "This is a read-only procedure." in review
+    assert 'operation="verdict"' in review
+    assert 'disposition="ask"' in review and "cannot establish a wait" in review
+    assert 'operation="query"' in review
+    writing = prompts.build_task_prompt(
+        title="Change behavior", repository="app", procedure_scope="", brief="Do the thing.")
+    assert "Earlier slices' findings" in writing and "## Finish this task execution" in writing
+    assert 'disposition="continue"' in writing and "publication and deployment" in writing

@@ -247,6 +247,25 @@ def test_missing_session_callbacks_rotate_once_before_binding_replacement(
     assert rebound.provider_session_id == "replacement"
 
 
+def test_a_turn_is_pointed_at_the_charter_named_for_its_transport(tmp_path: Path) -> None:
+    cognition = FakeCognition([_reply("One"), _reply("Two"), _reply("Three")])
+    service = _service(tmp_path, cognition)
+    _turn(service, "update-1")
+    assert "-CHARTER.md" not in cognition.requests[0].prompt
+    (tmp_path / "TELEGRAM-CHARTER.md").write_text("Chat with the operator.")
+    _turn(service, "update-2")
+    assert "TELEGRAM-CHARTER.md there describes where this session is" in cognition.requests[1].prompt
+    service.run_turn(transport="desk", transport_key="desk", source_event_key="desk-1",
+                     operator_id="operator", text="Please help")
+    assert "-CHARTER.md" not in cognition.requests[2].prompt
+    for request in cognition.requests:
+        # Telegram and desk replies are read by a person.
+        assert request.prompt.count("## References for people") == 1
+        # The whole assembled prompt points at the workspace's entry files once.
+        assert request.prompt.count("Read AGENTS.md and README.md") == 1
+        assert request.prompt.count("AGENTS.md") == 1 and request.prompt.count("README.md") == 2
+
+
 @pytest.mark.parametrize("marker", [
     'TASK_PROPOSAL: {"repository":"app","title":"Fix parser","brief":"Repair it."}',
     "TASK_ACTION: not-json\nMore narration.",

@@ -164,7 +164,7 @@ def test_org_rhythm_input_is_every_remote_head_and_ordinary_task_work(tmp_path):
     assert run.procedure.activity[f"tasks/{product}"] == state.tasks.read(product)[1].work
     runner.prepare(second)
     account = adapter.requests[-1].prompt
-    assert "Execute security-one across the organisation" in account
+    assert "Execute security-one.\n" in account
     assert f"tasks/{product}" not in account and "repositories/peer" not in account
     # A branch pushed anywhere is input; deleting one is not.
     sha = commit(peer_clone, "feature.txt", push=False)
@@ -411,7 +411,16 @@ def test_large_activity_stays_in_git_metadata_and_reflection_starts_at_org_root(
     def inspect(request):
         assert request.cwd == root
         assert (request.cwd / clone.name / "new-evidence.txt").read_text() == "new-evidence.txt"
-        assert "Execute security-one across the organisation" in request.prompt
+        assert "Execute security-one.\n" in request.prompt
+        # The harness says where the evidence is; the accepted procedure owns how much to read.
+        assert "organisation reflection" not in request.prompt
+        assert "across the organisation" not in request.prompt and "relevant repositories" not in request.prompt
+        assert "Your working directory is the organisation root" in request.prompt
+        # A one-shot read-only run has no slices to continue and nothing to publish.
+        assert "Earlier slices" not in request.prompt and 'disposition="continue"' not in request.prompt
+        assert "checkpoint" not in request.prompt and "publication and deployment" not in request.prompt
+        assert "## References for people" not in request.prompt
+        assert request.prompt.count("Final replies from automatic runs are recorded only.") == 1
         assert "Accepted procedure" in request.prompt
         assert "feature-" not in request.prompt
         assert "VERDICT:" not in request.prompt

@@ -294,11 +294,9 @@ gets a new capability and can retry the same keys. `/tasks`, `/task show`,
 `/cancel` only interrupts the conversation; cancel each task to withdraw its work.
 Task results use the task's durable owner and the existing result delivery path.
 
-Final `TASK_PROPOSAL` and `TASK_ACTION` markers do not execute operations. They
-are stripped and explicitly refused, including unaccepted historical outputs
-recovered after an upgrade. Already completed historical turns replay their
-recorded receipts without another admission. Do not resubmit uncertain historical
-work without inspecting existing tasks first.
+Reply text is never parsed for operations. Already completed historical turns
+replay their recorded receipts without another admission. Do not resubmit
+uncertain historical work without inspecting existing tasks first.
 
 Validation: `tests/test_task_calls.py` runs real native adapter pipes and MCP
 children against scripted Codex/Claude/GLM reasoning, including two receipts

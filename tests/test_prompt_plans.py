@@ -32,6 +32,18 @@ def test_turn_names_authorized_delivery_roots() -> None:
     assert "/var/lib/steward/world/artifacts/delivery" in turn
     assert 'action="send_image"' in turn and "never parsed" in turn
     assert "/tmp" not in turn
+    # A worldless turn cannot make a file, so it is told nothing about making one.
+    assert "working directory" not in turn
+    world = build_turn_prompt("send image", transport="telegram", world_checkout=True,
+                              delivery_roots=("/var/lib/steward/world/artifacts/delivery",))
+    # A made file is written where the send reads it, never only in the turn's own checkout.
+    assert "write it at that absolute path itself, not under your working directory" in world
+    assert "holds the turn's acceptance" in world
+    for transport in ("desk", "rhythm"):
+        other = build_turn_prompt("send image", transport=transport, world_checkout=True,
+                                  delivery_roots=("/var/lib/steward/world/artifacts/delivery",))
+        assert "working directory" not in other and "send_image" not in other
+    assert "working directory" not in build_turn_prompt("send image", transport="telegram", world_checkout=True)
 
 
 def test_task_prompt_carries_turn_id() -> None:
@@ -78,8 +90,22 @@ def test_task_prompt_places_procedure_scope_between_title_and_repository() -> No
     assert "## Task\nTask: light-review: abc123\n\nSCOPE-SENTINEL\n\nRepository: app" in prompt
 
 
+def test_a_rhythm_is_told_who_its_owner_is_or_that_it_has_none() -> None:
+    owned = build_turn_prompt("consolidate", transport="rhythm", notify_owner="telegram:3")
+    assert "This run's owner is the\nconversation telegram:3. To notify it" in owned
+    assert owned.count('operation="notify"') == 1 and "inspect that owner's tasks" in owned
+    alone = build_turn_prompt("consolidate", transport="rhythm")
+    assert "recorded only. This run has no configured\nowner" in alone
+    # A call that can only be refused, and tasks it has no owner to read, are not described.
+    assert 'operation="notify"' not in alone and "operation=list" not in alone
+    for transport in ("telegram", "desk"):
+        assert "telegram:3" not in build_turn_prompt("hi", transport=transport, notify_owner="telegram:3")
+
+
 def test_only_a_world_rhythm_is_told_its_history_is_git() -> None:
     rhythm = build_turn_prompt("consolidate", transport="rhythm")
+    # The run does not make the turn's commit: it leaves its edits for the harness.
+    assert "the harness commits the edits you\nleave uncommitted, together with this reply, as one commit" in rhythm
     assert "The world is Git." in rhythm and "TASK_PROPOSAL:" not in rhythm
     for transport in ("telegram", "desk"):
         assert "The world is Git." not in build_turn_prompt("hi", transport=transport)
@@ -87,31 +113,51 @@ def test_only_a_world_rhythm_is_told_its_history_is_git() -> None:
 
 @pytest.mark.parametrize("transport", ["telegram", "desk", "rhythm"])
 @pytest.mark.parametrize("orientation", [None, "Worldless read-only workspace"])
-def test_readable_references_are_shared_across_conversation_paths(transport, orientation):
+def test_readable_references_reach_only_turns_whose_reply_a_person_reads(transport, orientation):
     prompt = build_turn_prompt(
         "Inspect turn_missing; do not invent its destination.",
         orientation=orientation, event_id="turn_current", transport=transport,
     )
-    assert prompt.count("## References for people") == 1
-    assert "steward cite REF --repo" in prompt
-    assert "does not prove publication" in prompt
-    assert "retain its exact identifier" in prompt
+    # A rhythm's reply is recorded only: it has no reader to label evidence for.
+    assert prompt.count("## References for people") == (0 if transport == "rhythm" else 1)
+    assert ("does not prove publication" in prompt) is (transport != "rhythm")
+    assert ("retain its exact identifier" in prompt) is (transport != "rhythm")
+    # The harness does not put its own CLI on an execution's PATH.
+    assert "steward cite" not in prompt and "when available" not in prompt
     assert "Turn id: turn_current" in prompt
     assert prompt.endswith("## Request\nInspect turn_missing; do not invent its destination.")
 
 
 @pytest.mark.parametrize("read_only", [False, True])
-def test_reference_guidance_keeps_task_authority_and_machine_inputs(read_only):
+@pytest.mark.parametrize("reported", [True, False])
+def test_reference_guidance_reaches_only_tasks_whose_findings_are_a_report(read_only, reported):
     prompt = build_task_prompt(
         title="Investigate history", brief="Inspect abc1234.", repository="app",
-        procedure_scope="", event_id="turn_task", read_only=read_only,
+        procedure_scope="", event_id="turn_task", read_only=read_only, reported=reported,
     )
-    assert prompt.count("## References for people") == 1
-    assert "Task snapshots belong to their task" in prompt
-    assert "Keep exact IDs in commands" in prompt
+    assert prompt.count("## References for people") == int(reported)
+    assert ("Task snapshots belong to their task" in prompt) is reported
+    assert ("Keep exact IDs in commands" in prompt) is reported
+    assert "steward cite" not in prompt
     assert "Turn id: turn_task" in prompt
     assert "Inspect abc1234." in prompt
     if read_only:
         assert "Do not stage or commit" in prompt
     else:
         assert "Do not push or deploy" in prompt
+
+
+def test_only_the_orientation_line_points_at_the_workspace_entry_files() -> None:
+    """One owner for "read AGENTS.md and README.md": no other harness text repeats it."""
+    import steward_harness
+    from steward_harness.world import orientation
+    package = __import__("pathlib").Path(steward_harness.__file__).parent
+    builders = ("prompts.py", "task_calls.py", "conversations.py", "task_runner.py", "procedures.py",
+                "runtime/task_call_mcp.py", "world/orientation.py",
+                *(skill.relative_to(package).as_posix() for skill in package.glob("skills/*/SKILL.md")))
+    assert [name for name in builders if "AGENTS.md" in (package / name).read_text()] == ["world/orientation.py"]
+    for orient in (orientation.world_orientation, orientation.repository_orientation):
+        assert orient().count("AGENTS.md") == 1
+    # A repository task loads its repository's own instruction file natively.
+    task = build_task_prompt(title="t", procedure_scope="", repository="r", brief="Do the thing.")
+    assert "AGENTS.md" not in task and "README.md" not in task

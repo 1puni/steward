@@ -202,7 +202,12 @@ conversation calls its native task tool (`operation="telegram"`, `send_image`,
 `send_video`, `send_voice`, `send_document`, or opted-in `pin_message`), and the controller resolves the file beneath
 `delivery_roots`, fixes the destination to configured `chat_id` and the conversation's
 own topic, and uses the token itself. A refusal returns to the model in the same call;
-reply text is never parsed for files or actions. At upload, the controller opens every
+reply text is never parsed for files or actions. The path is resolved when the call is
+made: the file must already exist beneath a delivery root, and nothing carries it there
+from the turn's own world checkout, which is accepted only after the turn. A turn that
+makes a file writes it at the delivery path itself. Where a delivery root lies inside
+the world, that file stays uncommitted in the accepted checkout and does not block
+acceptance, unless the turn's own commit writes the same path. At upload, the controller opens every
 path component without following links and copies a bounded snapshot from that same
 descriptor. A concurrent agent cannot redirect the upload by swapping a file or parent
 for a symlink, or grow the upload past the configured cap. Extend this pattern instead of making

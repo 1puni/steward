@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-from steward_harness.task_calls import NOTIFY_DIRECTIVE
+from steward_harness.task_calls import notify_directive
 
 
+#: For runs whose final text a person reads: a conversation's reply and an
+#: ordinary task's findings. A run whose reply is only recorded has no reader
+#: to label evidence for, and cites by exact identifier.
 READABLE_REFERENCES = """\
 ## References for people
-In replies, notifications and documents, cite evidence with Markdown links labeled
-by its task title, subject or original date. Keep exact IDs in commands, code,
-quoted evidence and provenance fields.
-Use `steward cite REF --repo /path/to/owning/repository` when available to resolve
-turn IDs, commit hashes or accepted task refs; `--label` supplies a contextual label.
-Choose the repository that owns the evidence. Task snapshots belong to their task
-store, not the product repository. Use existing task-card links for current status.
-The utility reads local Git; it does not prove publication. Link only to an observed
-published destination. If the utility is unavailable, inspect git log/git show and
-the owning remote. If a reference is missing, ambiguous, inaccessible or unpublished,
+In replies and documents, cite evidence with Markdown links labeled by its task
+title, subject or original date. Keep exact IDs in commands, code, quoted evidence
+and provenance fields.
+Resolve turn IDs, commit hashes and accepted task refs with git log and git show in
+the repository that owns the evidence. Task snapshots belong to their task store,
+not the product repository. Use existing task-card links for current status.
+Local Git does not prove publication: link only to an observed published
+destination. If a reference is missing, ambiguous, inaccessible or unpublished,
 retain its exact identifier and explain the limitation instead of inventing a link.
 The current turn may not yet have an accepted commit. Preserve original dates and
 history; improve labels in new writing without amending old commits."""
@@ -46,9 +47,6 @@ to inspect the evidence. Do not edit files.
 Do not stage or commit, change HEAD or the index, push or deploy.
 Return findings in your final response; the harness writes and commits the account.
 The harness derives completion from the successful native turn."""
-
-
-RHYTHM_FINDINGS = NOTIFY_DIRECTIVE
 
 
 RHYTHM_SUBMIT = '''This rhythm drives tasks. To admit work, call the native steward_tasks task
@@ -88,6 +86,18 @@ publication and deployment; report only what you observed. Outstanding accepted 
 may require another execution. Cancellation and failed native execution do not complete
 work. The harness waits for writer teardown before checkpointing.
 {ownership_query}"""
+
+
+#: A review has no retained work to continue and nothing to checkpoint, gate or
+#: publish, so of the closure states only the wait for an operator answer applies.
+_READ_ONLY_CLOSURE = '''## Finish this review
+If an operator answer is needed before you can finish, use the steward_tasks tool
+with operation="close", key, subject and disposition="ask", and a question field
+containing that question. A question in final prose alone cannot establish a wait.
+A subject is one concise conventional commit subject.
+For current accepted task ownership, call the steward_tasks tool with
+operation="query", repository="configured name", text="title words". The bounded
+observation returns during this execution and confers no authority.'''
 
 
 def _understanding_block(understanding: str | None) -> str:
@@ -142,12 +152,15 @@ def _operator_context_block(operator_context: tuple[str, ...],
 
 
 #: A world rhythm's edits and reply are accepted as one world commit, so the
-#: files never need to carry their own history. Told only to "replace obsolete
+#: files never need to carry their own history. The harness makes that commit
+#: on top of whatever the checkout's HEAD is, so a commit the run made itself
+#: would enter the world beneath it, without the turn's trailers. Told only to "replace obsolete
 #: claims", nightly consolidation kept appending dated sections and correction
 #: notes instead, and the world grew where it should have been rewritten.
 WORLD_REWRITE = """\
-The world is Git. When this turn is accepted, your edits and this reply become one
-commit, and every earlier version stays in `git log` and `git show`. So each file
+The world is Git. When this turn is accepted, the harness commits the edits you
+leave uncommitted, together with this reply, as one commit, and every earlier
+version stays in `git log` and `git show`. So each file
 should say only what is true now: rewrite, merge, move and delete freely. Keep no
 dated sections, changelogs, "corrected on" notes or superseded claims in the files;
 say what you changed and why in your reply, which the commit keeps."""
@@ -162,12 +175,25 @@ def build_turn_prompt(
     outcomes: tuple[str, ...] = (),
     telegram_actions: tuple[str, ...] = (),
     delivery_roots: tuple[str, ...] = (),
+    world_checkout: bool = False,
+    notify_owner: str | None = None,
 ) -> str:
-    """Current machine interface, observations, and input for every execution."""
+    """Current machine interface, observations, and input for every execution.
+
+    ``world_checkout`` says the turn edits its own checkout of a Git world,
+    accepted after it finishes; a worldless turn writes nothing.
+    ``notify_owner`` is the conversation a rhythm's notifications reach.
+    """
     # Rhythms speak to their configured owner only through explicit notification.
     # Opted-in task-driving runs return task results through that same owner.
-    interface = ([NOTIFY_DIRECTIVE, WORLD_REWRITE, "The native steward_tasks tool can inspect your configured notification owner's tasks: operation=list, or operation=show with task_id. Task mutations require controller-enabled drive_tasks; without it you may only inspect and notify. Telegram cosmetics are unavailable to world rhythms."] if transport == "rhythm"
-                 else [])
+    interface = []
+    if transport == "rhythm":
+        interface = [notify_directive(notify_owner), WORLD_REWRITE]
+        if notify_owner:
+            interface.append(
+                "The native steward_tasks tool can inspect that owner's tasks: operation=list, or "
+                "operation=show with task_id. Task mutations require controller-enabled drive_tasks; "
+                "without it you may only inspect and notify.")
     if transport == "telegram":
         # Delivery sends nothing for an empty reply. Without saying so, a model
         # whose history is full of placeholder words writes one, and it is sent.
@@ -183,6 +209,16 @@ def build_turn_prompt(
                 "text set to its absolute path beneath " + ", ".join(delivery_roots) + ". It is "
                 "delivered at once, before your reply; a refusal comes back to you. Reply text is "
                 "never parsed for files or actions.")
+            if world_checkout:
+                # The send resolves the path when it is called; the session's
+                # own checkout is accepted after the turn, so nothing written
+                # only there is beneath a delivery root in time.
+                interface.append(
+                    "To send a file you make, write it at that absolute path itself, not under your "
+                    "working directory: the send reads the path as it is when you call, and your "
+                    "working directory's edits reach the world only after this turn. Do not also "
+                    "create it under your working directory, because a file left uncommitted on a "
+                    "path this turn's commit also writes holds the turn's acceptance.")
         if "pin_message" in telegram_actions:
             interface.append(
                 'Only when the operator asks, pin an existing message: operation="telegram", '
@@ -190,7 +226,8 @@ def build_turn_prompt(
     return "\n\n".join(
         section for section in (
             "\n".join(interface),
-            _event_block(event_id), orientation, READABLE_REFERENCES,
+            _event_block(event_id), orientation,
+            "" if transport == "rhythm" else READABLE_REFERENCES,
             ("Recent task outcomes (use steward_tasks show for detail):\n" + "\n".join(outcomes)) if outcomes else "",
             f"## Request\n{text.strip()}",
         ) if section
@@ -207,11 +244,13 @@ def build_task_prompt(
     *,
     read_only: bool = False,
     understanding: str | None = None,
+    reported: bool = True,
 ) -> str:
     """One accepted task execution in its retained worktree.
 
     ``procedure_scope`` is the extra boundary a read-only procedure run adds,
-    and is empty for an ordinary task.
+    and is empty for an ordinary task. ``reported`` is false for a procedure
+    run, whose findings are recorded or read by a gate, not sent as a report.
     """
     sections = [
         _event_block(event_id),
@@ -222,14 +261,16 @@ def build_task_prompt(
             f"## Brief\n{brief.strip()}",
         ) if part),
         _operator_context_block(operator_context),
-        READABLE_REFERENCES,
+        READABLE_REFERENCES if reported else "",
+        # Every slice of a read-only review starts again from its candidate.
+        "" if read_only else
         "Earlier slices' findings are the messages of this branch's commits. "
         "Inspect this retained branch and any existing provider-session context, "
         "preserve completed work, and finish only what remains of the accepted task.",
         _understanding_block(understanding),
         "" if read_only else REPOSITORY_KNOWLEDGE_DIRECTIVE,
         _READ_ONLY_TASK_BOUNDARY if read_only else _TASK_GIT_BOUNDARY,
-        _TASK_CLOSURE.replace("{ownership_query}", _LIVE_OWNERSHIP),
+        _READ_ONLY_CLOSURE if read_only else _TASK_CLOSURE.replace("{ownership_query}", _LIVE_OWNERSHIP),
     ]
     return "\n\n".join(section for section in sections if section)
 

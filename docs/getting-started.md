@@ -123,6 +123,16 @@ may work on and what good evidence looks like. This is orientation, not authorit
 tells the steward what it is for, and it grants nothing. Grants live in controller
 config. Do not put credentials in the world.
 
+Every turn's orientation line points the session at `AGENTS.md` and `README.md` in its
+workspace, then at the charter (`CHARTER.md`, or `rules.md`) and `docs/README.md`.
+Keep the charter to what holds in every setting. To describe one setting, add
+`<TRANSPORT>-CHARTER.md` beside it, named for the transport in capitals:
+`TELEGRAM-CHARTER.md`, `DESK-CHARTER.md` or `RHYTHM-CHARTER.md`. When that file exists
+at the workspace root, the orientation line of a turn on that transport names it as
+the description of where the session is; when it does not, nothing is added. The
+filename is the whole convention. The harness reads none of these files, lists no
+settings, and a repository task, which has no transport, is pointed at none.
+
 Procedure instructions and target drivers are authority, not content, so install them
 outside every model-writable root; see [targets and deployment](automatic-deployment.md).
 There are no default rhythms. Nothing recurs until you configure it, and
