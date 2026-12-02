@@ -166,7 +166,7 @@ def build_turn_prompt(
     """Current machine interface, observations, and input for every execution."""
     # Rhythms speak to their configured owner only through explicit notification.
     # Opted-in task-driving runs return task results through that same owner.
-    interface = ([NOTIFY_DIRECTIVE, WORLD_REWRITE, "The native steward_tasks tool can inspect your configured notification owner's tasks: operation=list, or operation=show with task_id. Task mutations require controller-enabled drive_tasks; without it you may only inspect and notify. Telegram cosmetics are unavailable to world rhythms."] if transport == "rhythm"
+    interface = ([NOTIFY_DIRECTIVE, WORLD_REWRITE, "The native steward_tasks tool can inspect your configured notification owner's tasks: operation=list, or operation=show with task_id. Task mutations require controller-enabled drive_tasks; without it you may only inspect and notify."] if transport == "rhythm"
                  else [])
     if transport == "telegram":
         # Delivery sends nothing for an empty reply. Without saying so, a model

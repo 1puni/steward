@@ -711,3 +711,22 @@ def test_the_tool_description_offers_only_what_the_run_may_do(tmp_path, operator
     assert ('- cancel: operation' in described) is not steers
     assert ('started by the controller' in described) is not steers
     assert '- show:' in described and '- list:' in described
+    # Nothing the run cannot call is described, even to say it is refused.
+    for refused in ('submit', 'answer resumes', 'retry resumes', 'note supplies'):
+        assert (refused in described) is steers
+    assert 'cancel withdraws work' in described
+    # Without a Telegram capability there is no Telegram operation to list.
+    assert 'telegram' not in described.lower() and '- notify' not in described
+
+
+def test_only_a_telegram_turn_with_the_capability_is_shown_the_telegram_operation(tmp_path):
+    prompts = []
+    service = _service(tmp_path, CallingCognition(lambda request: prompts.append(
+        (request.prompt, request.task_call_operations))))
+    service._telegram_admin = lambda scope, request: {}
+    _turn(service, 'telegram-root')
+    service.run_turn(transport='desk', transport_key='desk', source_event_key='desk-root',
+                     operator_id='operator', text='Please help')
+    (telegram, telegram_operations), (desk, desk_operations) = prompts
+    assert '- telegram: operation, action' in telegram and 'telegram' in telegram_operations
+    assert 'telegram' not in desk.lower() and 'telegram' not in desk_operations
