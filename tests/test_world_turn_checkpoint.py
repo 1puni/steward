@@ -203,6 +203,22 @@ def test_delivery_artifact_in_the_world_root_does_not_block_application(
     assert len(_episodes(world.root)) == 1
 
 
+def test_delivery_artifact_also_created_in_the_turn_checkout_holds_its_application(
+    tmp_path: Path,
+) -> None:
+    """The turn prompt says so: the same path written in both places collides."""
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="conversation-first")
+    for root in (world.root, turn.path):
+        delivery = root / "artifacts" / "delivery" / "preview.png"
+        delivery.parent.mkdir(parents=True)
+        delivery.write_bytes(b"\x89PNG delivered mid-turn")
+
+    with pytest.raises(WorldUpdatePending, match="uncommitted work on paths"):
+        _finish(checkpoint, turn, "turn_" + "c" * 32, "hi", "sent it")
+
+
 def test_uncommitted_work_on_an_applied_path_still_defers(tmp_path: Path) -> None:
     """The guard narrowed to collisions, so it must still catch a real one."""
     world = _git_world(tmp_path / "world")

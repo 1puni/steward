@@ -32,6 +32,18 @@ def test_turn_names_authorized_delivery_roots() -> None:
     assert "/var/lib/steward/world/artifacts/delivery" in turn
     assert 'action="send_image"' in turn and "never parsed" in turn
     assert "/tmp" not in turn
+    # A worldless turn cannot make a file, so it is told nothing about making one.
+    assert "working directory" not in turn
+    world = build_turn_prompt("send image", transport="telegram", world_checkout=True,
+                              delivery_roots=("/var/lib/steward/world/artifacts/delivery",))
+    # A made file is written where the send reads it, never only in the turn's own checkout.
+    assert "write it at that absolute path itself, not under your working directory" in world
+    assert "holds the turn's acceptance" in world
+    for transport in ("desk", "rhythm"):
+        other = build_turn_prompt("send image", transport=transport, world_checkout=True,
+                                  delivery_roots=("/var/lib/steward/world/artifacts/delivery",))
+        assert "working directory" not in other and "send_image" not in other
+    assert "working directory" not in build_turn_prompt("send image", transport="telegram", world_checkout=True)
 
 
 def test_task_prompt_carries_turn_id() -> None:

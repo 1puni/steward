@@ -297,3 +297,18 @@ def test_live_send_uploads_snapshot_when_source_changes_during_request(tmp_path,
         assert uploads == [b'accepted bytes']
     finally:
         admin.api.close()
+
+
+def test_a_send_reads_the_delivery_root_as_it_is_when_called(tmp_path):
+    """Nothing carries a file from a turn's own checkout to a delivery root before the send."""
+    admin, api, root = setup(tmp_path, ())
+    checkout = tmp_path / 'session-checkout' / 'delivery'
+    checkout.mkdir(parents=True)
+    (checkout / 'chart.png').write_bytes(b'\x89PNG\r\n\x1a\nimage')
+    with pytest.raises(ValueError, match='outside configured delivery_roots'):
+        admin('telegram:7', request('send_image', str(checkout / 'chart.png'), key='made'))
+    with pytest.raises(ValueError, match='could not resolve delivery file'):
+        admin('telegram:7', request('send_image', str(root / 'chart.png'), key='made'))
+    assert api.calls == []
+    (root / 'chart.png').write_bytes(b'\x89PNG\r\n\x1a\nimage')
+    assert admin('telegram:7', request('send_image', str(root / 'chart.png'), key='made'))['accepted']

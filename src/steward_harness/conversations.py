@@ -216,6 +216,7 @@ class ConversationService:
                 outcomes=self._state.recent_task_outcomes(turn),
                 telegram_actions=self._telegram_actions,
                 delivery_roots=self._delivery_roots,
+                world_checkout=checkpoint is not None,
             )
 
         return self._execute_turn(

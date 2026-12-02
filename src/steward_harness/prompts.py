@@ -175,8 +175,13 @@ def build_turn_prompt(
     outcomes: tuple[str, ...] = (),
     telegram_actions: tuple[str, ...] = (),
     delivery_roots: tuple[str, ...] = (),
+    world_checkout: bool = False,
 ) -> str:
-    """Current machine interface, observations, and input for every execution."""
+    """Current machine interface, observations, and input for every execution.
+
+    ``world_checkout`` says the turn edits its own checkout of a Git world,
+    accepted after it finishes; a worldless turn writes nothing.
+    """
     # Rhythms speak to their configured owner only through explicit notification.
     # Opted-in task-driving runs return task results through that same owner.
     interface = ([NOTIFY_DIRECTIVE, WORLD_REWRITE, "The native steward_tasks tool can inspect your configured notification owner's tasks: operation=list, or operation=show with task_id. Task mutations require controller-enabled drive_tasks; without it you may only inspect and notify."] if transport == "rhythm"
@@ -196,6 +201,16 @@ def build_turn_prompt(
                 "text set to its absolute path beneath " + ", ".join(delivery_roots) + ". It is "
                 "delivered at once, before your reply; a refusal comes back to you. Reply text is "
                 "never parsed for files or actions.")
+            if world_checkout:
+                # The send resolves the path when it is called; the session's
+                # own checkout is accepted after the turn, so nothing written
+                # only there is beneath a delivery root in time.
+                interface.append(
+                    "To send a file you make, write it at that absolute path itself, not under your "
+                    "working directory: the send reads the path as it is when you call, and your "
+                    "working directory's edits reach the world only after this turn. Do not also "
+                    "create it under your working directory, because a file left uncommitted on a "
+                    "path this turn's commit also writes holds the turn's acceptance.")
         if "pin_message" in telegram_actions:
             interface.append(
                 'Only when the operator asks, pin an existing message: operation="telegram", '
