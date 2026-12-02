@@ -420,6 +420,7 @@ def test_large_activity_stays_in_git_metadata_and_reflection_starts_at_org_root(
         assert "Earlier slices" not in request.prompt and 'disposition="continue"' not in request.prompt
         assert "checkpoint" not in request.prompt and "publication and deployment" not in request.prompt
         assert "## References for people" not in request.prompt
+        assert request.prompt.count("Final replies from automatic runs are recorded only.") == 1
         assert "Accepted procedure" in request.prompt
         assert "feature-" not in request.prompt
         assert "VERDICT:" not in request.prompt

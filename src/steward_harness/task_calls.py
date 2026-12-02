@@ -34,13 +34,24 @@ def rhythm_submissions(name):
     return "controller:task-call:" + _digest(f"rhythm:{name}:submit") + ":"
 
 
-NOTIFY_DIRECTIVE = """Final replies from automatic runs are recorded only. To notify this run's
-owner, call the native steward_tasks task tool with operation="notify", key and
-text. Use a distinct key per message; retry an identical request with the same
-key after a lost receipt. A receipt confirms durable queuing, not transport
-completion; replaying the key reports the message's current delivery status
-(queued, deferred, delivered or rejected). You may call during execution. Without a working tool, keep findings
-in the final reply; they will not be sent. Most runs should notify no one."""
+def notify_directive(owner):
+    """How a run whose reply is only recorded reaches the owner the controller configured.
+
+    The owner is a conversation id, ``<transport>:<key>``, which says where a
+    notification lands. A run with none is told so instead of being handed a
+    call that can only be refused.
+    """
+    if not owner:
+        return ("Final replies from automatic runs are recorded only. This run has no configured\n"
+                "owner, so nothing it writes is sent: keep findings in the final reply.")
+    return f"""Final replies from automatic runs are recorded only. This run's owner is the
+conversation {owner}. To notify it, call the native steward_tasks task tool with
+operation="notify", key and text. Use a distinct key per message; retry an
+identical request with the same key after a lost receipt. A receipt confirms
+durable queuing, not transport completion; replaying the key reports the message's
+current delivery status (queued, deferred, delivered or rejected). You may call
+during execution. Without a working tool, keep findings in the final reply; they
+will not be sent. Most runs should notify no one."""
 
 
 

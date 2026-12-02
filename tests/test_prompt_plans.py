@@ -90,8 +90,22 @@ def test_task_prompt_places_procedure_scope_between_title_and_repository() -> No
     assert "## Task\nTask: light-review: abc123\n\nSCOPE-SENTINEL\n\nRepository: app" in prompt
 
 
+def test_a_rhythm_is_told_who_its_owner_is_or_that_it_has_none() -> None:
+    owned = build_turn_prompt("consolidate", transport="rhythm", notify_owner="telegram:3")
+    assert "This run's owner is the\nconversation telegram:3. To notify it" in owned
+    assert owned.count('operation="notify"') == 1 and "inspect that owner's tasks" in owned
+    alone = build_turn_prompt("consolidate", transport="rhythm")
+    assert "recorded only. This run has no configured\nowner" in alone
+    # A call that can only be refused, and tasks it has no owner to read, are not described.
+    assert 'operation="notify"' not in alone and "operation=list" not in alone
+    for transport in ("telegram", "desk"):
+        assert "telegram:3" not in build_turn_prompt("hi", transport=transport, notify_owner="telegram:3")
+
+
 def test_only_a_world_rhythm_is_told_its_history_is_git() -> None:
     rhythm = build_turn_prompt("consolidate", transport="rhythm")
+    # The run does not make the turn's commit: it leaves its edits for the harness.
+    assert "the harness commits the edits you\nleave uncommitted, together with this reply, as one commit" in rhythm
     assert "The world is Git." in rhythm and "TASK_PROPOSAL:" not in rhythm
     for transport in ("telegram", "desk"):
         assert "The world is Git." not in build_turn_prompt("hi", transport=transport)

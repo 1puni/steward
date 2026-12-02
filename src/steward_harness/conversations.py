@@ -217,6 +217,7 @@ class ConversationService:
                 telegram_actions=self._telegram_actions,
                 delivery_roots=self._delivery_roots,
                 world_checkout=checkpoint is not None,
+                notify_owner=notify_owner,
             )
 
         return self._execute_turn(

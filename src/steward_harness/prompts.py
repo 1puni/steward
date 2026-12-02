@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from steward_harness.task_calls import NOTIFY_DIRECTIVE
+from steward_harness.task_calls import notify_directive
 
 
 #: For runs whose final text a person reads: a conversation's reply and an
@@ -47,9 +47,6 @@ to inspect the evidence. Do not edit files.
 Do not stage or commit, change HEAD or the index, push or deploy.
 Return findings in your final response; the harness writes and commits the account.
 The harness derives completion from the successful native turn."""
-
-
-RHYTHM_FINDINGS = NOTIFY_DIRECTIVE
 
 
 RHYTHM_SUBMIT = '''This rhythm drives tasks. To admit work, call the native steward_tasks task
@@ -155,12 +152,15 @@ def _operator_context_block(operator_context: tuple[str, ...],
 
 
 #: A world rhythm's edits and reply are accepted as one world commit, so the
-#: files never need to carry their own history. Told only to "replace obsolete
+#: files never need to carry their own history. The harness makes that commit
+#: on top of whatever the checkout's HEAD is, so a commit the run made itself
+#: would enter the world beneath it, without the turn's trailers. Told only to "replace obsolete
 #: claims", nightly consolidation kept appending dated sections and correction
 #: notes instead, and the world grew where it should have been rewritten.
 WORLD_REWRITE = """\
-The world is Git. When this turn is accepted, your edits and this reply become one
-commit, and every earlier version stays in `git log` and `git show`. So each file
+The world is Git. When this turn is accepted, the harness commits the edits you
+leave uncommitted, together with this reply, as one commit, and every earlier
+version stays in `git log` and `git show`. So each file
 should say only what is true now: rewrite, merge, move and delete freely. Keep no
 dated sections, changelogs, "corrected on" notes or superseded claims in the files;
 say what you changed and why in your reply, which the commit keeps."""
@@ -176,16 +176,24 @@ def build_turn_prompt(
     telegram_actions: tuple[str, ...] = (),
     delivery_roots: tuple[str, ...] = (),
     world_checkout: bool = False,
+    notify_owner: str | None = None,
 ) -> str:
     """Current machine interface, observations, and input for every execution.
 
     ``world_checkout`` says the turn edits its own checkout of a Git world,
     accepted after it finishes; a worldless turn writes nothing.
+    ``notify_owner`` is the conversation a rhythm's notifications reach.
     """
     # Rhythms speak to their configured owner only through explicit notification.
     # Opted-in task-driving runs return task results through that same owner.
-    interface = ([NOTIFY_DIRECTIVE, WORLD_REWRITE, "The native steward_tasks tool can inspect your configured notification owner's tasks: operation=list, or operation=show with task_id. Task mutations require controller-enabled drive_tasks; without it you may only inspect and notify."] if transport == "rhythm"
-                 else [])
+    interface = []
+    if transport == "rhythm":
+        interface = [notify_directive(notify_owner), WORLD_REWRITE]
+        if notify_owner:
+            interface.append(
+                "The native steward_tasks tool can inspect that owner's tasks: operation=list, or "
+                "operation=show with task_id. Task mutations require controller-enabled drive_tasks; "
+                "without it you may only inspect and notify.")
     if transport == "telegram":
         # Delivery sends nothing for an empty reply. Without saying so, a model
         # whose history is full of placeholder words writes one, and it is sent.

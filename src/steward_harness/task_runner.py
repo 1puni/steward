@@ -21,7 +21,7 @@ from steward_harness.landing.checkpoint import (
 from steward_harness.landing.worktree import WorktreeError, WorktreeManager
 from steward_harness.runtime.native_evidence import CAPTURED_ROOT
 from steward_harness.runtime.native_workspace import capture_records
-from steward_harness.prompts import RHYTHM_FINDINGS, RHYTHM_SUBMIT, build_task_prompt, build_procedure_scope
+from steward_harness.prompts import RHYTHM_SUBMIT, build_task_prompt, build_procedure_scope
 from steward_harness.provider_types import ProviderFamily
 from steward_harness.runtime.contracts import (
     NativeInputClosed, RuntimeExecutionError, RuntimeInput, RuntimeInputResult, RuntimeUnavailable,
@@ -35,7 +35,7 @@ from steward_harness.state import (
     StateDatabase,
     TaskId,
 )
-from steward_harness.task_calls import TaskCallServer, TaskExecutionCalls
+from steward_harness.task_calls import TaskCallServer, TaskExecutionCalls, notify_directive
 from steward_harness.task_lock import task_lock
 from steward_harness.lease import Busy
 from steward_harness.task_store import Task
@@ -507,7 +507,7 @@ class TaskRunner:
         drives = bool(procedure and procedure.event.startswith("rhythm:")
                       and procedure.event.split(":")[1] in self.driving_rhythms)
         if procedure and procedure.event.startswith("rhythm:"):
-            procedure_prompt = f"{procedure_prompt}\n\n{RHYTHM_FINDINGS}".strip()
+            procedure_prompt = f"{procedure_prompt}\n\n{notify_directive(task.owner)}".strip()
             if drives:
                 procedure_prompt += f"\n\n{RHYTHM_SUBMIT}"
         request = CognitionRequest(
