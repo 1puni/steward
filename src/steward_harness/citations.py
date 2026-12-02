@@ -31,6 +31,10 @@ def readable_subject(text: str, fallback: str = "Recorded conversation") -> str:
     return fallback
 
 
+class NoWebDestination(ValueError):
+    """The repository has no web address a link could point at."""
+
+
 def markdown_label(text: str) -> str:
     """One line of link text that cannot close its own link or start markup."""
     label = html.escape(" ".join(text.split()), quote=False)
@@ -76,7 +80,7 @@ class GitCitations:
                 or parsed.username or parsed.password or parsed.port
                 or parsed.query or parsed.fragment
                 or not re.fullmatch(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", parsed.path)):
-            raise ValueError("citations need a GitHub repository URL; pass --web-url https://github.com/owner/repo")
+            raise NoWebDestination("citations need a GitHub repository URL")
         self.web_url = remote
 
     def _git(self, *args: str) -> str:
@@ -133,13 +137,20 @@ class GitCitations:
 
     def resolve(self, reference: str) -> Citation:
         if re.fullmatch(r"[0-9a-f]{7,40}", reference):
+            # By object identity, so a branch that happens to carry this name
+            # cannot answer for it; and among commits only, so a blob or tree
+            # sharing the prefix does not make a commit's prefix ambiguous.
             objects = self._git("rev-parse", "--disambiguate=" + reference).splitlines()
-            if len(objects) != 1:
-                raise ValueError(f"missing or ambiguous commit hash: {reference}")
-            commit = objects[0]
-            if self._git("cat-file", "-t", commit).strip() != "commit":
+            if not objects:
+                raise ValueError(f"missing commit hash: {reference}")
+            if len(objects) > 64:
+                raise ValueError(f"ambiguous commit hash: {reference}")
+            commits = [name for name in objects if self._git("cat-file", "-t", name).strip() == "commit"]
+            if not commits:
                 raise ValueError(f"not a commit: {reference}")
-            return replace(self._log(commit, limit=1)[0], reference=reference)
+            if len(commits) > 1:
+                raise ValueError(f"ambiguous commit hash: {reference}")
+            return replace(self._log(commits[0], limit=1)[0], reference=reference)
         if reference.startswith("task-"):
             validate_turn_id(reference)
             commit = self._git("rev-parse", "--verify", "--end-of-options",

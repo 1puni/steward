@@ -15,7 +15,7 @@ import time
 
 from collections.abc import Callable
 
-from steward_harness.citations import GitCitations, markdown_label
+from steward_harness.citations import GitCitations, NoWebDestination, markdown_label
 from steward_harness.git_transport import ControllerGitTransport, GitTransportError
 
 TURN_REFERENCE = re.compile(r"turn_[0-9a-f]{32}")
@@ -41,7 +41,7 @@ def published_web_url(remote: str) -> str:
     )
     settings = dict(line.split(None, 1) for line in result.stdout.splitlines() if " " in line)
     if result.returncode or settings.get("hostname", "").lower() != "github.com":
-        raise ValueError("configured SSH alias has no verified GitHub web identity")
+        raise NoWebDestination("configured SSH alias has no verified GitHub web identity")
     return "https://github.com/" + ssh[2]
 
 
@@ -135,6 +135,10 @@ class References:
                     reader._git("merge-base", "--is-ancestor", citation.commit, reader._revision)
                 except ValueError:
                     raise ValueError(f"{reference} is not in the published history of {where}") from None
+        except NoWebDestination:
+            # What is true for the caller: there is nothing to link to.
+            raise ValueError(f"{where} is not published on GitHub, so there is no link to give; "
+                             "keep the exact id") from None
         except (OSError, subprocess.SubprocessError, GitTransportError) as error:
             raise ValueError(f"published history of {where} is unavailable: {type(error).__name__}") from None
         return {"operation": "cite", "reference": reference, "title": citation.title,

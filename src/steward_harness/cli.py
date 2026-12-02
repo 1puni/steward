@@ -21,7 +21,7 @@ from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.providers import build_runtimes
 from steward_harness.state import ConversationId, TaskSpec
 from steward_harness.task_store import GitTaskStore
-from steward_harness.citations import GitCitations
+from steward_harness.citations import GitCitations, NoWebDestination
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -148,6 +148,9 @@ def _cmd_cite(args: argparse.Namespace) -> int:
             print(json.dumps([asdict(item) for item in items], ensure_ascii=False, indent=2))
         else:
             print("\n".join(item.markdown(args.label) for item in items))
+    except NoWebDestination as exc:
+        print(f"error: {exc}; pass --web-url https://github.com/owner/repo", file=sys.stderr)
+        return 1
     except (OSError, ValueError, subprocess.TimeoutExpired, yaml.YAMLError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -222,7 +222,8 @@ def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path, 
     assert seen["refused"] == {"no task in this execution's configured repositories has that id"}
     assert seen["task"]["markdown"] == f"[Inspect consumer]({APP}?startapp=task_{task_id.short[1:]})"
     # The fixture's remote is a local path: no published web destination, so no link.
-    assert "error" in seen["commit"] and "GitHub" in seen["commit"]["error"]
+    assert "app is not published on GitHub" in seen["commit"]["error"]
+    assert "--web-url" not in seen["commit"]["error"]
     assert "outside configured read authority" in seen["outside"]["error"]
 
 

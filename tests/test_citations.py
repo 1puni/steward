@@ -65,6 +65,21 @@ def test_hash_is_an_object_identity_even_when_a_branch_has_that_name(world):
     blob = git(world, "hash-object", "-w", "--stdin", input="not a commit")
     with pytest.raises(ValueError, match="not a commit"):
         GitCitations(world).resolve(blob)
+    # A blob or tree sharing a commit's prefix does not make that commit ambiguous.
+    tree = git(world, "rev-parse", original + "^{tree}")
+    later = git(world, "rev-parse", "HEAD")
+
+    def sharing(*names):
+        reader = GitCitations(world)
+        read = reader._git
+        reader._git = lambda *args: ("\n".join(names) + "\n" if args[1].startswith("--disambiguate=")
+                                     else read(*args))
+        return reader
+    assert sharing(blob, original, tree).resolve(original[:8]).commit == original
+    with pytest.raises(ValueError, match="ambiguous commit hash"):
+        sharing(original, later).resolve(original[:8])
+    with pytest.raises(ValueError, match="missing commit hash"):
+        GitCitations(world).resolve("0" * 12)
 
 
 def test_body_mentions_do_not_become_provenance(world):
@@ -125,3 +140,13 @@ def test_cli_batches_before_printing_and_exposes_original_metadata(world, capsys
 def test_unsafe_or_non_web_remotes_do_not_become_links(world, remote):
     with pytest.raises(ValueError, match="repository URL"):
         cite("turn_original", repo=world, web_url=remote)
+    # The flag is the CLI's own advice, given where there is a command line to add it to.
+    with pytest.raises(ValueError) as refusal:
+        cite("turn_original", repo=world, web_url=remote)
+    assert "--web-url" not in str(refusal.value)
+
+
+def test_cli_names_its_own_flag_for_a_repository_without_a_web_address(world, capsys):
+    git(world, "remote", "set-url", "origin", "/srv/git/world.git")
+    assert main(["cite", "turn_original", "--repo", str(world)]) == 1
+    assert "pass --web-url https://github.com/owner/repo" in capsys.readouterr().err
