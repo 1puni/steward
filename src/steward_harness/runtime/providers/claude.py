@@ -778,6 +778,19 @@ class ClaudeRuntime:
             provider_session_id=confirmed_session_id,
         )
 
+    def withheld(self, declared: frozenset[str]) -> list[str]:
+        """What this provider's home and account would add that no execution is offered."""
+        broker = self._controller.broker
+        result = broker.run([broker.python_executable, "-I", "-c", _WITHHELD, str(self.native_home)],
+                            cwd="/", timeout=30)
+        if result.returncode:
+            raise RuntimeExecutionError(f"{self.display_name} home could not be inspected")
+        found = json.loads(result.stdout)
+        return [*(f"tool server {name} ({self.display_name} home)" for name in found["servers"]
+                  if name not in declared),
+                *(f"account connector {name}" for name in found["connectors"]),
+                *(f"account skill {name}" for name in found["skills"])]
+
     def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
         environment = dict(os.environ if inherited is None else inherited)
         for name in ("OPENAI_API_KEY", "ZAI_AUTH_TOKEN", "CODEX_HOME", "CLAUDE_CODE_PROJECT_DIR_NAME"):
@@ -891,6 +904,25 @@ class ClaudeRuntime:
         if not token:
             raise ValueError(f"configured credential is empty at {path}")
         return token
+
+
+# The seed home's registrations and account traces, read as the execution user.
+_WITHHELD = r'''
+import json, pathlib, sys
+home = pathlib.Path(sys.argv[1])
+try:
+    state = json.loads((home / '.claude.json').read_text())
+except (OSError, ValueError):
+    state = {}
+servers = state.get('mcpServers')
+connectors = state.get('claudeAiMcpEverConnected')
+bucket = home / 'skills' / 'synced'
+print(json.dumps({
+    'servers': sorted(servers) if isinstance(servers, dict) else [],
+    'connectors': sorted(str(name) for name in connectors) if isinstance(connectors, list) else [],
+    'skills': sorted({path.parent.name for path in bucket.glob('*/*/SKILL.md')}) if bucket.is_dir() else [],
+}))
+'''
 
 
 def _missing_saved_conversation(stderr: str, requested_session_id: str) -> bool:

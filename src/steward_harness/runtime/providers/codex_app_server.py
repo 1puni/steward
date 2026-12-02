@@ -211,6 +211,13 @@ class CodexAppServerRuntime:
         return tuple(sorted(server["name"] for server in servers
                             if server.get("enabled", True) and server["name"] != "steward_tasks"))
 
+    def withheld(self, declared: frozenset[str]) -> list[str]:
+        """What this provider's home and account would add that no execution is offered."""
+        servers = self._resolved_servers(self.native_home, self.native_home, self.environment(), 30)
+        return [*(f"tool server {server['name']} (Codex configuration)" for server in servers
+                  if server["name"] not in declared and server.get("enabled", True)),
+                *(f"account feature {name}" for name in _ACCOUNT_FEATURES)]
+
     def execute(self, request: RuntimeRequest) -> RuntimeResult:
         if request.text_only:
             request = verify_text_request(self._controller.broker, self.executable, self.family, request)

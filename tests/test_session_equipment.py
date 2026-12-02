@@ -333,6 +333,37 @@ def test_conversations_and_rhythms_are_offered_their_own_servers(tmp_path) -> No
     assert [request.tool_servers for request in cognition.requests] == [(BROWSER,), (), (BROKER,)]
 
 
+def test_startup_names_what_provider_homes_and_accounts_hold_that_no_run_is_offered(tmp_path, caplog) -> None:
+    from steward_harness.daemon import report_withheld_equipment
+    claude = runtimes(tmp_path)["claude"]
+    home = tmp_path / "claude"
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {"broker": {"command": "/bin/broker"}, "browser": {"command": "/bin/browser"}},
+        "claudeAiMcpEverConnected": ["claude.ai Mail"]}))
+    (home / "skills/synced/bucket/office").mkdir(parents=True)
+    (home / "skills/synced/bucket/office/SKILL.md").write_text("account skill")
+    codex = codex_runtime(tmp_path, [listed_server("browser"), listed_server("broker"),
+                                     listed_server("retired", enabled=False)])
+    assert claude.withheld(frozenset({"broker"})) == [
+        "tool server browser (Claude home)", "account connector claude.ai Mail", "account skill office"]
+    assert codex.withheld(frozenset({"broker"}))[0] == "tool server browser (Codex configuration)"
+
+    class Broken:
+        def withheld(self, declared):
+            raise OSError("home unreadable")
+
+    with caplog.at_level("WARNING", logger="steward_harness.daemon"):
+        report_withheld_equipment({"claude": claude, "codex": codex, "glm": Broken(), "other": object()},
+                                  frozenset({"broker"}))
+    claude_line, codex_line, broken_line = [record.getMessage() for record in caplog.records]
+    assert claude_line.startswith("claude executions are not offered: tool server browser (Claude home); "
+                                  "account connector claude.ai Mail; account skill office.")
+    assert "tool server browser (Codex configuration); account feature apps" in codex_line
+    assert "broker" not in claude_line + codex_line and "retired" not in codex_line
+    # Inspection informs an operator; it never decides whether the steward starts.
+    assert broken_line == "could not inspect what glm executions are not offered: home unreadable"
+
+
 # Skills: the overlay each launch home receives.
 
 @pytest.fixture
