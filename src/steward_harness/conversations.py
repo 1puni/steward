@@ -16,7 +16,7 @@ from steward_harness.config.schema import ProcedureConfig
 from steward_harness.prompts import build_turn_prompt
 from steward_harness.provider_types import ProviderFamily, ProviderProfile
 from steward_harness.runtime.contracts import (
-    NativeStorageDeferred, RuntimeInput, RuntimeExecutionError,
+    NativeStorageDeferred, RuntimeInput, RuntimeExecutionError, ToolServer,
 )
 from steward_harness.world.orientation import repository_orientation, world_orientation
 from steward_harness.world.turn_checkpoint import WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending
@@ -71,6 +71,7 @@ class ConversationService:
         delivery_roots: tuple[str, ...] = (),
         telegram_admin=None,
         references=None,
+        tool_servers: tuple[ToolServer, ...] = (),
     ) -> None:
         if not provider_order or len(set(provider_order)) != len(provider_order):
             raise ValueError("conversation provider order must be nonempty and unique")
@@ -102,6 +103,9 @@ class ConversationService:
         self._references = references
         self._telegram_actions = telegram_actions
         self._delivery_roots = delivery_roots
+        # What the instance declared for operator conversations. A rhythm's
+        # turn names its own procedure's servers instead.
+        self._tool_servers = tool_servers
 
     def native_telegram_topics(self) -> tuple[int, ...]:
         """Topics with a real provider input handle, never an additional writer."""
@@ -140,6 +144,7 @@ class ConversationService:
         reserved_rhythm: bool = False,
         notify_owner: str | None = None,
         drive_tasks: bool = False,
+        tool_servers: tuple[ToolServer, ...] | None = None,
     ) -> ConversationTurnResult:
         """Produce, retain, and accept one source event; replay never admits work.
 
@@ -238,6 +243,7 @@ class ConversationService:
             keep_unclaimed=reserved_rhythm,
             notify_owner=notify_owner,
             drive_tasks=drive_tasks,
+            tool_servers=tool_servers,
         )
 
     def _execute_turn(
@@ -253,6 +259,7 @@ class ConversationService:
         keep_unclaimed: bool = False,
         notify_owner: str | None = None,
         drive_tasks: bool = False,
+        tool_servers: tuple[ToolServer, ...] | None = None,
     ) -> ConversationTurnResult:
         """Run, retain and accept one declared world-session turn.
 
@@ -346,6 +353,10 @@ class ConversationService:
                 execution_id=event_id,
                 **(dict(task_call_socket=task_calls.path, task_call_operations=task_calls.operations,
                         on_process_started=task_calls.bind) if task_calls else {}),
+                # A scheduled run is offered only what its caller declared for
+                # it, never the servers declared for operator conversations.
+                tool_servers=tool_servers if tool_servers is not None else (
+                    () if conversation.conversation_id.kind == "rhythm" else self._tool_servers),
                 native_owner=str(conversation.conversation_id),
                 native_generation=lambda provider: lineage_generation + (provider != lineage_provider),
                 profile=cast(ProviderProfile, conversation.profile),

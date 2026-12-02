@@ -704,6 +704,7 @@ class StewardDaemon:
             telegram_admin=telegram_admin,
             references=references,
             timeout_seconds=self.config.provider.timeout_seconds,
+            tool_servers=self.config.tool_servers_for(kind="conversations"),
 
             desk_provider=self.config.desk.provider if self.config.desk else None,
             desk_profile=self.config.desk.profile if self.config.desk else None,
@@ -745,6 +746,8 @@ class StewardDaemon:
             actor_name=self.config.identity.name,
             telegram_admin=telegram_admin,
             references=references,
+            tool_servers=lambda procedure: self.config.tool_servers_for(
+                procedure=procedure, kind="tasks"),
             driving_rhythms=frozenset(name for name, rhythm in self.config.rhythms.items() if rhythm.drive_tasks),
         )
         incidents = IncidentProbeLoop(

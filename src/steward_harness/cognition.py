@@ -25,6 +25,7 @@ from steward_harness.runtime.contracts import (
     RuntimeInputResult,
     RuntimeUnavailable,
     SandboxMode,
+    ToolServer,
     resolve_model,
 )
 
@@ -65,6 +66,8 @@ class CognitionRequest:
     text_only: bool = False
     task_call_socket: str | None = None
     task_call_operations: tuple[str, ...] = ()
+    # The instance's declared tool servers for this operation; see RuntimeRequest.
+    tool_servers: tuple[ToolServer, ...] = ()
     on_process_started: Callable[[int, str | None], None] = lambda _pid, _unit: None
     on_session_started: Callable[[ProviderFamily, str], None] = (
         lambda _provider, _session_id: None
@@ -82,6 +85,7 @@ class CognitionRequest:
             or self.record_checkout is not None or self.task_call_socket is not None
             or self.images or self.sandbox_mode != "read-only"
             or self.on_input_ready is not None or self.allow_empty_output
+            or self.tool_servers
         ):
             raise ValueError("text-only requests require fresh, tool-free, unrecorded state")
         if not self.execution_id:
@@ -255,6 +259,7 @@ class Cognition:
                         if request.sandbox_mode == "workspace-write" else (),
                         task_call_socket=request.task_call_socket,
                         task_call_operations=request.task_call_operations,
+                        tool_servers=request.tool_servers,
                         on_process_started=request.on_process_started,
                         on_session_started=session_started,
                         on_started=lambda stop: self._register(
