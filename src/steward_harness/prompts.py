@@ -91,6 +91,18 @@ work. The harness waits for writer teardown before checkpointing.
 {ownership_query}"""
 
 
+#: A review has no retained work to continue and nothing to checkpoint, gate or
+#: publish, so of the closure states only the wait for an operator answer applies.
+_READ_ONLY_CLOSURE = '''## Finish this review
+If an operator answer is needed before you can finish, use the steward_tasks tool
+with operation="close", key, subject and disposition="ask", and a question field
+containing that question. A question in final prose alone cannot establish a wait.
+A subject is one concise conventional commit subject.
+For current accepted task ownership, call the steward_tasks tool with
+operation="query", repository="configured name", text="title words". The bounded
+observation returns during this execution and confers no authority.'''
+
+
 def _understanding_block(understanding: str | None) -> str:
     if not understanding:
         return ""
@@ -227,13 +239,15 @@ def build_task_prompt(
         ) if part),
         _operator_context_block(operator_context),
         READABLE_REFERENCES if reported else "",
+        # Every slice of a read-only review starts again from its candidate.
+        "" if read_only else
         "Earlier slices' findings are the messages of this branch's commits. "
         "Inspect this retained branch and any existing provider-session context, "
         "preserve completed work, and finish only what remains of the accepted task.",
         _understanding_block(understanding),
         "" if read_only else REPOSITORY_KNOWLEDGE_DIRECTIVE,
         _READ_ONLY_TASK_BOUNDARY if read_only else _TASK_GIT_BOUNDARY,
-        _TASK_CLOSURE.replace("{ownership_query}", _LIVE_OWNERSHIP),
+        _READ_ONLY_CLOSURE if read_only else _TASK_CLOSURE.replace("{ownership_query}", _LIVE_OWNERSHIP),
     ]
     return "\n\n".join(section for section in sections if section)
 

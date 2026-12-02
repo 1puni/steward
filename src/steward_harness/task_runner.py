@@ -491,15 +491,17 @@ class TaskRunner:
             # moves only checkouts that fast-forward without touching local work.
             for name, transport in self.transports.items():
                 transport.sync_remote_to_agent(self.repositories[name].path, self.broker)
+            # Where the evidence is, never how much of it to read: the accepted
+            # procedure owns its scope, and may cover one repository.
             procedure_prompt = (
-                f"Reflect across the organisation. Its repositories are siblings beneath {procedure.workdir}; "
-                "read them there. Discover relevant evidence through their files and Git history. "
+                f"The organisation's repositories are siblings beneath {procedure.workdir}. Read there what "
+                "the accepted procedure covers, through their files and Git history. "
                 f"Consolidate what should be durable into {task.repository}, your working directory {worktree}; "
                 f"only its accepted changes publish. Edit nothing beneath {procedure.workdir}: those are "
                 "other checkouts, and nothing written there publishes. Change nothing when nothing material is new."
                 if writes else
-                "Reflect across the organisation from this root directory, with repositories beneath it as siblings. "
-                "Discover relevant evidence through their files and Git history. "
+                "Your working directory is the organisation root, with its repositories beneath it as siblings. "
+                "Read there what the accepted procedure covers, through their files and Git history. "
                 "Return findings and missing evidence, not a gate verdict."
             )
         drives = bool(procedure and procedure.event.startswith("rhythm:")
