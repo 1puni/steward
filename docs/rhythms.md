@@ -665,7 +665,8 @@ also prevents manual continuation.
 A rhythm's final reply is recorded only. To send, it calls the native
 `steward_tasks` task tool with `operation="notify"`, `key` and `text`. The
 controller binds the owner and source; the caller cannot choose a destination.
-An owner of `null` rejects sending while preserving the findings.
+A rhythm configured with an owner of `null` is not offered `notify`, and its
+prompt says nothing it writes is sent; its findings are still recorded.
 
 The key distinguishes independent messages. Exact retries reuse the existing
 receipt; a changed payload under the same key is rejected. A receipt confirms
