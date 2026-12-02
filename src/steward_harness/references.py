@@ -78,6 +78,10 @@ class References:
         self.task_link = task_link
 
     @staticmethod
+    def names_turn(reference: str) -> bool:
+        return bool(TURN_REFERENCE.fullmatch(reference))
+
+    @staticmethod
     def names_evidence(reference: str) -> bool:
         """A turn id or a commit hash, which Git answers; anything else names a task."""
         return bool(TURN_REFERENCE.fullmatch(reference) or COMMIT_REFERENCE.fullmatch(reference))

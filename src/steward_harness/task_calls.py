@@ -256,8 +256,9 @@ class TaskCalls:
                     raise ValueError("this rhythm has no task inspection owner")
                 try:
                     task_id = tasks.resolve(reference)
-                except LookupError as error:
-                    raise ValueError(str(error)) from None
+                except (LookupError, ValueError):
+                    # Unknown, malformed and another owner's are one refusal.
+                    raise ValueError("this conversation does not own that task") from None
                 return self.references.task(self._owned(str(task_id), operator_id))
             if operation == "list":
                 # One snapshot: reading each task alone listed every ref and
@@ -657,12 +658,21 @@ class TaskExecutionCalls:
                     revision=tasks.read(task_id)[0], accepted=True, replayed=not admission.created)
 
     def _cite(self, request):
-        """Titles this execution may already read: tasks and commits of configured repositories."""
+        """Tasks and published commits of this execution's configured repositories.
+
+        A task resolves whatever its owner or status, finished and cancelled
+        ones included. That is wider than `query`, which lists unfinished tasks
+        only; the repository boundary is the same. A turn belongs to the
+        world, which a task execution does not otherwise read, so it is refused.
+        """
         if (self.references is None or not {"operation", "reference"} <= set(request)
                 or set(request) - {"operation", "reference", "repository"}
                 or not all(isinstance(value, str) for value in request.values())):
             raise ValueError("cite requires reference, and may name a commit's repository")
         reference = request["reference"]
+        if References.names_turn(reference):
+            raise ValueError("a task execution cites tasks and commits of its configured "
+                             "repositories, not world turns; keep the exact turn id")
         if References.names_evidence(reference):
             repository = request.get("repository", self.repository)
             if repository not in self.repositories:
@@ -672,10 +682,12 @@ class TaskExecutionCalls:
             raise ValueError("repository names where a commit is; a task needs none")
         try:
             task = self.state.tasks.get(self.state.tasks.resolve(reference))
-        except LookupError:
-            raise ValueError("no accepted task has that id") from None
-        if task.repository not in self.repositories:
-            raise ValueError("Repository is outside configured read authority.")
+            visible = task.repository in self.repositories
+        except (LookupError, PermissionError, ValueError):
+            visible = False
+        if not visible:
+            # Unknown, malformed, unreadable and out of scope are one refusal.
+            raise ValueError("no task in this execution's configured repositories has that id")
         return self.references.task(task)
 
     def __call__(self, request):

@@ -143,8 +143,14 @@ def test_a_task_without_a_destination_keeps_its_exact_id_beside_its_title(tmp_pa
         calls({"operation": "cite", "reference": TURN})
     with pytest.raises(ValueError, match="a task needs none"):
         calls({"operation": "cite", "reference": str(mine), "repository": "app"})
-    with pytest.raises(ValueError, match="unknown task"):
-        calls({"operation": "cite", "reference": "#00000000"})
+    # Unknown, malformed and another owner's task are refused in the same words.
+    other, _ = state.tasks.create(TaskSpec("app", "Private", "Private"), owner="telegram:99")
+    refusals = set()
+    for reference in ("#00000000", "task-" + "0" * 32, "Not A Task", str(other), other.short):
+        with pytest.raises(ValueError) as refusal:
+            calls({"operation": "cite", "reference": reference})
+        refusals.add(str(refusal.value))
+    assert refusals == {"this conversation does not own that task"}
 
 
 def test_a_run_is_told_nothing_about_a_call_it_is_not_offered(tmp_path):
@@ -172,7 +178,7 @@ def test_a_run_is_told_nothing_about_a_call_it_is_not_offered(tmp_path):
     assert len(READABLE_REFERENCES) < 400 and "steward cite" not in READABLE_REFERENCES
 
 
-def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path):
+def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path, published):
     from test_task_calls import call
     from test_task_no_changes import setup_task
     from test_task_runner_kernel import EditingAdapter, run_task
@@ -187,10 +193,31 @@ def test_a_task_execution_cites_what_its_configured_repositories_hold(tmp_path):
             seen["commit"] = call(request.task_call_socket, operation=operation, reference="abc1234")
             seen["outside"] = call(request.task_call_socket, operation=operation, reference="abc1234",
                                    repository="elsewhere")
+            seen["turn"] = call(request.task_call_socket, operation=operation, reference=TURN)
+            seen["finished"] = call(request.task_call_socket, operation=operation, reference=str(finished))
+            seen["refused"] = {call(request.task_call_socket, operation=operation, reference=reference)["error"]
+                               for reference in (str(unreadable), "#00000000", "Not A Task")}
             return super().execute(request)
     state, runner, task_id, _bare = setup_task(tmp_path, Worker())
-    runner.references = References(repositories=runner.transports, task_link=task_link)
+    # The world is configured and holds the turn; an execution still may not read it.
+    world, _sha, _local = published
+    runner.references = References(world=world, repositories=runner.transports, task_link=task_link)
+    finished, _ = state.tasks.create(TaskSpec("app", "Finished elsewhere", "Done"), owner="telegram:99")
+    state.tasks.cancel(finished, "Withdrawn.")
+    unreadable, _ = state.tasks.create(TaskSpec("app", "Unreadable", "Private"), owner="telegram:99")
+    read = state.tasks.get
+
+    def guarded(wanted):
+        # What the store raises for a task naming a repository outside its authority.
+        if wanted == unreadable:
+            raise PermissionError("store detail that must not reach the caller")
+        return read(wanted)
+    state.tasks.get = guarded
     run_task(runner)
+    assert "not world turns" in seen["turn"]["error"] and "Preserve" not in json.dumps(seen["turn"])
+    # A finished task of a configured repository is citable, whoever owns it.
+    assert seen["finished"]["title"] == "Finished elsewhere"
+    assert seen["refused"] == {"no task in this execution's configured repositories has that id"}
     assert seen["task"]["markdown"] == f"[Inspect consumer]({APP}?startapp=task_{task_id.short[1:]})"
     # The fixture's remote is a local path: no published web destination, so no link.
     assert "error" in seen["commit"] and "GitHub" in seen["commit"]["error"]

@@ -43,15 +43,19 @@ PATH; it is installed for the controller's identity.
 
 - A task resolves to its title, linked to its task card, or to its discussion
   topic where no task app is configured. Without either, the title is followed
-  by the exact id. A conversation or rhythm resolves only its owner's tasks; a
-  task execution resolves tasks of its configured repositories, the same
-  boundary as its ownership query.
+  by the exact id. A conversation or rhythm resolves only its owner's tasks. A
+  task execution resolves any task of its configured repositories, whatever
+  its owner or status: the repository boundary of its ownership query, but
+  including the finished and cancelled tasks that query leaves out. A task the
+  caller may not cite is refused in the same words as one that does not exist.
 - A turn resolves in the world's history, labeled with its subject and original
-  author date.
+  author date, for a conversation or a rhythm. A task execution is refused: it
+  does not otherwise read the world.
 - A commit resolves in the world, or in the configured repository named by
-  `repository` (a task execution defaults to its own repository). It must be
-  contained in the remote tip the controller last observed: local Git does not
-  prove publication.
+  `repository`, for a conversation or a rhythm; a task execution resolves
+  commits of its configured repositories only, its own by default. The commit
+  must be contained in the remote tip the controller last observed: local Git
+  does not prove publication.
 
 A reference that is missing, ambiguous, unpublished or outside the run's
 authority is refused with the reason, and the run keeps the exact identifier.
