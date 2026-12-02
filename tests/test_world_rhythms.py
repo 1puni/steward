@@ -69,6 +69,9 @@ def test_world_rhythm_runs_once_per_interval_as_a_world_turn(tmp_path):
     assert "The world is Git." in request.prompt and "delete freely" in request.prompt
     # Its reply is recorded, so it carries no guidance for labelling evidence to a reader.
     assert "## References for people" not in request.prompt
+    # The harness points at the workspace's entry files once; the procedure adds its own text.
+    assert request.prompt.count("Read AGENTS.md and README.md") == 1
+    assert request.prompt.count("AGENTS.md") == 1 and request.prompt.count("README.md") == 2
     # A rhythm receives a notification capability; it cannot admit tasks.
     assert request.task_call_socket is not None
     assert state.tasks.all() == []

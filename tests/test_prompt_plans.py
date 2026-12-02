@@ -131,3 +131,19 @@ def test_reference_guidance_reaches_only_tasks_whose_findings_are_a_report(read_
         assert "Do not stage or commit" in prompt
     else:
         assert "Do not push or deploy" in prompt
+
+
+def test_only_the_orientation_line_points_at_the_workspace_entry_files() -> None:
+    """One owner for "read AGENTS.md and README.md": no other harness text repeats it."""
+    import steward_harness
+    from steward_harness.world import orientation
+    package = __import__("pathlib").Path(steward_harness.__file__).parent
+    builders = ("prompts.py", "task_calls.py", "conversations.py", "task_runner.py", "procedures.py",
+                "runtime/task_call_mcp.py", "world/orientation.py",
+                *(skill.relative_to(package).as_posix() for skill in package.glob("skills/*/SKILL.md")))
+    assert [name for name in builders if "AGENTS.md" in (package / name).read_text()] == ["world/orientation.py"]
+    for orient in (orientation.world_orientation, orientation.repository_orientation):
+        assert orient().count("AGENTS.md") == 1
+    # A repository task loads its repository's own instruction file natively.
+    task = build_task_prompt(title="t", procedure_scope="", repository="r", brief="Do the thing.")
+    assert "AGENTS.md" not in task and "README.md" not in task
