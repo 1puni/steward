@@ -355,10 +355,17 @@ See [Codex skills](https://learn.chatgpt.com/docs/build-skills) and
 ## Tool servers
 
 A native execution's tool servers are the harness's own `steward_tasks` server
-plus the servers the instance declares for it. Nothing else loads: not the
-connectors of the logged-in provider account, not servers registered in a
-provider's seed home, not a working repository's own server configuration, not
-plugins. An unattended run is therefore never offered a tool nobody chose for it.
+plus the servers the instance declares for it. Tool servers from anywhere else
+do not load: not the connectors of the logged-in provider account, not servers
+registered in a provider's seed home, not a working repository's own server
+configuration, not plugins. An unattended run is therefore never offered a tool
+server nobody chose for it.
+
+This is about tool servers, not every native tool. Each CLI's built-in tools
+stay as the vendor ships them. On Codex that includes the `browser_use`,
+`computer_use`, `image_generation` and `in_app_browser` features, which the
+harness leaves on; only the account's `apps`, `plugins`, `remote_plugin`,
+`tool_suggest` and `skill_mcp_dependency_install` features are switched off.
 
 ```yaml
 tool_servers:
@@ -379,16 +386,49 @@ is offered it, and each defaults to nobody. A procedure's run receives only the
 servers that name its procedure. The two timeouts apply where the native CLI has
 the setting (Codex) and are ignored elsewhere.
 
+An account connector has no declared equivalent. A connector is hosted by the
+provider and authorised by the account, not launched as a command, so it cannot
+be named here and no execution is offered one. Work that used a connector needs
+a route the instance owns: a CLI on the execution's `PATH`, or a stdio server
+declared above.
+
 Claude Code and GLM launch with `--strict-mcp-config` and one `--mcp-config`
 holding exactly those servers, with account connectors switched off in the
 environment; a declared server's tools are allowed in restricted permission
-modes. Codex merges command-line overrides into its configuration, so each
-server its home or workspace configuration names is disabled by name unless it
-is declared, declared servers are passed complete, and the account's apps and
-plugins are switched off. A Codex configuration the harness cannot read fails
-the launch rather than running with unknown servers. DeepSeek loads the
-harness's server and its instance patch file only; declared servers are not yet
-passed to it.
+modes.
+
+Codex merges command-line overrides into its configuration, so nothing can empty
+its server table at once. Before each launch the adapter asks Codex itself,
+with `codex mcp list --json` under the launch home and working directory, which
+servers it resolves, and disables each enabled one by name; declared servers
+are passed complete. Only Codex is asked, because it alone knows which
+workspace files it trusts and what its configuration syntax accepts. Codex
+declines the run, and the next configured provider takes it, when
+
+- the listing fails;
+- a configured server's name cannot be addressed by an override (a dotted
+  name), so it cannot be withheld; or
+- a declared server's name is also configured in the Codex home or workspace.
+  Codex would merge the two entries key by key, so the file's `url` or `env`
+  would reach or break the declared command. Remove the entry from the Codex
+  configuration when declaring a server of that name.
+
+DeepSeek loads the harness's server and its instance patch file only; declared
+servers are not yet passed to it.
+
+At startup the controller logs once, per provider, what its home and account
+hold that no execution is offered: servers registered in the home that are not
+declared, account connectors, account skills and the account features switched
+off. That line is where an operator sees what an upgrade removed.
+
+### Rolling it out and back
+
+Deploy the harness build first, then add `tool_servers` to the configuration: a
+build without the key refuses a configuration that contains it. On the first
+start of the new build every undeclared tool server stops loading, so read the
+startup line, declare the ones the instance relies on, and take the same names
+out of the Codex configuration. To go back, remove `tool_servers` from the
+configuration before reverting the build, for the same reason.
 
 ## Native workflows and storage boundary
 

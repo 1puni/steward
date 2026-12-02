@@ -458,6 +458,10 @@ def native_workspace(
     evidence("check", home, {"workspace": str(request.cwd)})
     # Only a read-only, ownerless run with nowhere to commit uses the seed home
     # directly; given a record checkout it gets a launch home and is captured.
+    # It is the one launch that is not equipped like the others: nothing is ever
+    # written into the seed home, so it receives no bundled or workspace skill
+    # links and still sees what the seed's skills directory holds. Every
+    # conversation, rhythm and task the harness starts has an owner or writes.
     if (request.sandbox_mode != "workspace-write" and request.native_owner is None
             and checkout is None and request.resolved.provider != "deepseek"):
         prepare_temporary(home)
