@@ -205,7 +205,9 @@ class ConversationService:
             """Prepare discovery inside the guarded turn, so failures release it."""
             checkpoint = self._workspace if isinstance(self._workspace, WorldTurnCheckpoint) else None
             # A worldless turn reads the checkout it runs in, read-only.
-            orientation = world_orientation() if checkpoint else repository_orientation()
+            orientation = (world_orientation(workspace=checkpoint.world.root, transport=transport)
+                           if checkpoint else
+                           repository_orientation(workspace=cast(Path, self._workspace), transport=transport))
             return build_turn_prompt(
                 text,
                 transport=transport,

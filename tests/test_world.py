@@ -187,6 +187,26 @@ def test_orientation_points_to_current_workspace_without_copying_files(tmp_path:
     assert "2026-08-31 00:00:00 UTC" in orientation
 
 
+@pytest.mark.parametrize("orient", [world_orientation, repository_orientation])
+def test_orientation_names_the_transport_charter_only_when_the_workspace_has_one(
+    tmp_path: Path, orient,
+) -> None:
+    """The filename is the convention: no setting is listed in code."""
+    (tmp_path / "CHARTER.md").write_text("SHARED-CONTENT-SENTINEL")
+    assert "-CHARTER.md" not in orient(workspace=tmp_path, transport="telegram")
+    (tmp_path / "TELEGRAM-CHARTER.md").write_text("SETTING-CONTENT-SENTINEL")
+    (tmp_path / "PIGEON-CHARTER.md").write_text("ANOTHER-SETTING")
+    telegram = orient(workspace=tmp_path, transport="telegram")
+    assert "TELEGRAM-CHARTER.md there describes where this session is" in telegram
+    assert "CONTENT-SENTINEL" not in telegram and "PIGEON" not in telegram
+    # A setting nobody anticipated needs a file, not a code change.
+    assert "PIGEON-CHARTER.md there describes" in orient(workspace=tmp_path, transport="pigeon")
+    for other in ("desk", "rhythm", None):
+        assert "-CHARTER.md" not in orient(workspace=tmp_path, transport=other)
+    assert "-CHARTER.md" not in orient(transport="telegram")
+    assert telegram.count("Read AGENTS.md and README.md") == 1
+
+
 def test_orientation_never_reads_through_world_symlinks(tmp_path: Path) -> None:
     outside = tmp_path.parent / "controller-only-charter"
     outside.write_text("ROOT SECRET")
