@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from steward_harness.conversations import ConversationService
+from steward_harness.runtime.providers import BUILTIN_RUNTIMES
 from steward_harness.attempts import Attempt
 from steward_harness.state import ConversationId, StateDatabase, TaskId, TaskSpec
 from steward_harness.task_calls import TaskCalls
@@ -107,9 +108,15 @@ def test_ownership_and_receipt_after_lost_reply(tmp_path, monkeypatch):
     assert len(calls(dict(operation='list'))['tasks']) == 1
 
 
-@pytest.mark.parametrize('family,cancel_parent', [('codex', False), ('claude', False), ('glm', False), ('codex', True)])
+@pytest.mark.parametrize('family,cancel_parent', [
+    *((family, False) for family in sorted(BUILTIN_RUNTIMES)), ('codex', True)])
 def test_native_provider_launch_to_mcp_to_controller(tmp_path, family, cancel_parent):
-    """Real native adapters/pipes and MCP child; only provider reasoning is scripted."""
+    """Real native adapters/pipes and MCP child; only provider reasoning is scripted.
+
+    Every built-in family launches the bridge from the configuration its own
+    adapter wrote, so an adapter that builds that configuration wrongly, or a
+    new family this fixture cannot yet script, fails here.
+    """
     import sys
     from steward_harness.cognition import Cognition
     from steward_harness.runtime.providers.claude import ClaudeRuntime
@@ -117,13 +124,20 @@ def test_native_provider_launch_to_mcp_to_controller(tmp_path, family, cancel_pa
     from test_runtime_lifecycle import _controller
     executable = tmp_path / 'provider'
     script = r'''
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 family = FAMILY
 session = '11111111-1111-4111-8111-111111111111'
 def emit(value):
     print(json.dumps(value), flush=True)
-if family == 'codex':
+if family == 'deepseek':
+    if '--version' in sys.argv:
+        print('0.2.0-rc.2')
+        sys.exit()
+    patch = json.loads(Path(sys.argv[sys.argv.index('--patch') + 1]).read_text())
+    [plugin] = [row for item in patch for row in item.get('insert', ())]
+    config = plugin['config']
+elif family == 'codex':
     config = {}
     for index, arg in enumerate(sys.argv):
         if arg == '-c' and sys.argv[index + 1].startswith('mcp_servers.steward_tasks.'):
@@ -152,6 +166,14 @@ def work():
     child.stdin.close()
     assert child.wait(timeout=5) == 0
     return json.dumps(receipts)
+if family == 'deepseek':
+    emit({'type': 'session', 'sessionId': 'session-' + session, 'cwd': os.getcwd()})
+    emit({'type': 'status', 'phase': 'turn_start', 'turn': 0})
+    sys.stdin.read()
+    output = work()
+    emit({'type': 'status', 'phase': 'turn_end', 'turn': 0, 'reason': {'kind': 'completed'}})
+    emit({'type': 'final', 'text': output})
+    sys.exit()
 for line in sys.stdin:
     event = json.loads(line)
     if family == 'codex':
@@ -191,6 +213,11 @@ for line in sys.stdin:
     home.mkdir()
     if family == 'codex':
         adapter = CodexAppServerRuntime(executable, controller=_controller(), native_home=home)
+    elif family == 'deepseek':
+        from steward_harness.runtime.providers.deepseek import DeepSeekRuntime
+        (home / '.credentials.yaml').write_text('DEEPSEEK_API_KEY: private-fixture')
+        (home / '.credentials.yaml').chmod(0o600)
+        adapter = DeepSeekRuntime(executable, controller=_controller(), native_home=home)
     else:
         adapter = ClaudeRuntime(executable, controller=_controller(), native_home=home, family=family)
     state = StateDatabase(tmp_path / 'state.db')
