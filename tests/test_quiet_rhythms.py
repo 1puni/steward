@@ -905,6 +905,12 @@ def test_only_a_driving_rhythm_run_may_submit(tmp_path):
     assert "notify" in light.operations and "notify" not in calls.operations
     with pytest.raises(ValueError, match="no notification owner"):
         calls(dict(operation="notify", key="k", text="Anyone?"))
+    # A gate reads a review's findings; a person reads what a rhythm's run publishes.
+    from steward_harness.references import References
+    review = TaskExecutionCalls(state, run("task-review", "requirement:abc"), {"app"}, references=References())
+    recorded = TaskExecutionCalls(state, run("task-nightly", "rhythm:light:quiet:4"), {"app"},
+                                  references=References())
+    assert "cite" not in review.operations and "cite" in recorded.operations
 
 
 def test_writing_org_rhythm_that_changed_and_found_nothing_lands_nothing(tmp_path):
