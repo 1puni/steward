@@ -109,9 +109,6 @@ class TaskCalls:
                  telegram_admin=None, drive_tasks=False, reply_delivered=False, references=None):
         self.state = state
         self.references = references
-        # One voice per run: a run whose final reply is delivered has no second
-        # channel to its owner. Only a run whose reply is recorded may notify.
-        self.notifies = not reply_delivered
         self.telegram_admin = telegram_admin
         self.cancel = cancel
         self.turn_id = str(turn_id)
@@ -122,6 +119,11 @@ class TaskCalls:
             raise ValueError("task calls require a running conversation")
         self.owner = ConversationId(row["conversation_id"])
         self.notify_owner = notify_owner if self.owner.kind == "rhythm" else str(self.owner)
+        # One voice per run: a run whose final reply is delivered has no second
+        # channel to its owner. Only a run whose reply is recorded may notify,
+        # and only an owner it has: a rhythm configured with none is not
+        # offered a call that could only be refused.
+        self.notifies = not reply_delivered and bool(self.notify_owner)
         self.drive_tasks = drive_tasks and self.owner.kind == "rhythm" and bool(self.notify_owner)
         self.task_owner = ConversationId(self.notify_owner) if self.owner.kind == "rhythm" and self.notify_owner else self.owner
         self.operator_id = row["operator_id"]
@@ -481,14 +483,16 @@ class TaskExecutionCalls:
         self.understanding = not task.procedure
         self.baseline = task.revision
         # A task's result is its report. Only a rhythm's task, whose finished
-        # result is recorded rather than sent, speaks to its owner by notify.
-        self.notifies = bool(task.procedure and task.procedure.event.startswith("rhythm:"))
+        # result is recorded rather than sent, speaks to its owner by notify,
+        # when its rhythm has one.
+        recorded = bool(task.procedure and task.procedure.event.startswith("rhythm:"))
+        self.notifies = recorded and bool(self.owner)
         # The controller's config decides; the rhythm, not this run, owns the keys.
-        self.rhythm = task.procedure.event.split(":")[1] if self.notifies else None
+        self.rhythm = task.procedure.event.split(":")[1] if recorded else None
         self.drive_tasks = bool(drive_tasks and self.rhythm and self.owner)
         # A person reads an ordinary task's findings and what a rhythm's task
         # notifies or publishes; a review's findings are read by its gate.
-        self.references = references if not task.procedure or self.notifies else None
+        self.references = references if not task.procedure or recorded else None
         self.repository = task.repository
         self.repositories = set(repositories)
         # Only a repository review has a verdict for anything to read.
@@ -698,7 +702,8 @@ class TaskExecutionCalls:
         if not isinstance(request, dict) or request.get("operation") != "notify":
             return self.query(request)
         if not self.notifies:
-            raise ValueError("this task's result is its report to its owner; it cannot notify")
+            raise ValueError("this rhythm's run has no notification owner" if self.rhythm else
+                             "this task's result is its report to its owner; it cannot notify")
         if set(request) != {"operation", "key", "text"}:
             raise ValueError("notify requires operation, key, text")
         with self.state.connect(write=True), self.state.tasks.lease:

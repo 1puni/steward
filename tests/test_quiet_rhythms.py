@@ -901,6 +901,10 @@ def test_only_a_driving_rhythm_run_may_submit(tmp_path):
                                      drive_tasks=True)):
         with pytest.raises(ValueError, match="drives tasks"):
             calls(repair)
+    # A run is offered notify only when its rhythm has an owner to reach.
+    assert "notify" in light.operations and "notify" not in calls.operations
+    with pytest.raises(ValueError, match="no notification owner"):
+        calls(dict(operation="notify", key="k", text="Anyone?"))
 
 
 def test_writing_org_rhythm_that_changed_and_found_nothing_lands_nothing(tmp_path):

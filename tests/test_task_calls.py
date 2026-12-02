@@ -402,7 +402,11 @@ def test_offered_operations_are_exactly_what_the_run_may_call(tmp_path):
     assert TaskCalls(state, turn.turn_id).operations[0] == 'notify'
     rhythm = state.open_conversation(ConversationId('rhythm:nightly'), provider='codex', profile='balanced')
     turn, _ = state.start_turn(rhythm.conversation_id, 'event', 'harness:rhythm', 'Run')
-    assert TaskCalls(state, turn.turn_id).operations == ('notify',)
+    # No owner, no one to notify: nothing is offered, described or accepted.
+    alone = TaskCalls(state, turn.turn_id)
+    assert alone.operations == ()
+    with pytest.raises(ValueError, match='unknown operation'):
+        alone(dict(operation='notify', key='notice', text='Anyone?'))
     assert TaskCalls(state, turn.turn_id, notify_owner='telegram:5').operations == ('notify', 'list', 'show')
     assert TaskCalls(state, turn.turn_id, notify_owner='telegram:5', drive_tasks=True).operations == (
         'notify', 'submit', 'list', 'show', 'answer', 'retry', 'note')
@@ -601,6 +605,27 @@ def test_rhythm_can_inspect_only_its_notification_owners_tasks(tmp_path):
         calls({'operation': 'show', 'task_id': str(other)})
     with pytest.raises(ValueError, match='only notify'):
         calls(dict(operation='answer', key='no', task_id=str(mine), text='Continue'))
+
+
+def test_an_ownerless_rhythm_is_given_no_tool_and_told_nothing_is_sent(tmp_path):
+    """Its prompt said nothing it writes is sent while its tool still described notify."""
+    seen, receipts = [], []
+
+    def during(request):
+        seen.append(request)
+        if request.task_call_socket:
+            receipts.append(call(request.task_call_socket, operation='notify', key='k', text='Hello'))
+    service = _service(tmp_path, CallingCognition(during))
+    service.run_turn(transport='rhythm', transport_key='quiet', source_event_key='tick',
+                     operator_id='harness:rhythm', text='Run')
+    service.run_turn(transport='rhythm', transport_key='owned', source_event_key='tick',
+                     operator_id='harness:rhythm', text='Run', notify_owner='telegram:5')
+    alone, owned = seen
+    assert alone.task_call_socket is None and alone.task_call_operations == ()
+    assert 'no configured\nowner' in alone.prompt and 'steward_tasks' not in alone.prompt
+    assert owned.task_call_operations == ('notify', 'list', 'show')
+    assert 'notify (key, text)' in _tool_description(owned.task_call_operations)
+    assert [receipt['owner'] for receipt in receipts] == ['telegram:5']
 
 
 def test_ownerless_rhythm_cannot_read_unowned_tasks(tmp_path):

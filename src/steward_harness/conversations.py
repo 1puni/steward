@@ -327,16 +327,16 @@ class ConversationService:
                 world_root=str(checkpoint.world.root) if checkpoint else None,
                 base_sha=worktree.base_sha if worktree else None,
             )
-            task_calls = TaskCallServer(calls)
+            # A run offered nothing gets no tool, not one it can call nothing on.
+            task_calls = TaskCallServer(calls) if calls.operations else None
             if conversation.conversation_id.kind != "rhythm" or drive_tasks:
                 prompt += "\n\n" + task_calls.prompt
                 if drive_tasks:
                     prompt += "\nThis rhythm may submit, answer, retry or note tasks for its configured owner. It cannot cancel tasks or resume cancelled work. Results are delivered to the owner."
             return CognitionRequest(
                 execution_id=event_id,
-                task_call_socket=task_calls.path,
-                task_call_operations=task_calls.operations,
-                on_process_started=task_calls.bind,
+                **(dict(task_call_socket=task_calls.path, task_call_operations=task_calls.operations,
+                        on_process_started=task_calls.bind) if task_calls else {}),
                 native_owner=str(conversation.conversation_id),
                 native_generation=lambda provider: lineage_generation + (provider != lineage_provider),
                 profile=cast(ProviderProfile, conversation.profile),
