@@ -329,9 +329,10 @@ class ConversationService:
             )
             # A run offered nothing gets no tool, not one it can call nothing on.
             task_calls = TaskCallServer(calls) if calls.operations else None
-            if conversation.conversation_id.kind != "rhythm" or drive_tasks:
+            # A rhythm drives tasks only for an owner it has (`calls.drive_tasks`).
+            if conversation.conversation_id.kind != "rhythm" or calls.drive_tasks:
                 prompt += "\n\n" + task_calls.prompt
-                if drive_tasks:
+                if calls.drive_tasks:
                     prompt += "\nThis rhythm may submit, answer, retry or note tasks for its configured owner. It cannot cancel tasks or resume cancelled work. Results are delivered to the owner."
             return CognitionRequest(
                 execution_id=event_id,

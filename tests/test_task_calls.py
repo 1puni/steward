@@ -616,8 +616,9 @@ def test_an_ownerless_rhythm_is_given_no_tool_and_told_nothing_is_sent(tmp_path)
         if request.task_call_socket:
             receipts.append(call(request.task_call_socket, operation='notify', key='k', text='Hello'))
     service = _service(tmp_path, CallingCognition(during))
+    # Configured to drive tasks, it still has no owner to drive them for.
     service.run_turn(transport='rhythm', transport_key='quiet', source_event_key='tick',
-                     operator_id='harness:rhythm', text='Run')
+                     operator_id='harness:rhythm', text='Run', drive_tasks=True)
     service.run_turn(transport='rhythm', transport_key='owned', source_event_key='tick',
                      operator_id='harness:rhythm', text='Run', notify_owner='telegram:5')
     alone, owned = seen
