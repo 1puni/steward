@@ -132,3 +132,8 @@ def test_read_only_review_carries_no_slice_or_publication_text() -> None:
         title="Change behavior", repository="app", procedure_scope="", brief="Do the thing.")
     assert "Earlier slices' findings" in writing and "## Finish this task execution" in writing
     assert 'disposition="continue"' in writing and "publication and deployment" in writing
+    # An ordinary task's findings are sent; a rhythm's finished run is recorded.
+    assert "sent when it finishes" in writing and "recorded when it" not in writing
+    nightly = prompts.build_task_prompt(
+        title="Consolidate", repository="app", procedure_scope="", brief="Do the thing.", recorded=True)
+    assert "sent when it finishes" not in nightly and "recorded when it\nfinishes, not sent" in nightly

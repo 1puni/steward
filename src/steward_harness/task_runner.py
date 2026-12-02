@@ -560,6 +560,7 @@ class TaskRunner:
                 read_only=bool(procedure and procedure.access == "read-only"),
                 understanding=None if procedure else task.revision,
                 operations=calls.operations,
+                recorded=bool(procedure and procedure.event.startswith("rhythm:")),
             ),
             cwd=execution_cwd,
             # Task cognition may work for days. A procedure run is a

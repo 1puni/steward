@@ -809,13 +809,17 @@ def test_writing_org_rhythm_lands_its_consolidation_and_tells_no_one(tmp_path):
 
 
 def test_writing_org_rhythm_notifies_through_a_call(tmp_path):
-    clone, _, state, runner, procedures, _ = writing_org_rhythm(
+    clone, _, state, runner, procedures, adapter = writing_org_rhythm(
         tmp_path, edit="Launch moved.\n", findings="Launch date changed.", notify="the launch date moved.")
     procedures.advance_rhythms(now=100)
     task = state.tasks.queued()[0]
     runner.prepare(task)
     assert publish_task(runner) == task
     assert state.tasks.get(task).quiet  # final findings remain evidence only
+    # The run is told what delivery does: its notification is queued, its findings are not.
+    prompt = adapter.requests[-1].prompt
+    assert "findings are recorded when it\nfinishes, not sent" in prompt and "sent when it finishes" not in prompt
+    assert [receipt["result_text"] for receipt in state.pending_result_receipts()] == ["the launch date moved."]
     assert tuple(map(str, state.pending_task_result_conversations())) == ("desk:steward",)
 
 
