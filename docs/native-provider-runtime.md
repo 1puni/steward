@@ -343,6 +343,44 @@ and cleanup are regression tested.
 See [Codex skills](https://learn.chatgpt.com/docs/build-skills) and
 [Claude skills](https://code.claude.com/docs/en/skills).
 
+## Tool servers
+
+A native execution's tool servers are the harness's own `steward_tasks` server
+plus the servers the instance declares for it. Nothing else loads: not the
+connectors of the logged-in provider account, not servers registered in a
+provider's seed home, not a working repository's own server configuration, not
+plugins. An unattended run is therefore never offered a tool nobody chose for it.
+
+```yaml
+tool_servers:
+  browser:
+    command: /usr/local/bin/browser-mcp
+    args: [--profile, /var/lib/steward/browser]
+    tool_timeout_seconds: 60
+    conversations: true          # operator conversations: Telegram and desk turns
+    tasks: true                  # repository tasks that run no procedure
+  broker:
+    command: /usr/local/bin/broker-mcp
+    startup_timeout_seconds: 60
+    procedures: [finance]        # rhythms and tasks running these procedures
+```
+
+Each server is a stdio command. `conversations`, `tasks` and `procedures` say who
+is offered it, and each defaults to nobody. A procedure's run receives only the
+servers that name its procedure. The two timeouts apply where the native CLI has
+the setting (Codex) and are ignored elsewhere.
+
+Claude Code and GLM launch with `--strict-mcp-config` and one `--mcp-config`
+holding exactly those servers, with account connectors switched off in the
+environment; a declared server's tools are allowed in restricted permission
+modes. Codex merges command-line overrides into its configuration, so each
+server its home or workspace configuration names is disabled by name unless it
+is declared, declared servers are passed complete, and the account's apps and
+plugins are switched off. A Codex configuration the harness cannot read fails
+the launch rather than running with unknown servers. DeepSeek loads the
+harness's server and its instance patch file only; declared servers are not yet
+passed to it.
+
 ## Native workflows and storage boundary
 
 For discovering available tools and distinguishing missing integration from
@@ -352,13 +390,9 @@ the discovery surfaces; there is no separate harness capability registry.
 
 
 The Codex App Server uses the configured native home without blanket suppression
-of native goals, skills, plugins, or agents. Configure that steward's integrations
-there. The disposable probe disables account-backed apps to exclude personal
-integrations; that fixture flag is not a product policy.
-
-With a native home, Claude/GLM do not run in safe mode and do not suppress settings
-or MCP loading. Writable turns allow the native Agent tool alongside search, file,
-and shell tools. The native sandbox and request-specific permission mode remain
+of native goals, skills or agents. With a native home, Claude/GLM do not run in
+safe mode and do not suppress settings. Writable turns allow the native Agent
+tool alongside search, file, and shell tools. The native sandbox and request-specific permission mode remain
 enforced. Read-only turns retain their limited tool grants.
 
 For writable Claude/GLM native turns, `autoMemoryDirectory` points to

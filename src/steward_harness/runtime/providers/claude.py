@@ -799,6 +799,8 @@ class ClaudeRuntime:
             environment["ANTHROPIC_BASE_URL"] = self.base_url
             environment["ANTHROPIC_AUTH_TOKEN"] = token
         environment["IS_SANDBOX"] = "1"
+        # Connectors of the logged-in account are not this steward's tools.
+        environment["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         # Only a writable request with explicit native configuration enables
         # memory; its command maps the files into that request's Git worktree.
         environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
@@ -836,6 +838,8 @@ class ClaudeRuntime:
             *([] if unrestricted else ["--allowed-tools",
                 *(_WORKSPACE_TOOLS if request.sandbox_mode == "workspace-write" else _READ_ONLY_TOOLS),
                 *(["mcp__steward_tasks__task"] if request.task_call_socket else []),
+                # Declaring a server for this run is what permits its tools.
+                *("mcp__" + server.name for server in request.tool_servers),
                 *(["Agent"] if request.sandbox_mode == "workspace-write" else [])]),
             "--model",
             request.resolved.model,
@@ -861,9 +865,15 @@ class ClaudeRuntime:
                 "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence",
                 "--no-chrome", "--permission-mode", "dontAsk", "--model", request.resolved.model,
                 *(["--effort", request.resolved.reasoning_effort] if request.resolved.reasoning_effort else [])]
-        if request.task_call_socket:
-            command.extend(("--mcp-config", json.dumps({"mcpServers": {
-                "steward_tasks": server_config(request.task_call_socket, request.task_call_operations)}})))
+        else:
+            # The run's tool servers are exactly the harness's and the ones the
+            # instance declared for it. Without this the CLI also loads what the
+            # native home, the working repository and plugins configure.
+            servers = {server.name: server.launch() for server in request.tool_servers}
+            if request.task_call_socket:
+                servers["steward_tasks"] = server_config(request.task_call_socket, request.task_call_operations)
+            command.extend(("--strict-mcp-config", "--mcp-config",
+                            json.dumps({"mcpServers": servers}, separators=(",", ":"))))
         for root in request.writable_roots:
             command.extend(("--add-dir", str(root)))
         if session_id is not None:

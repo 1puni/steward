@@ -148,7 +148,8 @@ def test_native_claude_loads_workflows_with_native_sandbox_still_enforced(tmp_pa
     )
     command = providers["claude"]._command(request, None)
     assert "--safe-mode" not in command
-    assert "--strict-mcp-config" not in command
+    # Workflows and skills still load; tool servers are declared, never discovered.
+    assert "--strict-mcp-config" in command
     assert "Agent" in command
     assert "--settings" in command
     assert "--dangerously-skip-permissions" not in command

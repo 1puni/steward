@@ -6,6 +6,8 @@ from steward_harness.runtime.task_call_mcp import codex_arguments
 
 import json
 import os
+import re
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from dataclasses import replace
@@ -31,6 +33,51 @@ from steward_harness.runtime.contracts import (
 from steward_harness.runtime.process import ProcessController, ProcessInput
 from steward_harness.runtime.native_evidence import record_mappings
 from steward_harness.runtime.native_workspace import native_workspace
+
+
+# What the logged-in account adds to a session by itself: its connectors, its
+# plugins with their skills and servers, and offers to install more.
+_ACCOUNT_FEATURES = ("apps", "plugins", "remote_plugin", "tool_suggest",
+                     "skill_mcp_dependency_install")
+
+# Codex merges `-c` overrides into its configuration tables, so no override can
+# empty `mcp_servers`: each server its files configure is switched off by name.
+_CONFIGURED_SERVERS = r'''
+import json, pathlib, sys, tomllib
+names = set()
+for path in json.load(sys.stdin):
+    try:
+        text = pathlib.Path(path).read_text()
+    except FileNotFoundError:
+        continue
+    servers = tomllib.loads(text).get('mcp_servers', {})
+    if not isinstance(servers, dict):
+        raise ValueError('mcp_servers is not a table in ' + path)
+    names.update(servers)
+print(json.dumps(sorted(names)))
+'''
+
+
+def tool_server_arguments(request: RuntimeRequest, configured: tuple[str, ...]) -> list[str]:
+    """Overrides that leave a session the harness's and the declared servers only.
+
+    `configured` names the servers Codex's own configuration files would load.
+    """
+    settings: dict[str, object] = {f"features.{name}": False for name in _ACCOUNT_FEATURES}
+    declared = {server.name for server in request.tool_servers}
+    for name in configured:
+        if name not in declared and name != "steward_tasks":
+            settings[f"mcp_servers.{name}.enabled"] = False
+    for server in request.tool_servers:
+        prefix = f"mcp_servers.{server.name}."
+        settings.update({prefix + key: value for key, value in server.launch().items()})
+        settings[prefix + "enabled"] = True
+        if server.startup_timeout_seconds is not None:
+            settings[prefix + "startup_timeout_sec"] = server.startup_timeout_seconds
+        if server.tool_timeout_seconds is not None:
+            settings[prefix + "tool_timeout_sec"] = server.tool_timeout_seconds
+    return [argument for key, value in settings.items()
+            for argument in ("-c", f"{key}={json.dumps(value)}")]
 
 
 def _declines_turn(message: str) -> bool:
@@ -122,6 +169,28 @@ class CodexAppServerRuntime:
                 session_id=thread_id,
             )
 
+    def _configured_servers(self, home: Path, request: RuntimeRequest) -> tuple[str, ...]:
+        """Names of the tool servers Codex would load from its home and this workspace."""
+        try:
+            result = self._controller.broker.run(
+                [self._controller.broker.python_executable, "-I", "-c", _CONFIGURED_SERVERS],
+                cwd=request.cwd, timeout=min(30, request.timeout_seconds or 30),
+                input_text=json.dumps([str(home / "config.toml"),
+                                       str(request.cwd / ".codex" / "config.toml")]))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeExecutionError(
+                "Codex configuration could not be read", session_id=request.provider_session_id,
+            ) from error
+        names = None if result.returncode else json.loads(result.stdout)
+        # An unreadable name cannot be switched off, so the run does not start.
+        if names is None or any(re.fullmatch(r"[A-Za-z0-9_-]+", name) is None for name in names):
+            raise RuntimeExecutionError(
+                "Codex configuration declares tool servers the harness cannot scope: "
+                + (result.stderr.strip()[-300:] or "invalid server name"),
+                session_id=request.provider_session_id,
+            )
+        return tuple(names)
+
     def execute(self, request: RuntimeRequest) -> RuntimeResult:
         if request.text_only:
             request = verify_text_request(self._controller.broker, self.executable, self.family, request)
@@ -154,7 +223,9 @@ class CodexAppServerRuntime:
                 output = self._controller.run(
                     [str(self.executable), "app-server", "--stdio", "-c",
                      "sqlite_home=" + json.dumps(str(workspace.home)),
-                     *(["--strict-config"] if request.text_only else codex_arguments(request.task_call_socket, request.task_call_operations))],
+                     *(["--strict-config"] if request.text_only else [
+                         *tool_server_arguments(request, self._configured_servers(workspace.home, request)),
+                         *codex_arguments(request.task_call_socket, request.task_call_operations)])],
                     cwd=request.cwd,
                     storage_paths=(workspace.home, request.cwd),
                     env=environment,
