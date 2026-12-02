@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -648,6 +649,25 @@ def test_bridge_names_the_failure_when_the_socket_is_unreachable():
     reply = json.loads(result.stdout)['result']
     assert reply['isError']
     assert 'No such file or directory' in reply['content'][0]['text']
+
+
+def test_no_harness_text_names_the_retired_reply_markers():
+    """Nothing parses TASK_PROPOSAL or TASK_ACTION, so nothing tells a model about them."""
+    import steward_harness
+    package = Path(steward_harness.__file__).parent
+    for source in (*package.rglob('*.py'), *package.rglob('*.md')):
+        text = source.read_text()
+        assert 'TASK_PROPOSAL' not in text and 'TASK_ACTION' not in text, source
+
+
+def test_the_bundled_reflection_skill_names_no_rhythm_of_its_own():
+    """The harness ships no rhythm; the instance's procedure names the pass."""
+    import steward_harness
+    skill = (Path(steward_harness.__file__).parent / 'skills/steward-reflection/SKILL.md').read_text()
+    for heading in ('## light', '## sleep', '## rem'):
+        assert heading not in skill
+    assert 'light, sleep or REM' not in skill
+    assert 'delivers your findings to the operator' not in skill
 
 
 def _tool_description(operations):

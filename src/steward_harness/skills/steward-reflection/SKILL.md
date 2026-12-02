@@ -1,6 +1,6 @@
 ---
 name: steward-reflection
-description: Perform a scheduled light, sleep or REM reflection in the owning steward world. Use when the controller names a rhythm and its policy.
+description: Perform a scheduled reflection in the owning steward world. Use when the controller names a rhythm and its policy.
 ---
 
 # Steward reflection
@@ -29,7 +29,10 @@ who receives your findings decides. Say what
 the episodes and any requested ownership observation established, including
 when the observation was made, rather than asserting unproven absence.
 
-## light
+The rhythm's own procedure names its pass and sets its scope. The harness ships
+no rhythm; these are the three shapes a pass usually takes.
+
+## Intake
 
 Perform cheap intake over new episodes and changes since the last completed run.
 Stage concise observations at their owning scope. For a material failure, report
@@ -38,13 +41,13 @@ small bounded follow-up when they show nothing does. If work cannot proceed,
 identify the missing evidence, repository mapping, or authority. Do not turn
 transient chatter into durable documentation.
 
-## sleep
+## Consolidation
 
 Consolidate the world: reconcile its documentation map, stale task context,
 contradictions, and operational-health observations. Preserve source ownership.
 Incident confirmation and repair remain probe-driven.
 
-## rem
+## Reconsideration
 
 Reconsider strategy, relationships, and accumulated machinery across the world.
 Record durable strategic observations, propose bounded work, and delete knowledge
@@ -53,9 +56,9 @@ or mechanisms that are demonstrably obsolete.
 ## Communication
 
 Write concise findings, including when the evidence establishes no new issue or
-leaves a question unresolved. Finish the native turn normally; no completion call or suffix is needed. The
-controller delivers your findings to the operator as you wrote them.
+leaves a question unresolved. Finish the native turn normally; no completion call
+or suffix is needed. Your execution protocol says whether the final reply is
+sent or recorded, and how a recorded run notifies its owner.
 
 To recommend follow-up work, describe the repository, concrete change and reason
-in prose. Task admission belongs to the owning conversation; this worker does
-not emit TASK_PROPOSAL or TASK_ACTION.
+in prose.

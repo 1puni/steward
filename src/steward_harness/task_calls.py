@@ -430,8 +430,7 @@ class TaskCallServer:
                 # A rhythm's results go to its owner, which its own prompt says.
                 + ("" if self._notifies else
                    " Results return to this conversation through the normal result delivery path."))
-        paragraphs.append("The tool capability expires when execution ends. Use the newly supplied tool after restart.\n"
-                          "Final TASK_PROPOSAL/TASK_ACTION lines do not execute operations.")
+        paragraphs.append("The tool capability expires when execution ends. Use the newly supplied tool after restart.")
         return "\n".join(paragraphs) + "\n"
 
 
