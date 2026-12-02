@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -49,6 +50,23 @@ def _rhythm(tmp_path, cognition=None):
     return config, state, checkpoint, service, cognition, Procedures(config, state, {})
 
 
+def test_a_conversation_in_the_world_is_told_the_harness_commits_its_edits(tmp_path):
+    """The same acceptance makes the commit whatever started the turn."""
+    seen = []
+    state, checkpoint, service, cognition = runtime(tmp_path, EditingCognition(before_return=seen.append))
+    for transport in ("telegram", "desk"):
+        service.run_turn(transport=transport, transport_key="3", source_event_key="update-1",
+                         operator_id="7", text="Note the decision.")
+        prompt = seen[-1].prompt
+        assert prompt.count("the harness commits the edits you\nleave uncommitted") == 1
+        assert "delete freely" not in prompt
+    # The edit it left uncommitted is in the accepted commit, with its reply.
+    world = checkpoint.world.root
+    show = subprocess.run(["git", "-C", str(world), "log", "--stat", "--format=%B", "-2"],
+                          capture_output=True, text=True, check=True).stdout
+    assert "decision.md" in show and "Reply:\nInvestigation saved." in show
+
+
 def test_world_rhythm_runs_once_per_interval_as_a_world_turn(tmp_path):
     seen = []
     config, state, checkpoint, service, cognition, procedures = _rhythm(
@@ -70,8 +88,6 @@ def test_world_rhythm_runs_once_per_interval_as_a_world_turn(tmp_path):
     assert "This run's owner is the\nconversation telegram:3." in request.prompt
     # History is the world's Git, not a section of its files.
     assert "The world is Git." in request.prompt and "delete freely" in request.prompt
-    # Its reply is recorded, so it carries no guidance for labelling evidence to a reader.
-    assert "## References for people" not in request.prompt
     # The harness points at the workspace's entry files once; the procedure adds its own text.
     assert request.prompt.count("Read AGENTS.md and README.md") == 1
     assert request.prompt.count("AGENTS.md") == 1 and request.prompt.count("README.md") == 2

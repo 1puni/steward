@@ -102,13 +102,19 @@ def test_a_rhythm_is_told_who_its_owner_is_or_that_it_has_none() -> None:
         assert "telegram:3" not in build_turn_prompt("hi", transport=transport, notify_owner="telegram:3")
 
 
-def test_only_a_world_rhythm_is_told_its_history_is_git() -> None:
-    rhythm = build_turn_prompt("consolidate", transport="rhythm")
-    # The run does not make the turn's commit: it leaves its edits for the harness.
-    assert "the harness commits the edits you\nleave uncommitted, together with this reply, as one commit" in rhythm
-    assert "The world is Git." in rhythm and "TASK_PROPOSAL:" not in rhythm
-    for transport in ("telegram", "desk"):
-        assert "The world is Git." not in build_turn_prompt("hi", transport=transport)
+def test_every_world_turn_is_told_once_that_the_harness_commits_its_edits() -> None:
+    for transport in ("telegram", "desk", "rhythm"):
+        world = build_turn_prompt("consolidate", transport=transport, world_checkout=True,
+                                  delivery_roots=("/srv/delivery",))
+        # The run does not make the turn's commit: it leaves its edits for the harness.
+        assert world.count("the harness commits the edits you\nleave uncommitted, "
+                           "together with this reply, as one commit") == 1
+        assert world.count("The world is Git.") == 1 and "TASK_PROPOSAL:" not in world
+        # Rewriting files in place is a rhythm's work, not a conversation's.
+        assert ("So each file should say only what is true now" in world) is (transport == "rhythm")
+        # A worldless turn writes nothing, so nothing of its is committed.
+        worldless = build_turn_prompt("hi", transport=transport)
+        assert "The world is Git." not in worldless and "say only what is true now" not in worldless
 
 
 @pytest.mark.parametrize("transport", ["telegram", "desk", "rhythm"])

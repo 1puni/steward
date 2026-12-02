@@ -155,19 +155,24 @@ def _operator_context_block(operator_context: tuple[str, ...],
     return head + "\n".join(kept)
 
 
-#: A world rhythm's edits and reply are accepted as one world commit, so the
-#: files never need to carry their own history. The harness makes that commit
-#: on top of whatever the checkout's HEAD is, so a commit the run made itself
-#: would enter the world beneath it, without the turn's trailers. Told only to "replace obsolete
-#: claims", nightly consolidation kept appending dated sections and correction
-#: notes instead, and the world grew where it should have been rewritten.
-WORLD_REWRITE = """\
+#: Every world turn's edits and reply are accepted as one world commit,
+#: whatever started the turn. The harness makes that commit on top of whatever
+#: the checkout's HEAD is, so a commit the run made itself would enter the
+#: world beneath it, without the turn's trailers.
+WORLD_COMMIT = """\
 The world is Git. When this turn is accepted, the harness commits the edits you
 leave uncommitted, together with this reply, as one commit, and every earlier
-version stays in `git log` and `git show`. So each file
-should say only what is true now: rewrite, merge, move and delete freely. Keep no
-dated sections, changelogs, "corrected on" notes or superseded claims in the files;
-say what you changed and why in your reply, which the commit keeps."""
+version stays in `git log` and `git show`."""
+
+#: What that means for a rhythm, whose work is the files: they never need to
+#: carry their own history. Told only to "replace obsolete claims", nightly
+#: consolidation kept appending dated sections and correction notes instead,
+#: and the world grew where it should have been rewritten.
+WORLD_REWRITE = """\
+So each file should say only what is true now: rewrite, merge, move and
+delete freely. Keep no dated sections, changelogs, "corrected on" notes or
+superseded claims in the files; say what you changed and why in your reply,
+which the commit keeps."""
 
 
 def build_turn_prompt(
@@ -197,7 +202,12 @@ def build_turn_prompt(
     # Opted-in task-driving runs return task results through that same owner.
     interface = []
     if transport == "rhythm":
-        interface = [notify_directive(notify_owner), WORLD_REWRITE]
+        interface = [notify_directive(notify_owner)]
+    if world_checkout:
+        interface.append(WORLD_COMMIT)
+    if transport == "rhythm":
+        if world_checkout:
+            interface.append(WORLD_REWRITE)
         if notify_owner:
             interface.append(
                 "The native steward_tasks tool can inspect that owner's tasks: operation=list, or "
