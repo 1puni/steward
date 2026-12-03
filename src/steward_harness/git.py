@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import signal
 import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -301,3 +303,27 @@ def agent_git(
             f"{redact_command_output(result.stderr)}"
         )
     return result.stdout.strip()
+
+
+def run_contained(argv, *, env, input_text=None, timeout):
+    """Run Git in its own process group, so a timeout ends everything it started.
+
+    `subprocess.run` kills only the process it launched. A fetch killed that
+    way left its `index-pack` child running: it finished writing 2.4 GB into
+    the task store after the caller had already given up, eight times in an
+    hour. Any exception, a timeout or an interrupt, kills the whole group.
+    """
+    process = subprocess.Popen(argv, env=env, text=True, umask=0o077, start_new_session=True,
+                               stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        stdout, stderr = process.communicate(input_text, timeout=timeout)
+    except BaseException:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.communicate()
+        raise
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)

@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from steward_harness.attempts import Attempt
 from steward_harness.git import (
-    hardened_git_argv, steward_accept_subject, validate_git_remote_url, validate_object_id,
+    hardened_git_argv, run_contained, steward_accept_subject, validate_git_remote_url, validate_object_id,
 )
 from steward_harness.state import (
     CheckpointDisposition, ConversationId, TaskCheckpointSummary, TaskId, TaskOriginKind,
@@ -43,29 +43,6 @@ RETAIN_TIMEOUT_SECONDS = 900
 #: No Git here runs longer than a retention, so a temporary pack untouched for
 #: this long belongs to a process that is gone.
 ABANDONED_PACK_SECONDS = 3600
-
-
-def _run(argv, *, env, input_text, timeout):
-    """Run Git in its own process group, so a timeout ends everything it started.
-
-    `subprocess.run` kills only the process it launched. A fetch killed that
-    way left its `index-pack` child running: it finished writing 2.4 GB into
-    the store after the caller had already given up, eight times in an hour.
-    """
-    process = subprocess.Popen(argv, env=env, text=True, umask=0o077, start_new_session=True,
-                               stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        stdout, stderr = process.communicate(input_text, timeout=timeout)
-    except BaseException:
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        process.communicate()
-        raise
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 class TaskRemoteUnreachable(RuntimeError):
@@ -303,7 +280,7 @@ class GitTaskStore:
                    GIT_NO_LAZY_FETCH="1")
         verb = next((a for a in args if a in ("fetch", "push")), args[0])
         try:
-            result = _run(
+            result = run_contained(
                 hardened_git_argv("-c", "core.fsync=committed", "-c", "commit.gpgsign=false", f"--git-dir={self.path}", *args),
                 env=env, input_text=input_text, timeout=timeout,
             )
@@ -806,11 +783,18 @@ class GitTaskStore:
                     partial.unlink()
             except FileNotFoundError:
                 continue
-        with self._retaining:
+        # One deadline covers the wait for another retention too: at shutdown
+        # every interrupted task retains at once, and the drain is bounded.
+        deadline = time.monotonic() + RETAIN_TIMEOUT_SECONDS
+        if not self._retaining.acquire(timeout=RETAIN_TIMEOUT_SECONDS):
+            raise TimeoutError(f"task Git fetch waited {RETAIN_TIMEOUT_SECONDS} s for another retention")
+        try:
             self.git("-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags",
                      "--no-write-fetch-head", f"--upload-pack={broker.git_service('upload-pack')}",
                      "--", str(repository.path), sha,
-                     timeout=RETAIN_TIMEOUT_SECONDS)
+                     timeout=max(1.0, deadline - time.monotonic()))
+        finally:
+            self._retaining.release()
 
     def push_to_agent(self, repository, broker, *refspecs):
         self.git("push", "--quiet", f"--receive-pack={broker.git_service('receive-pack')}",
