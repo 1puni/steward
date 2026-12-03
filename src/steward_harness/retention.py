@@ -427,3 +427,178 @@ def maintain_git(broker, agent_roots, controller_git_dirs, worlds=()) -> None:
                 raise subprocess.CalledProcessError(done.returncode, argv, done.stdout, done.stderr)
         except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             log.warning("Git maintenance deferred for %s: %s", git_dir, error)
+
+
+# uv has no size bound of its own, and test suites regrow the execution
+# identity's cache to their dependency closure within a day of a clear. The
+# hourly pass bounds it instead.
+UV_CACHE_QUIET_SECONDS = 3600
+# Passes in a row that found the cache locked before a cap that never runs
+# is said as a warning rather than noted.
+UV_CACHE_BUSY_WARN_PASSES = 3
+_uv_cache_busy: dict[str, int] = {}
+
+# Runs as the execution identity, which owns the cache. Only a directory uv
+# marked as its cache (CACHEDIR.TAG with the standard signature) is touched,
+# and only inside buckets named like `archive-v0`. The unit is one entry of a
+# bucket: an unpacked wheel under archive-v*, and whole per-index trees under
+# wheels-v*, sdists-v* or git-v*; uv treats a missing entry as a miss and
+# fetches or builds it again. An entry is first renamed to a `.retiring-`
+# sibling, so uv sees it whole or not at all, then deleted; a deletion an
+# earlier pass did not finish is finished first. Only bytes the cache alone
+# holds count: a file a venv, or a cached environment under environments-v*,
+# still hardlinks costs the disk whether or not the cache keeps it, so it
+# neither counts toward the bound nor makes its entry worth removing. uv
+# holds its cache lock shared while any uv command runs, including the child
+# of `uv run`; holding it exclusive, as `uv cache clean` does, means no
+# running uv loses an entry under it.
+_CAP_UV_CACHE = r"""
+import fcntl, json, os, re, shutil, sys, time
+cache, limit, quiet = json.load(sys.stdin)
+verdict = {'held': 0, 'linked': 0, 'removed': 0, 'freed': 0, 'failures': 0,
+           'busy': False, 'cache': True}
+if not os.path.isdir(cache) or os.path.islink(cache):
+    print(json.dumps(verdict))
+    sys.exit()
+tag = os.path.join(cache, 'CACHEDIR.TAG')
+try:
+    if os.path.islink(tag):
+        raise OSError
+    with open(tag, 'rb') as handle:
+        marked = handle.read(43) == b'Signature: 8a477f597d28d172789f06886806bc55'
+except OSError:
+    marked = False
+if not marked:
+    verdict['cache'] = False
+    print(json.dumps(verdict))
+    sys.exit()
+lock = os.open(os.path.join(cache, '.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    verdict['busy'] = True
+    print(json.dumps(verdict))
+    sys.exit()
+
+def measure(path):
+    info = os.lstat(path)
+    newest, held, linked = info.st_mtime, 0, 0
+    if os.path.isdir(path):
+        for root, directories, files in os.walk(path):
+            newest = max(newest, os.lstat(root).st_mtime)
+            for name in files:
+                info = os.lstat(os.path.join(root, name))
+                newest = max(newest, info.st_mtime)
+                if info.st_nlink == 1:
+                    held += info.st_blocks * 512
+                else:
+                    linked += info.st_blocks * 512
+    elif info.st_nlink == 1:
+        held = info.st_blocks * 512
+    else:
+        linked = info.st_blocks * 512
+    return newest, held, linked
+
+def delete(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+entries = []
+for bucket in sorted(os.listdir(cache)):
+    bucket_path = os.path.join(cache, bucket)
+    if (not re.fullmatch(r'[a-z]+(?:-[a-z]+)*-v[0-9]+', bucket)
+            or os.path.islink(bucket_path) or not os.path.isdir(bucket_path)):
+        continue
+    for name in sorted(os.listdir(bucket_path)):
+        path = os.path.join(bucket_path, name)
+        if name.startswith('.retiring-'):
+            try:
+                delete(path)
+            except OSError:
+                verdict['failures'] += 1
+            continue
+        if name.startswith('.') or os.path.islink(path):
+            continue
+        newest, held, linked = measure(path)
+        verdict['held'] += held
+        verdict['linked'] += linked
+        entries.append((newest, held, bucket_path, name))
+now = time.time()
+for newest, held, bucket_path, name in sorted(entries):
+    if verdict['held'] <= limit:
+        break
+    if newest > now - quiet or not held:
+        continue
+    retiring = os.path.join(bucket_path, '.retiring-' + name)
+    try:
+        os.rename(os.path.join(bucket_path, name), retiring)
+    except OSError:
+        verdict['failures'] += 1
+        continue
+    verdict['removed'] += 1
+    verdict['held'] -= held
+    try:
+        delete(retiring)
+    except OSError:
+        # Gone from uv's view; the next pass finishes the deletion.
+        verdict['failures'] += 1
+        continue
+    verdict['freed'] += held
+print(json.dumps(verdict))
+"""
+
+
+def _mib(size: int) -> str:
+    return f"{size / 2**20:.0f} MiB"
+
+
+def cap_uv_cache(broker, limit_bytes: int, cache_dir: Path | None = None) -> None:
+    """Keep the bytes only the uv cache holds under a bound, oldest entries first.
+
+    An entry written within the quiet window stays: it is what the last suite
+    just fetched, and what the next one most likely wants. Evicting an entry
+    costs one future download or build of it; existing environments keep
+    their linked files.
+    """
+    if cache_dir is None:
+        try:
+            located = broker.run(["uv", "cache", "dir"], cwd="/", timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            log.info("uv cache left uncapped: %s", error)
+            return
+        if located.returncode or not located.stdout.strip():
+            log.info("uv cache left uncapped: uv reported no cache directory")
+            return
+        cache_dir = Path(located.stdout.strip().splitlines()[-1])
+    checked = broker.run(
+        [broker.python_executable, "-I", "-c", _CAP_UV_CACHE], cwd="/", timeout=600,
+        input_text=json.dumps([str(cache_dir), limit_bytes, UV_CACHE_QUIET_SECONDS]))
+    if checked.returncode:
+        raise RuntimeError(f"uv cache cap failed: {checked.stderr.strip()[-300:]}")
+    try:
+        verdict = json.loads(checked.stdout)
+    except ValueError as error:
+        raise RuntimeError(f"uv cache cap gave no verdict: {error}") from error
+    if not verdict["cache"]:
+        log.warning("uv cache %s left alone: it carries no cache directory tag", cache_dir)
+        return
+    if verdict["busy"]:
+        busy = _uv_cache_busy[str(cache_dir)] = _uv_cache_busy.get(str(cache_dir), 0) + 1
+        if busy >= UV_CACHE_BUSY_WARN_PASSES:
+            log.warning("uv cache %s uncapped for %d passes in a row: a uv command held "
+                        "its lock each time", cache_dir, busy)
+        else:
+            log.info("uv cache %s left for the next pass: a uv command holds it", cache_dir)
+        return
+    _uv_cache_busy.pop(str(cache_dir), None)
+    if verdict["removed"] or verdict["failures"]:
+        log.info("capped uv cache %s: removed %d entries, freed %s, %d failed; "
+                 "%s held, %s linked from environments, %s bound",
+                 cache_dir, verdict["removed"], _mib(verdict["freed"]), verdict["failures"],
+                 _mib(verdict["held"]), _mib(verdict["linked"]), _mib(limit_bytes))
+    if verdict["held"] > limit_bytes:
+        log.warning("uv cache %s stays at %s held over its %s bound: the rest was written "
+                    "within the quiet window or could not be removed",
+                    cache_dir, _mib(verdict["held"]), _mib(limit_bytes))

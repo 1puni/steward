@@ -1573,3 +1573,18 @@ def test_the_pass_packs_the_world_under_its_lease_not_by_gc_thresholds(tmp_path,
     [(_broker, _roots, _controller, worlds)] = maintained
     # The checkpoint's root and lease: the same lease every world turn takes.
     assert worlds == [(tmp_path, None)]
+
+
+def test_the_pass_bounds_only_a_separate_execution_identitys_uv_cache(tmp_path, monkeypatch):
+    """Without a separate identity, `uv cache dir` is the operator's own cache."""
+    import steward_harness.daemon as daemon_module
+    capped = []
+    monkeypatch.setattr(daemon_module, "cap_uv_cache", lambda broker, limit: capped.append(limit))
+    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, lambda scratch: None)
+    step()
+    assert ran == ["reclaim"] and capped == []
+    execution = daemon.config.execution.model_copy(update={"user": "steward"})
+    daemon.config = daemon.config.model_copy(update={"execution": execution})
+    clock.now += 3600
+    step()
+    assert capped == [3 * 2**30]
