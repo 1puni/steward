@@ -93,6 +93,45 @@ def test_task_retention(tmp_path, boundary, caplog):
         assert "retained task workspace" in caplog.text
 
 
+@pytest.mark.parametrize("local_commit", [False, True])
+def test_a_task_cancelled_before_its_first_slice_gives_up_its_base_checkout(
+        tmp_path, local_commit, caplog):
+    """No work was retained, so only the published base can vouch for the checkout."""
+    bare, clone = _repository(tmp_path)
+    state = StateDatabase(tmp_path / "state.db")
+    task = admit_task(state, TaskSpec("app", "Result", "Create result.txt"), provider="claude")
+    transport = ControllerGitTransport(state.path, "app", str(bare), "main", allow_local=True)
+    runner = TaskRunner(
+        state=state,
+        repositories={"app": RepositoryConfig(path=str(clone), remote_url=str(bare))},
+        transports={"app": transport},
+        worktrees_root=tmp_path / "worktrees", broker=UntrustedExecutionBroker(UntrustedExecutionConfig()),
+        cognition=Cognition({"claude": EditingAdapter()}), provider_fallbacks=(), timeout_seconds=30,
+    )
+    transport.fetch()
+    path = runner.worktrees_root / str(task.task_id)
+    runner.worktrees_root.mkdir(exist_ok=True)
+    _git("worktree", "add", "-q", "-b", f"tasks/{task.task_id}", str(path), "main", cwd=clone)
+    if local_commit:
+        (path / "extra").write_text("local")
+        _commit_all(path, "local commit outside acceptance")
+        # A landing trailer naming the commit does not retain it: only
+        # ancestry of the published branch does.
+        local_head = _git("rev-parse", "HEAD", cwd=path).strip()
+        _git("commit", "--allow-empty", "-m", f"Mention work\n\nSteward-Work: {local_head}", cwd=clone)
+        _git("push", "-q", "origin", "main", cwd=clone)
+        transport.fetch()
+    state.tasks.cancel(task.task_id)
+    assert state.tasks.read(task.task_id)[1].work is None
+
+    prune_tasks(runner)
+
+    assert path.exists() == local_commit
+    assert ("HEAD is not retained in accepted task Git" in caplog.text) == local_commit
+    if not local_commit:
+        assert str(path) not in _git("worktree", "list", "--porcelain", cwd=clone)
+
+
 @pytest.mark.parametrize("boundary", [
     "old", "recent", "running", "interrupted", "interrupted_dirty", "interrupted_unaccepted",
     "interrupted_claimed", "interrupted_hidden", "absent_skipped", "assume_unchanged",

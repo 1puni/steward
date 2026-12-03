@@ -113,6 +113,14 @@ class ControllerGitTransport:
                 return sha, datetime.fromtimestamp(int(stamp), UTC)
         return None
 
+    def published_contains(self, sha: str) -> bool:
+        """Whether the observed default branch contains this exact commit.
+
+        Ancestry only: a landing trailer naming a commit does not retain it.
+        """
+        tip = self.observed_tip()
+        return bool(tip and self._contains(sha, tip[0]))
+
     def landing(self, work: str, tip: str) -> str | None:
         """The commit on ``tip`` that landed this task work, or None.
 
