@@ -789,6 +789,13 @@ class StewardDaemon:
             broker=self.broker,
             procedures=procedures,
         )
+        policy = self.config.repositories[conversation] if conversation in transports else None
+        if policy is not None and (policy.gates or policy.requires):
+            # Turns meet the same gates and reviews as the repository's tasks.
+            checkpoint.validate_revision = lambda candidate, base: reconciler.validate_revision(
+                conversation, candidate, base)
+            checkpoint.publish_revision = lambda candidate, base: reconciler.publish_revision(
+                conversation, candidate, base)
         tasks = TaskRunner(
             state=state,
             repositories={name: self.config.repositories[name] for name in transports},
