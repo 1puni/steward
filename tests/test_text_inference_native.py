@@ -76,7 +76,7 @@ def test_installed_native_sends_no_tools_and_finishes_fresh(tmp_path, monkeypatc
         def execute(i):
             return runtime.execute(RuntimeRequest(execution_id=f'dummy-{i}', resolved=resolve_model(family,'balanced'),
                 provider_session_id=None, prompt='Return {"reply":"dummy"}', cwd=tmp_path,
-                text_only=True, timeout_seconds=10 if attack else 30, token_budget=8192))
+                text_only=True, timeout_seconds=10 if attack else 30, token_budget=1200))
         if attack:
             with pytest.raises(RuntimeExecutionError):
                 execute(0)
@@ -86,9 +86,13 @@ def test_installed_native_sends_no_tools_and_finishes_fresh(tmp_path, monkeypatc
         for i in range(2):
             result = execute(i)
             assert json.loads(result.output) == {'reply':'dummy'}
+            if family == 'claude':  # the model that answered, not the one requested
+                assert result.effective_model == 'claude-sonnet-5'
             sessions.append(result.provider_session_id)
             assert not list(seed.glob('.inference-*'))
         assert sessions[0] != sessions[1]
         assert requests and all(not r.get('tools') for r in requests)
+        if family == 'claude':
+            assert all(r['max_tokens'] <= 1200 for r in requests)
     finally:
         server.shutdown(); thread.join(); server.server_close()

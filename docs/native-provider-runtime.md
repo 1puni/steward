@@ -546,3 +546,11 @@ Installed-binary dummy acceptance verifies the model-facing tool inventory
 against localhost endpoints. The LLMPsych bridge contract, kept in that private
 instance, owns its HTTP admission, identity checks, configured models, output validation,
 installation and acceptance procedure.
+
+Text-only Claude requests with a token budget also send that budget as the
+native provider's output-token cap, so the provider request is bounded as well
+as the local stream meter. Their effective model comes from assistant message
+metadata rather than the requested selection repeated at initialization, so a
+native fallback is reported as the model that answered; a missing or changing
+answer identity fails closed. Ordinary agent calls keep their existing
+model-selection behavior.

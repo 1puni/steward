@@ -112,6 +112,17 @@ def test_unsupported_version_fails_closed():
         verify_version(broker, Path('/native'), 'codex')
 
 
+def test_text_only_native_output_cap_is_sent_without_changing_agent_defaults(tmp_path):
+    runtime = ClaudeRuntime(controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())),
+                            native_home=tmp_path)
+    request = runtime_request(tmp_path, token_budget=1200)
+    command = runtime._command(request, None)
+    settings = json.loads(command[command.index('--settings') + 1])
+    assert settings['env']['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] == '1200'
+    command = runtime._command(replace(request, text_only=False), None)
+    assert 'CLAUDE_CODE_MAX_OUTPUT_TOKENS' not in json.loads(command[command.index('--settings') + 1]).get('env', {})
+
+
 def payload(**updates):
     value = {'messages': [{'role': 'user', 'content': 'hello'}], 'max_completion_tokens': 1800,
         'response_format': {'type': 'json_schema', 'json_schema': {'name': 'support', 'strict': True,
@@ -151,3 +162,35 @@ def test_text_only_rejects_tool_events_from_unexpected_threads(tmp_path):
     turn, _, _ = start(tmp_path, text_only=True)
     with pytest.raises(RuntimeExecutionError, match='Tool activity'):
         event(turn, 'item/started', thread_id='unexpected-child', item={'type':'commandExecution'})
+
+
+SESSION = '11111111-1111-4111-8111-111111111111'
+
+
+def _text_stream(tmp_path):
+    from steward_harness.runtime.providers.claude import ClaudeInputStream, _ClaudeLifecycle
+    request = replace(runtime_request(tmp_path), resolved=resolve_model('claude', 'balanced'))
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, 'claude'))
+    stream.consume(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': SESSION, 'tools': [],
+                               'model': request.resolved.model}))
+    return stream
+
+
+def answer(model=None):
+    message = {'role': 'assistant', 'content': [{'type': 'text', 'text': 'ok'}]}
+    if model is not None:
+        message['model'] = model
+    return json.dumps({'type': 'assistant', 'session_id': SESSION, 'parent_tool_use_id': None, 'message': message})
+
+
+def test_text_only_claude_attests_the_model_that_answered_not_the_one_requested(tmp_path):
+    # Initialization repeats the requested selection; a native fallback answers
+    # under another model, and only the assistant message says which.
+    stream = _text_stream(tmp_path)
+    stream.consume(answer('claude-fallback-1'))
+    stream.consume(answer('claude-fallback-1'))
+    assert stream.text_model == 'claude-fallback-1'
+    with pytest.raises(RuntimeExecutionError, match='changed actual model'):
+        stream.consume(answer('claude-other-2'))
+    with pytest.raises(RuntimeExecutionError, match='omitted'):
+        _text_stream(tmp_path).consume(answer())

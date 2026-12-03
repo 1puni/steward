@@ -359,6 +359,7 @@ class ClaudeInputStream:
         self.meter = TokenMeter(request.token_budget)
         # The message each (sub)agent is streaming: a usage delta names no message.
         self.streaming: dict[object, object] = {}
+        self.text_model: str | None = None
         self.lock = RLock()
 
     def connect(self, writer: ProcessInput) -> None:
@@ -412,6 +413,11 @@ class ClaudeInputStream:
         event = self.lifecycle.decode(line)
         if self.request.text_only:
             reject_claude_tools(event)
+            if event.get("type") == "assistant":
+                model = event.get("message", {}).get("model")
+                if not isinstance(model, str) or not model or (self.text_model is not None and model != self.text_model):
+                    raise RuntimeExecutionError("Text-only answer omitted or changed actual model")
+                self.text_model = model
             if event.get("type") == "result" and isinstance(event.get("result"), str) and len(event["result"]) > _MAX_RESPONSE_CHARS:
                 raise RuntimeExecutionError("Text-only output exceeded limit")
         with self.lock:
@@ -724,6 +730,12 @@ class ClaudeRuntime:
             )
         stream.finish()
         reply, confirmed_session_id, effective_model = lifecycle.finish()
+        if request.text_only:
+            # Init reports the requested selection; the assistant message reports
+            # the model which actually answered (including native fallback).
+            if stream.text_model is None:
+                raise RuntimeExecutionError("Text-only answer has no actual model")
+            effective_model = stream.text_model
         return RuntimeResult(
             output=reply,
             resolved=request.resolved,
@@ -804,6 +816,9 @@ class ClaudeRuntime:
         if request.text_only:
             # Explicit CLI settings suppress settings/plugin hooks while keeping OAuth.
             settings.update(disableAllHooks=True, autoMemoryEnabled=False)
+            if request.token_budget is not None:
+                # Bound the provider request as well as the local stream meter.
+                settings.setdefault("env", {})["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(request.token_budget)
             command = [str(self.executable), "--output-format", "stream-json", "--verbose",
                 "--settings", json.dumps(settings), "--setting-sources", "",
                 "--tools", "", "--disable-slash-commands", "--strict-mcp-config",
