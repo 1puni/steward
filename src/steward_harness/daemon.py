@@ -444,6 +444,10 @@ class KernelCommands:
                     history += (f"; obligation={observed['event']}, {observed['progress']}, observed_at={observed['observed_at']:.0f}, "
                                 f"due_at={observed['due_at']:.0f}, "
                                 f"overdue_seconds={observed['overdue_seconds']:.0f}")
+                elif rhythm.guard:
+                    checked = self.procedures._guard_cursor(name).get("checked_at")
+                    history += (f"; guard checked_at={checked:.0f}" if checked is not None
+                                else "; guard not yet evaluated")
                 pause = ("; automatic admission paused" if self.state.paused()
                          else "; paused" if self.state.rhythm_paused(name) else "")
                 lines.append(f"{name}: {schedule}, {rhythm.procedure}, {rhythm.input}, "

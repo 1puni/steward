@@ -363,10 +363,39 @@ class Procedures:
             # a writing rhythm's own landing moves its input repository.
             observed = ({*(activity or {}).values()} if rhythm.paths and activity is not None
                         else {candidate, *(activity or {}).values()})
+            guard, cursor = rhythm.guard, (self._guard_cursor(name) if rhythm.guard else {})
+            # The last admitted run: the guard's own record, or, for a guard
+            # added to a rhythm that already ran, its newest run's admission.
+            # Without the fallback a rhythm whose input had stopped moving
+            # would never reach `max_stale`.
+            ran_at = cursor.get("ran_at")
+            if guard and ran_at is None and runs:
+                ran_at = max(datetime.fromisoformat(task.created_at).timestamp() for task in runs)
             if observed <= captured(runs):
                 self._quiet.pop(name, None)
-                log.debug("Rhythm %s has no new input since its last run", name)
-                continue
+                # A guard's staleness cap forces a run even without new input;
+                # otherwise this interval's unconditional skip is unchanged.
+                stale = (guard and guard.max_stale is not None and ran_at is not None
+                         and now - ran_at >= guard.max_stale)
+                if not stale:
+                    if guard:
+                        self._save_guard_cursor(name, cursor, checked_at=now)
+                    log.debug("Rhythm %s has no new input since its last run", name)
+                    continue
+            elif guard and not open_runs:
+                # New input is held until it has sat quiet for `debounce` and
+                # the last run is at least `window` old. Re-evaluated each
+                # poll, so a run admits as soon as both are satisfied. A
+                # blocked run being superseded (`open_runs` not empty) skips
+                # this throttle: nothing waits on a blocked run forever.
+                seen = sorted(observed)
+                seen_at = cursor.get("seen_at", now) if cursor.get("seen") == seen else now
+                self._save_guard_cursor(name, cursor, seen=seen, seen_at=seen_at, checked_at=now)
+                cursor = {**cursor, "seen": seen, "seen_at": seen_at}
+                due = (now - seen_at >= guard.debounce
+                       and (ran_at is None or now - ran_at >= guard.window))
+                if not due:
+                    continue
             if not periodic:
                 known, since = self._quiet.get(name, (set(), observed_now))
                 since = observed_now if observed - known else since
@@ -382,10 +411,36 @@ class Procedures:
             try:
                 self.request(rhythm.procedure, repository, candidate, base, event=event,
                              owner=rhythm.owner, activity=activity, workdir=rhythm.workdir)
+                if guard:
+                    self._save_guard_cursor(name, cursor, ran_at=now, checked_at=now)
             except (OSError, ValueError) as error:
                 # A refused admission consumes no input; keep other rhythms and
                 # operator ingress alive while the operator repairs its policy.
                 log.error("Rhythm %s admission failed: %s", name, error)
+
+    def _guard_cursor(self, name):
+        """The receipt a guarded interval rhythm's debounce and window read."""
+        return self.state.result_receipt(f"rhythm-cursor:{name}")
+
+    def _save_guard_cursor(self, name, cursor, **updates):
+        """Record the guard's cursor: no task, no delivery, just a timestamped receipt.
+
+        Bumping `checked_at` when the guard is evaluated, admitted or not,
+        keeps a guarded rhythm from reading as never-started to anything
+        watching its receipts. A bump alone is written once per interval:
+        rewriting the receipt on every poll would say nothing more.
+        """
+        receipt = {
+            "source_key": f"rhythm-cursor:{name}", "owner": None, "task_id": None, "done": True,
+            "noop": True, "seen": cursor.get("seen"), "seen_at": cursor.get("seen_at"),
+            "ran_at": cursor.get("ran_at"), "checked_at": cursor.get("checked_at"), **updates,
+        }
+        if (cursor.get("checked_at") is not None
+                and all(cursor.get(key) == value for key, value in receipt.items() if key != "checked_at")
+                and interval(self.config.rhythms, name, cursor["checked_at"])
+                == interval(self.config.rhythms, name, receipt["checked_at"])):
+            return
+        self.state.save_result_receipt(receipt)
 
     def world_rhythm_observations(self, *, now=None, writer_active=None):
         """Fresh admission facts; no persisted cursor besides turns and receipts."""

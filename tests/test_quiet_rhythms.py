@@ -7,7 +7,7 @@ import subprocess
 import pytest
 from pydantic import ValidationError
 
-from steward_harness.config.schema import ProcedureRhythmConfig
+from steward_harness.config.schema import ChangeGuard, ProcedureRhythmConfig
 from steward_harness.git_transport import ControllerGitTransport
 from steward_harness.procedures import Procedures
 from steward_harness.state import StateDatabase, TaskSpec
@@ -604,6 +604,131 @@ def test_a_running_or_waiting_rhythm_run_still_prevents_overlap(tmp_path):
     queued = state.tasks.queued()[0]
     procedures.advance_rhythms(now=200)
     assert [str(t.task_id) for t in state.tasks.all()] == [str(queued)]
+
+
+def test_guard_requires_an_interval_task_rhythm():
+    with pytest.raises(ValidationError):
+        ProcedureRhythmConfig(owner=None, schedule={"quiet": 300}, procedure="p",
+                              input="repositories/app/main", guard=ChangeGuard())
+    with pytest.raises(ValidationError):
+        ProcedureRhythmConfig(owner=None, schedule=100, procedure="p",
+                              input="world", guard=ChangeGuard())
+
+
+def test_guarded_rhythm_skips_unchanged_input_without_a_provider_call(tmp_path):
+    _, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
+    config.rhythms = {"hourly": ProcedureRhythmConfig(owner=None, schedule=100,
+        procedure="security-one", input="repositories/app/main", guard=ChangeGuard())}
+    procedures.advance_rhythms(now=100)
+    task = state.tasks.queued()[0]
+    assert state.tasks.read(task)[1].procedure.event == "rhythm:hourly:1"
+    runner.prepare(task)
+    for now in (200, 300, 400):
+        procedures.advance_rhythms(now=now)
+    assert len(state.tasks.all()) == len(adapter.requests) == 1
+    # No admitted run, yet the guard's own receipt proves it was evaluated:
+    # nothing watching rhythm-cursor:hourly reads this rhythm as never-started.
+    cursor = procedures._guard_cursor("hourly")
+    assert cursor["ran_at"] == 100 and cursor["checked_at"] == 400
+    receipt = state.result_receipt("rhythm-cursor:hourly")
+    assert receipt["noop"] and receipt["done"] and receipt["task_id"] is None
+    assert receipt not in state.pending_result_receipts()
+    # Another poll in the same interval does not rewrite the receipt.
+    procedures.advance_rhythms(now=450)
+    assert procedures._guard_cursor("hourly")["checked_at"] == 400
+    # A restarted controller reads the same cursor rather than losing it.
+    restarted = Procedures(config, StateDatabase(state.path), runner.transports)
+    restarted.advance_rhythms(now=500)
+    assert restarted._guard_cursor("hourly")["ran_at"] == 100
+    assert len(state.tasks.all()) == 1
+
+
+def test_guarded_rhythm_admits_changed_input_once_debounce_and_window_pass(tmp_path):
+    clone, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
+    config.rhythms = {"hourly": ProcedureRhythmConfig(owner=None, schedule=100,
+        procedure="security-one", input="repositories/app/main",
+        guard=ChangeGuard(debounce=10, window=300))}
+    # Even a first-ever observation debounces: it is new input, not yet quiet.
+    procedures.advance_rhythms(now=100)
+    assert state.tasks.all() == []
+    procedures.advance_rhythms(now=110)  # same interval, quiet for 10s now
+    first = state.tasks.queued()[0]
+    assert state.tasks.read(first)[1].procedure.event == "rhythm:hourly:1"
+    runner.prepare(first)
+    sha = commit(clone, "changed.txt")
+    refresh(runner)
+    procedures.advance_rhythms(now=200)  # new input just arrived: not quiet yet
+    assert len(state.tasks.all()) == 1
+    procedures.advance_rhythms(now=215)  # quiet 15s (>=10s), but window 105s (<300s)
+    assert len(state.tasks.all()) == 1
+    procedures.advance_rhythms(now=410)  # quiet 210s and window 300s: both satisfied
+    second = [t.task_id for t in state.tasks.all() if t.task_id != first][0]
+    assert state.tasks.read(second)[1].procedure.event == "rhythm:hourly:4"
+    assert state.tasks.read(second)[1].procedure.candidate == sha
+    runner.prepare(second)
+    assert len(adapter.requests) == 2
+
+
+def test_guard_max_stale_runs_a_long_unchanged_rhythm(tmp_path):
+    _, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
+    config.rhythms = {"hourly": ProcedureRhythmConfig(owner=None, schedule=100,
+        procedure="security-one", input="repositories/app/main",
+        guard=ChangeGuard(max_stale=500))}
+    procedures.advance_rhythms(now=100)
+    first = state.tasks.queued()[0]
+    runner.prepare(first)
+    for now in (200, 300, 400, 500):
+        procedures.advance_rhythms(now=now)
+    assert len(state.tasks.all()) == 1  # unchanged, still under the staleness cap
+    procedures.advance_rhythms(now=600)  # last run is exactly 500s old
+    assert len(state.tasks.all()) == 2
+    second = [t.task_id for t in state.tasks.all() if t.task_id != first][0]
+    assert state.tasks.read(second)[1].procedure.event == "rhythm:hourly:6"
+    # The guaranteed run still captures the same unchanged candidate.
+    assert state.tasks.read(second)[1].procedure.candidate == state.tasks.read(first)[1].procedure.candidate
+    runner.prepare(second)
+    assert len(adapter.requests) == 2
+    assert procedures._guard_cursor("hourly")["ran_at"] == 600
+
+
+def test_a_guard_added_after_a_run_counts_staleness_from_that_run(tmp_path):
+    import time
+    _, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
+    unguarded = ProcedureRhythmConfig(owner=None, schedule=100,
+        procedure="security-one", input="repositories/app/main")
+    config.rhythms = {"hourly": unguarded}
+    start = time.time()
+    procedures.advance_rhythms(now=start)
+    first = state.tasks.queued()[0]
+    runner.prepare(first)
+    # The guard arrives once the input has stopped moving: it has no cursor
+    # of its own, so the existing run is the last admitted one.
+    config.rhythms = {"hourly": unguarded.model_copy(update={"guard": ChangeGuard(max_stale=500)})}
+    procedures.advance_rhythms(now=start + 100)
+    assert len(state.tasks.all()) == 1
+    procedures.advance_rhythms(now=start + 600)
+    assert len(state.tasks.all()) == 2
+
+
+def test_guarded_blocked_rhythm_run_is_still_superseded(tmp_path):
+    _, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
+    config.rhythms = {"hourly": ProcedureRhythmConfig(owner=None, schedule=100,
+        procedure="security-one", input="repositories/app/main",
+        guard=ChangeGuard(window=10**9))}
+    procedures.advance_rhythms(now=100)
+    blocked = state.tasks.queued()[0]
+    state.tasks.hold(blocked, "blocked", "No provider can satisfy this turn")
+    # The configured window would hold back any ordinary admission for
+    # 10**9 seconds; it must not hold back superseding a blocked run.
+    procedures.advance_rhythms(now=150)  # same interval: no re-fire either way
+    assert [t.status.value for t in state.tasks.all()] == ["blocked"]
+    procedures.advance_rhythms(now=200)
+    assert state.tasks.get(blocked).status.value == "cancelled"
+    assert state.tasks.get(blocked).reason == "superseded by rhythm:hourly:2"
+    fresh = state.tasks.queued()[0]
+    assert fresh != blocked
+    assert state.tasks.read(fresh)[1].procedure.event == "rhythm:hourly:2"
+    assert adapter.requests == []  # neither run was ever prepared
 
 
 def test_org_rhythm_paths_decide_whether_its_input_ref_wakes_it(tmp_path):
