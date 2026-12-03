@@ -270,14 +270,17 @@ class RepositoryConfig(BaseModel):
 
 
 class ConversationConfig(BaseModel):
-    """Which configured repository operator conversations write.
+    """Which configured repository each operator conversation writes.
 
-    Trusted configuration: a model call cannot choose another destination.
+    Trusted configuration: a model call cannot choose another destination,
+    and topic words do not switch it. `bindings` names conversations, such as
+    `telegram:7` or `desk:company`, that write another repository instead.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     repository: str
+    bindings: dict[str, str] = Field(default_factory=dict)
 
 
 class TelegramAdapterCommandConfig(BaseModel):
@@ -879,8 +882,13 @@ class StewardConfig(BaseModel):
             for procedure in server.procedures:
                 if procedure not in self.procedures:
                     raise ValueError(f"tool server {name} names an unknown procedure {procedure!r}")
-        if self.conversations is not None and self.conversations.repository not in self.repositories:
-            raise ValueError(f"conversations name unknown repository {self.conversations.repository!r}")
+        if self.conversations is not None:
+            for name in (self.conversations.repository, *self.conversations.bindings.values()):
+                if name not in self.repositories:
+                    raise ValueError(f"conversations name unknown repository {name!r}")
+            for owner in self.conversations.bindings:
+                if not re.fullmatch(r"(?:telegram|desk):[^\s:]+", owner):
+                    raise ValueError(f"invalid conversation binding {owner!r}")
         if (self.desk and self.desk.provider is not None
                 and self.desk.provider not in self.provider.family_order):
             raise ValueError("desk provider must be in provider.family_order")
@@ -928,8 +936,6 @@ class StewardConfig(BaseModel):
                 # repository through the same checkpoint as a conversation,
                 # so it needs that checkpoint and needs to write.
                 _, repository, branch = rhythm.input.split("/", 2)
-                if self.conversations is None or repository != self.conversations.repository:
-                    raise ValueError("world rhythm requires a configured world")
                 if branch != self.repositories[repository].default_branch:
                     raise ValueError("world rhythm input must be its repository's default branch")
                 if self.procedures[rhythm.procedure].access != "workspace-write":
@@ -1043,7 +1049,19 @@ class StewardConfig(BaseModel):
     @property
     def conversation_repositories(self) -> set[str]:
         """Repositories that conversation turns write through a checkpoint."""
-        return {self.conversations.repository} if self.conversations else set()
+        bound = ({self.conversations.repository, *self.conversations.bindings.values()}
+                 if self.conversations else set())
+        return bound | {rhythm.input.split("/", 2)[1] for rhythm in self.rhythms.values()
+                        if rhythm.mode == "conversation"}
+
+    def conversation_repository(self, owner: str) -> str | None:
+        """The repository a conversation owner writes, or None for a read-only turn."""
+        kind, _, name = owner.partition(":")
+        if kind == "rhythm" and (rhythm := self.rhythms.get(name)) and rhythm.mode == "conversation":
+            return rhythm.input.split("/", 2)[1]
+        if self.conversations is None:
+            return None
+        return self.conversations.bindings.get(owner, self.conversations.repository)
 
     @property
     def task_repositories(self) -> set[str]:

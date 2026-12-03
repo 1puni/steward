@@ -234,7 +234,7 @@ def _home_key(provider: str, generation: int) -> str:
     return hashlib.sha256(json.dumps([provider, generation]).encode()).hexdigest()[:16]
 
 
-def retire_native_homes(state, broker, native_homes, world_root, repositories,
+def retire_native_homes(state, broker, native_homes, world_roots, repositories,
                         *, quiet_seconds: int = 3600) -> None:
     """Remove provider homes whose records Git already holds and no run needs.
 
@@ -243,7 +243,13 @@ def retire_native_homes(state, broker, native_homes, world_root, repositories,
     world head (or the task's tip) byte for byte, nothing in it may have
     changed for an hour, and its owner may have no running turn. Its private
     provider state (databases, caches) goes with it. Unknown owners stay.
+
+    `world_roots` are the conversation repositories' checkouts (one path, or
+    several). A conversation's home is checked against the one its latest
+    accepted turn was written in.
     """
+    roots = ([str(world_roots)] if isinstance(world_roots, (str, Path))
+             else [str(root) for root in world_roots or ()])
     homes = {family: Path(path) for family, path in native_homes.items()}
     with state.connect() as connection:
         lineages = {row[0]: (row[1], row[2]) for row in connection.execute(
@@ -252,7 +258,7 @@ def retire_native_homes(state, broker, native_homes, world_root, repositories,
             "SELECT DISTINCT conversation_id FROM turns WHERE state='running'")}
     owners = {hashlib.sha256(owner.encode()).hexdigest()[:32]: owner for owner in lineages}
     tasks = {str(task.session_id): task for task in state.tasks.all()}
-    world_head = agent_git(broker, "rev-parse", "HEAD", cwd=world_root, timeout=60) if world_root else None
+    heads = {root: agent_git(broker, "rev-parse", "HEAD", cwd=root, timeout=60) for root in roots}
     for family, root in homes.items():
         if not broker.path_exists(root):
             continue
@@ -274,13 +280,16 @@ def retire_native_homes(state, broker, native_homes, world_root, repositories,
                     target = (Path(repository), task.tip) if repository else None
                 else:
                     finished = False
-                    target = (Path(world_root), world_head) if world_head else None
+                    root = state.last_world_root(ConversationId(owner)) if len(roots) > 1 else next(iter(roots), None)
+                    target = (Path(root), heads[root]) if root in heads else None
                 if (key in current and not finished) or target is None:
                     continue
             elif name.startswith(".steward-launch-"):
-                if not world_head:
+                # A launch home names no owner, so only a single world can vouch for it.
+                if len(heads) != 1:
                     continue
-                target = (Path(world_root), world_head)
+                root, head = next(iter(heads.items()))
+                target = (Path(root), head)
             else:
                 continue
             _retire(broker, family, home, target, quiet_seconds)
