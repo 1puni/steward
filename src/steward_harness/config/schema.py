@@ -639,11 +639,29 @@ class QuietSchedule(BaseModel):
     quiet: int = Field(gt=0, description="Seconds the rhythm's new input must stay unchanged")
 
 
+class ChangeGuard(BaseModel):
+    """Debounce an interval rhythm's admission once its input has changed.
+
+    An interval task rhythm already admits only input none of its finished
+    runs has seen. `guard` adds a minimum quiet period and run spacing on top
+    of that, with a staleness cap so a long-quiet rhythm still runs
+    occasionally. Absent, an interval rhythm's admission is unchanged.
+    """
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    debounce: int = Field(default=0, ge=0,
+        description="Seconds new input must stay unchanged before it may run")
+    window: int = Field(default=0, ge=0,
+        description="Minimum seconds between two admitted runs")
+    max_stale: int | None = Field(default=None, gt=0,
+        description="Run even without new input once the last run is this old")
+
+
 class ProcedureRhythmConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     # Exactly one of `schedule` or `after`: a world rhythm may run in each
     # interval of another world rhythm, once that rhythm's run has completed.
     schedule: Annotated[int, Field(gt=0)] | QuietSchedule | None = None
+    guard: ChangeGuard | None = None
     after: str | None = None
     # Where an interval starts, in seconds past the epoch's interval boundary.
     offset: int = Field(default=0, ge=0)
@@ -682,6 +700,8 @@ class ProcedureRhythmConfig(BaseModel):
             raise ValueError("rhythm requires exactly one of schedule or after")
         if self.offset and not (isinstance(self.schedule, int) and self.offset < self.schedule):
             raise ValueError("rhythm offset requires an interval schedule longer than it")
+        if self.guard is not None and not (isinstance(self.schedule, int) and self.input != "world"):
+            raise ValueError("rhythm guard applies only to an interval task rhythm")
         for path in self.paths:
             parts = PurePosixPath(path).parts
             if not path.strip() or path.startswith("/") or ".." in parts or ".git" in parts:

@@ -105,6 +105,63 @@ counts (including no recorded run) and admission pause state. `/rhythm pause
 flight finishes and skipped buckets are not caught up. Edit schedules in
 controller configuration; there is no second persisted override.
 
+### Change guard
+
+An interval rhythm already admits at most once per bucket, and only on new
+input; it still fires every bucket that holds new input, however small. An
+optional `guard` adds debounce and spacing on top of that admission check for
+a repository or organisation rhythm (an integer `schedule`, not `input: world`):
+
+```yaml
+rhythms:
+  launch-reflection:
+    workdir: /srv/organisation
+    schedule: 10800
+    procedure: launch-reflection
+    input: repositories/company/main
+    paths: [repositories/landing/main, repositories/app/main]
+    owner: telegram:3
+    guard: {debounce: 900, window: 10800, max_stale: 86400}
+  daily-review:
+    schedule: 86400
+    procedure: daily-review
+    input: repositories/app/main
+    owner: telegram:2
+    guard: {max_stale: 86400}
+```
+
+Absent, nothing changes: a bucket with new input admits immediately, exactly
+as above. With `guard` set:
+
+- **`debounce`**: new input must sit unchanged for this many seconds before it
+  may admit. A bucket where it has not yet quieted is skipped and retried on
+  the next poll in the same bucket; a bucket that ends before it quiets is not
+  revisited.
+- **`window`**: at least this many seconds must have passed since the rhythm's
+  last admitted run (not its last completion) before another one admits.
+- **`max_stale`**: once the last admitted run is this old, the rhythm admits
+  even without new input, ignoring `debounce` and `window`. Configure this on
+  daily rhythms to keep their guaranteed daily run once their input stops
+  moving.
+- A bucket with **no new input** is unaffected by `debounce` or `window`: it
+  is skipped exactly as the unconditional admission check already skips it,
+  unless `max_stale` forces the run anyway.
+- **Superseding a blocked run never waits on the guard.** A blocked run's
+  input is never captured, so the next bucket always finds it new; `debounce`
+  and `window` apply only when there is no blocked run of this rhythm to
+  supersede, so nothing waits on a blocked run forever.
+- The guard spends no provider call and sends no notification when it skips.
+  It records its evaluation in a `rhythm-cursor:<name>` controller receipt
+  (last admitted run, last observed change, and when it was last checked, at
+  most once per interval unless something else changed), so a guarded rhythm
+  with nothing to do still reads as evaluated, not never-started, in `/rhythm
+  list` and to anything else reading its receipts. This is bookkeeping only:
+  no second scheduler and no approval step, and the admitted run itself is
+  exactly the run an unguarded rhythm would admit.
+- A quiet schedule (`schedule: {quiet: ...}`) and a world rhythm
+  (`input: world`) already debounce their own way — a quiet period, or
+  `paths`/`sources`/`watch` — and refuse a configured `guard`.
+
 For Light-style reflection, use `schedule: {quiet: 300}`: the rhythm waits until
 its new input has stopped moving for five minutes, then admits one run over
 exactly that input. No new input means no run, including after restart; a
