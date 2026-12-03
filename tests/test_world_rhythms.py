@@ -504,6 +504,10 @@ def _night(root, world_root, rhythms, **procedure):
     config = _config(root, world_root).model_dump()
     config["procedures"]["sleep"] |= procedure
     config["rhythms"] = rhythms
+    if any(rhythm.get("repair") for rhythm in rhythms.values()):
+        # The repository that owns the rhythms' mechanism, where repairs land.
+        config["repositories"] = {"app": {"path": str(root / "app"),
+                                          "remote_url": "https://example.com/app.git"}}
     return StewardConfig.model_validate(config)
 
 
@@ -1445,12 +1449,12 @@ def test_source_arriving_during_capture_remains_unseen_after_acceptance(tmp_path
     assert list(procedures.due_world_rhythms(now=NOW + 2 * DAY)) == []
 
 
-def _watched(tmp_path, cognition=None, *, body):
+def _watched(tmp_path, cognition=None, *, body, repair=None):
     """A rhythm woken only by its watch: a script that counts its own calls."""
     watch = tmp_path / "watch.sh"
     watch.write_text(f"#!/bin/sh\necho . >> {tmp_path}/watch.calls\n{body}\n")
     watch.chmod(0o755)
-    rhythms = {"inbox": CHAIN["sleep"] | {"schedule": 300, "watch": str(watch)}}
+    rhythms = {"inbox": CHAIN["sleep"] | {"schedule": 300, "watch": str(watch), "repair": repair}}
     config, state, checkpoint, service, cognition, procedures = _chain(tmp_path, cognition, rhythms=rhythms)
     alerts = []
     procedures.alert = lambda key, text: alerts.append(key)
@@ -1514,6 +1518,37 @@ def test_world_changes_also_wake_a_watched_rhythm_without_asking_the_watch(tmp_p
     assert list(procedures.due_world_rhythms(now=NOW + 300)) == [("x", f"rhythm:x:{index + 1}")]
 
 
+def test_lasting_watch_failure_admits_one_repair_without_running_the_rhythm(tmp_path):
+    procedures, service, cognition, alerts, calls = _watched(tmp_path, body="exit 2", repair="app")
+    for interval in range(6):
+        assert list(procedures.due_world_rhythms(now=NOW + interval * 300)) == []
+    [repair] = procedures.state.tasks.all()
+    assert repair.repository == "app" and "watch-inbox" in repair.title
+    assert "Watch" in repair.brief
+    assert cognition.calls == 0 and calls() == 6
+    # The incident is said instead of the transport-only watch alert.
+    assert [key.split(":")[:2] for key in alerts] == [["incident", "watch-inbox"]]
+    # A readable quiet watch resolves its own incident, not a held world turn.
+    procedures._observe_rhythm_health("inbox", False, "provider held")
+    (tmp_path / "watch.sh").write_text("#!/bin/sh\nexit 1\n")
+    assert list(procedures.due_world_rhythms(now=NOW + 1800)) == []
+    assert procedures.state.get_incident("watch-inbox").status.value == "healthy"
+    assert procedures.state.get_incident("rhythm-inbox").status.value == "failing"
+    assert procedures.state.tasks.get(repair.task_id).status.value == "cancelled"
+    # Each transition is its own notice: the recovery is not the opening said twice.
+    assert [key.split(":")[:2] for key in alerts] == [["incident", "watch-inbox"]] * 2
+    assert len(set(alerts)) == 2
+
+
+def test_transient_watch_failure_recovers_without_repair_or_alert(tmp_path):
+    procedures, service, cognition, alerts, calls = _watched(tmp_path, body="exit 2", repair="app")
+    assert list(procedures.due_world_rhythms(now=NOW)) == []
+    (tmp_path / "watch.sh").write_text("#!/bin/sh\nexit 1\n")
+    assert list(procedures.due_world_rhythms(now=NOW + 300)) == []
+    assert procedures.state.get_incident("watch-inbox").status.value == "healthy"
+    assert procedures.state.tasks.all() == [] and alerts == [] and cognition.calls == 0
+
+
 @pytest.mark.parametrize("rhythm,error", [
     ({"input": "repositories/app/main", "watch": "/bin/true"}, "watch applies only to world"),
     ({"input": "world", "watch": "watch.sh"}, "bounded absolute path"),
@@ -1522,6 +1557,95 @@ def test_configuration_refuses_a_misplaced_watch(rhythm, error):
     from steward_harness.config.schema import ProcedureRhythmConfig
     with pytest.raises(ValueError, match=error):
         ProcedureRhythmConfig(schedule=300, procedure="sleep", owner=None, **rhythm)
+
+
+def test_configuration_refuses_a_repair_owner_it_cannot_route(tmp_path):
+    config = _night(tmp_path, tmp_path / "world", {"sleep": CHAIN["sleep"] | {"repair": "app"}}).model_dump()
+    with pytest.raises(ValueError, match="rhythm repair names a configured repository"):
+        StewardConfig.model_validate(config | {"rhythms": {"sleep": CHAIN["sleep"] | {"repair": "missing"}}})
+    config["procedures"]["review"] = config["procedures"]["sleep"] | {"access": "read-only"}
+    review = {"schedule": DAY, "procedure": "review", "input": "repositories/app/main",
+              "owner": None, "repair": "app"}
+    with pytest.raises(ValueError, match="rhythm repair names a configured repository"):
+        StewardConfig.model_validate(config | {"rhythms": {"review": review}})
+
+
+def _repaired(tmp_path, cognition):
+    state, checkpoint, service, cognition = runtime(tmp_path, cognition)
+    config = _night(tmp_path, checkpoint.world.root, {"sleep": CHAIN["sleep"] | {"repair": "app"}})
+    alerts = []
+    procedures = Procedures(config, state, {}, world=checkpoint.world,
+                            alert=lambda key, text: alerts.append((key, text)))
+    return state, service, cognition, procedures, alerts
+
+
+class AtCapacityOnce(EditingCognition):
+    def run(self, request, *, execution_id=None):
+        if self.calls == 0:
+            self.calls += 1
+            request()
+            raise RuntimeExecutionError("Selected model is at capacity. Please try a different model.")
+        return super().run(request, execution_id=execution_id)
+
+
+def test_a_transient_hold_continues_by_itself_and_touches_nothing(tmp_path):
+    # A provider at capacity mid-turn ran native work, so it is not retried
+    # as unreached; with a repair owner it still continues by itself.
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, AtCapacityOnce())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "held"
+    procedures.continue_held_world_rhythms(now=time.time())  # Too soon: no continuation yet.
+    assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "held"
+    procedures.continue_held_world_rhythms(now=time.time() + 3600)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.result_receipt("rhythm:sleep:20")
+    assert alerts == [] and state.tasks.all() == []
+    assert state.get_incident("rhythm-sleep").status.value == "healthy"
+
+
+def test_a_lasting_hold_admits_one_bounded_repair_and_then_tells_the_operator(tmp_path):
+    class Failing(EditingCognition):
+        def run(self, request, *, execution_id=None):
+            self.calls += 1
+            request()
+            raise RuntimeExecutionError("provider adapter no longer understands the stream")
+
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, Failing())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    for _ in range(5):
+        procedures.continue_held_world_rhythms(now=time.time() + 3600)
+        procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert cognition.calls == 4  # The original attempt and three continuations, no more.
+    [repair] = state.tasks.all()
+    assert repair.repository == "app" and "rhythm-sleep" in repair.title
+    assert "change nothing" in repair.brief
+    opened, held = (key for key, _ in alerts)
+    assert opened.startswith("incident:rhythm-sleep:") and held == "held:rhythm:sleep:20"
+
+
+def test_the_daemon_pass_wakes_the_world_worker_for_a_held_obligation_alone(tmp_path):
+    # A held interval is never eligible, so the worker used to sleep beside it.
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, AtCapacityOnce())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    daemon = StewardDaemon(procedures.config, tmp_path / "steward.yaml")
+    daemon._procedures = procedures
+    queued = []
+    kernel = SimpleNamespace(
+        dispatch=SimpleNamespace(submit=lambda attempt, work: queued.append((attempt, work)),
+                                 reap=lambda: None),
+        owners=lambda: (), tasks=SimpleNamespace(flush_inputs=lambda: None),
+    )
+    step = daemon._pass(state, service, kernel, SimpleNamespace(), None)
+    step()
+    assert "rhythm:world" not in [attempt.owner for attempt, _ in queued]  # Backing off.
+    procedures._HELD_CONTINUATION_BACKOFF = 0
+    for _ in range(3):
+        queued.clear()
+        step()
+        for attempt, work in queued:
+            if attempt.owner == "rhythm:world":
+                work()
+    assert state.result_receipt("rhythm:sleep:20") and alerts == []
 
 
 def _stall_config(tmp_path, **x_posting):

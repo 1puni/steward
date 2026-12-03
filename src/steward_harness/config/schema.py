@@ -680,6 +680,11 @@ class ProcedureRhythmConfig(BaseModel):
     # An executable the agent runs in the accepted world, once per interval
     # the rhythm has not yet run: exit 0 is an event, 1 is none. Also OR.
     watch: str | None = None
+    # The repository that owns this world rhythm's mechanism. A held run or a
+    # failing watch is then a failed health observation: a hold continues by
+    # itself, and only one that outlasts its transient rechecks admits a
+    # bounded repair task there, under the instance's incident policy.
+    repair: str | None = None
 
     @model_validator(mode="after")
     def validates_workdir(self):
@@ -771,6 +776,9 @@ class StewardConfig(BaseModel):
         for rhythm in self.rhythms.values():
             if rhythm.procedure not in self.procedures:
                 raise ValueError("rhythm names an unknown procedure")
+            if rhythm.repair is not None and (rhythm.input != "world"
+                                              or rhythm.repair not in self.repositories):
+                raise ValueError("rhythm repair names a configured repository for a world rhythm")
             if rhythm.input == "world":
                 if rhythm.workdir is not None:
                     raise ValueError("a world rhythm takes no organisation workdir")

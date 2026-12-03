@@ -164,13 +164,19 @@ def test_operator_may_reject_escalation_without_granting_execution(
     assert state.tasks.queued() == ()
 
 
+@pytest.mark.parametrize("waiting", [False, True])
 def test_probe_recovery_closes_cycle_and_later_failure_gets_new_identity(
-    tmp_path: Path,
+    tmp_path: Path, waiting: bool,
 ) -> None:
     state = StateDatabase(tmp_path / "state.db")
     _observe(state)
     first = state.get_incident("orders")
     assert first is not None and first.repair_task_id is not None
+
+    if waiting:
+        # A repair asking a question about a cause that has since cleared.
+        close_task_slice(state, first.repair_task_id, CheckpointDisposition.ASK, detail="Inspect the probe?")
+        assert state.tasks.get(first.repair_task_id).status is TaskStatus.WAITING
 
     recovered = _observe(state, healthy=True)
 
