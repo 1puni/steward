@@ -167,17 +167,17 @@ def test_text_only_rejects_tool_events_from_unexpected_threads(tmp_path):
 SESSION = '11111111-1111-4111-8111-111111111111'
 
 
-def _text_stream(tmp_path):
+def _text_stream(tmp_path, family='claude'):
     from steward_harness.runtime.providers.claude import ClaudeInputStream, _ClaudeLifecycle
-    request = replace(runtime_request(tmp_path), resolved=resolve_model('claude', 'balanced'))
-    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, 'claude'))
+    request = replace(runtime_request(tmp_path), resolved=resolve_model(family, 'balanced'))
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, family))
     stream.consume(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': SESSION, 'tools': [],
                                'model': request.resolved.model}))
     return stream
 
 
-def answer(model=None):
-    message = {'role': 'assistant', 'content': [{'type': 'text', 'text': 'ok'}]}
+def answer(model=None, message=None):
+    message = message if message is not None else {'role': 'assistant', 'content': [{'type': 'text', 'text': 'ok'}]}
     if model is not None:
         message['model'] = model
     return json.dumps({'type': 'assistant', 'session_id': SESSION, 'parent_tool_use_id': None, 'message': message})
@@ -194,3 +194,37 @@ def test_text_only_claude_attests_the_model_that_answered_not_the_one_requested(
         stream.consume(answer('claude-other-2'))
     with pytest.raises(RuntimeExecutionError, match='omitted'):
         _text_stream(tmp_path).consume(answer())
+
+
+def test_claude_code_notices_are_not_the_answering_model(tmp_path):
+    # Claude Code writes its own notices, such as reaching the output-token
+    # maximum the native cap sets, as assistant messages from <synthetic>.
+    stream = _text_stream(tmp_path)
+    stream.consume(answer('claude-sonnet-5'))
+    stream.consume(answer('<synthetic>'))
+    assert stream.answered_model() == 'claude-sonnet-5'
+    alone = _text_stream(tmp_path)
+    alone.consume(answer('<synthetic>'))
+    with pytest.raises(RuntimeExecutionError, match='output-token limit'):
+        alone.answered_model()
+    with pytest.raises(RuntimeExecutionError, match='no actual model'):
+        _text_stream(tmp_path).answered_model()
+
+
+def test_text_only_assistant_event_needs_a_message_object(tmp_path):
+    with pytest.raises(RuntimeExecutionError, match='no message object'):
+        _text_stream(tmp_path).consume(answer(message='ok'))
+
+
+def test_glm_on_the_claude_adapter_keeps_its_own_model_report_and_output_default(tmp_path):
+    # GLM runs the same CLI against another endpoint; neither the attestation
+    # nor the Anthropic output cap is part of its contract.
+    stream = _text_stream(tmp_path, 'glm')
+    stream.consume(answer())
+    assert stream.text_model is None
+    runtime = ClaudeRuntime(controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())),
+                            native_home=tmp_path, family='glm')
+    command = runtime._command(replace(runtime_request(tmp_path, token_budget=1200),
+                                       resolved=resolve_model('glm', 'balanced')), None)
+    settings = json.loads(command[command.index('--settings') + 1])
+    assert 'CLAUDE_CODE_MAX_OUTPUT_TOKENS' not in settings.get('env', {})

@@ -126,6 +126,10 @@ def _declines_turn(message: str) -> bool:
     )
 
 
+#: The model Claude Code names on assistant messages it writes itself.
+SYNTHETIC_MODEL = "<synthetic>"
+
+
 class _ClaudeLifecycle:
     """Validates the strict Claude stream-json lifecycle for one persistent turn."""
 
@@ -360,6 +364,7 @@ class ClaudeInputStream:
         # The message each (sub)agent is streaming: a usage delta names no message.
         self.streaming: dict[object, object] = {}
         self.text_model: str | None = None
+        self.synthetic = False
         self.lock = RLock()
 
     def connect(self, writer: ProcessInput) -> None:
@@ -406,6 +411,33 @@ class ClaudeInputStream:
             if source.receipt:
                 self.receipts.add(command)
 
+    def _attest(self, event: dict) -> None:
+        """Record the model that answered; a missing or changed one fails the call.
+
+        Claude Code writes its own notices, such as reaching the output-token
+        maximum or an API error, as assistant messages from `<synthetic>`.
+        They are not an answer and name no model.
+        """
+        message = event.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeExecutionError("Text-only assistant event has no message object")
+        model = message.get("model")
+        if model == SYNTHETIC_MODEL:
+            self.synthetic = True
+            return
+        if not isinstance(model, str) or not model or (self.text_model is not None and model != self.text_model):
+            raise RuntimeExecutionError("Text-only answer omitted or changed actual model")
+        self.text_model = model
+
+    def answered_model(self) -> str:
+        """The attested model of a finished text-only answer."""
+        if self.text_model is None:
+            raise RuntimeExecutionError(
+                "Text-only answer was only a Claude Code notice (<synthetic>), "
+                "such as reaching the output-token limit" if self.synthetic
+                else "Text-only answer has no actual model")
+        return self.text_model
+
     def consume(self, line: str) -> None:
         # The common parser checks credential content, JSON shape and session
         # identity. Native queue events can precede system/init, so hold their
@@ -413,11 +445,8 @@ class ClaudeInputStream:
         event = self.lifecycle.decode(line)
         if self.request.text_only:
             reject_claude_tools(event)
-            if event.get("type") == "assistant":
-                model = event.get("message", {}).get("model")
-                if not isinstance(model, str) or not model or (self.text_model is not None and model != self.text_model):
-                    raise RuntimeExecutionError("Text-only answer omitted or changed actual model")
-                self.text_model = model
+            if event.get("type") == "assistant" and self.lifecycle.provider == "claude":
+                self._attest(event)
             if event.get("type") == "result" and isinstance(event.get("result"), str) and len(event["result"]) > _MAX_RESPONSE_CHARS:
                 raise RuntimeExecutionError("Text-only output exceeded limit")
         with self.lock:
@@ -730,12 +759,10 @@ class ClaudeRuntime:
             )
         stream.finish()
         reply, confirmed_session_id, effective_model = lifecycle.finish()
-        if request.text_only:
+        if request.text_only and self.family == "claude":
             # Init reports the requested selection; the assistant message reports
             # the model which actually answered (including native fallback).
-            if stream.text_model is None:
-                raise RuntimeExecutionError("Text-only answer has no actual model")
-            effective_model = stream.text_model
+            effective_model = stream.answered_model()
         return RuntimeResult(
             output=reply,
             resolved=request.resolved,
@@ -816,8 +843,9 @@ class ClaudeRuntime:
         if request.text_only:
             # Explicit CLI settings suppress settings/plugin hooks while keeping OAuth.
             settings.update(disableAllHooks=True, autoMemoryEnabled=False)
-            if request.token_budget is not None:
+            if request.token_budget is not None and self.family == "claude":
                 # Bound the provider request as well as the local stream meter.
+                # Other families on this adapter keep their endpoint's own default.
                 settings.setdefault("env", {})["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(request.token_budget)
             command = [str(self.executable), "--output-format", "stream-json", "--verbose",
                 "--settings", json.dumps(settings), "--setting-sources", "",

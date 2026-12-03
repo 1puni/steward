@@ -552,5 +552,9 @@ native provider's output-token cap, so the provider request is bounded as well
 as the local stream meter. Their effective model comes from assistant message
 metadata rather than the requested selection repeated at initialization, so a
 native fallback is reported as the model that answered; a missing or changing
-answer identity fails closed. Ordinary agent calls keep their existing
+answer identity fails closed. Claude Code's own notices, assistant messages
+from `<synthetic>` such as reaching the output-token limit, are not an answer:
+a call answered only by one fails naming the notice. Both apply to the `claude`
+family; GLM runs the same CLI against its own endpoint and keeps its own model
+report and output default. Ordinary agent calls keep their existing
 model-selection behavior.
