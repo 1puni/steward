@@ -230,7 +230,7 @@ class TaskCalls:
                 # One snapshot: reading each task alone listed every ref and
                 # probed every task lock once per task, a minute for 700 tasks
                 # with the task lease held throughout.
-                found = [task for task in tasks.readable() if self._owns(task, operator_id)]
+                found = tasks.readable(lambda task: self._owns(task, operator_id))
                 newest = sorted(found, key=lambda task: task.updated_at, reverse=True)[:200]
                 return {"operation": operation, "tasks": [self._summary(task) for task in newest],
                         "truncated": len(found) > 200}

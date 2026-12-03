@@ -387,19 +387,22 @@ class GitTaskStore:
                                for ref, sha in self.refs().items()])
         return sorted(tasks, key=lambda t: (-t.priority, t.created_at, str(t.task_id)))
 
-    def readable(self) -> list[Task]:
-        """Every task this store may read, observed together, in ref order.
+    def readable(self, keep: Callable[[Task], bool] = lambda _task: True) -> list[Task]:
+        """Every task this store may read and `keep` selects, observed together, in ref order.
 
         One ref listing and one observation for the whole set. A record that
         is malformed or outside this store's authority is left out, exactly
         as reading it alone would refuse it; `all` instead fails on one.
+        `keep` sees the accepted record, so tasks it drops cost no observation.
         """
         records = []
         for ref, sha in self.refs().items():
             try:
-                records.append(self._record(TaskId(ref.removeprefix(PREFIX)), sha))
+                record = self._record(TaskId(ref.removeprefix(PREFIX)), sha)
             except (LookupError, PermissionError, ValueError):
                 continue
+            if keep(record):
+                records.append(record)
         return self._observe(records)
 
     def queued(self) -> tuple[TaskId, ...]:

@@ -1342,7 +1342,15 @@ class StateDatabase:
         # task named into a refused send every day after.
         latest: dict[str, tuple[int, bool]] = {}
         for path in self.result_receipt_path("").parent.glob("*.json"):
-            receipt = json.loads(path.read_text())
+            try:
+                receipt = json.loads(path.read_text())
+            except (OSError, ValueError) as error:
+                # One unreadable receipt must not withhold every digest.
+                log.warning("open-task digest skipped unreadable receipt %s: %s", path.name, error)
+                continue
+            if not isinstance(receipt, dict):
+                log.warning("open-task digest skipped unreadable receipt %s: not an object", path.name)
+                continue
             prefix, _, sent = receipt.get("source_key", "").rpartition(":")
             if prefix.startswith("task_open:") and receipt.get("owner") and sent.isdigit():
                 latest[receipt["owner"]] = max(

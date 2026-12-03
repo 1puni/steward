@@ -815,8 +815,12 @@ def test_listing_reads_the_store_once_however_many_tasks_it_holds(tmp_path, monk
     monkeypatch.setattr(state.tasks, 'git', lambda *a, **k: git_calls.append(a[0]) or git(*a, **k))
     monkeypatch.setattr(task_store, 'locked_tasks',
                         lambda *a, **k: scans.append(a[1:]) or scan(*a, **k))
+    observe, observed = state.tasks._observe, []
+    monkeypatch.setattr(state.tasks, '_observe',
+                        lambda records: observed.append(len(records)) or observe(records))
     with task_lock(state.tasks.locks_root, mine[0]):
         listed = calls({'operation': 'list'})
+    assert observed == [len(mine)]  # another owner's task is never observed
     assert sorted(row['task_id'] for row in listed['tasks']) == sorted(mine)
     assert {row['task_id']: row['status'] for row in listed['tasks']}[mine[0]] == 'running'
     assert git_calls == ['for-each-ref']

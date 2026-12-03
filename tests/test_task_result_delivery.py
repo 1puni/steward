@@ -377,6 +377,20 @@ def test_open_task_whose_topic_refused_its_digest_goes_to_the_operator_route(tmp
         state.save_result_receipt(receipt)
 
 
+
+def test_an_unreadable_receipt_does_not_withhold_the_open_task_digest(tmp_path, caplog):
+    service, facts, cognition, owner, task_id = admitted(tmp_path)
+    state = service._state
+    close_task_slice(state, task_id, 'ask', detail='Continue with a warning, or stop ingress?')
+    cognition.replies.append(_reply(''))
+    service.deliver_task_result(owner, send=lambda *_: None)
+    receipts = state.result_receipt_path('').parent
+    (receipts / 'torn.json').write_text('{"source_key": "task_open:')
+    (receipts / 'list.json').write_text('[]')
+    with caplog.at_level('WARNING'):
+        assert state.remind_open_tasks(now=_day_after(state, task_id)) == 1
+    assert 'torn.json' in caplog.text and 'list.json' in caplog.text
+
 def test_blocked_task_owned_off_telegram_goes_to_the_operator_route(tmp_path):
     service, facts, cognition, owner, task_id = admitted(tmp_path)
     state = service._state
