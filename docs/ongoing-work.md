@@ -171,7 +171,8 @@ stays stuck. The list carries the title, the reason, and the command that moves 
 (`/task answer`, `/task retry` or `/task confirm`, and `/task cancel`). Each
 Telegram owner gets one digest for its own tasks. Everything owned elsewhere, such
 as a desk or a rhythm that is not somewhere you read, goes to the configured
-`operator` (or `incidents`) topic. The digest is fixed text and costs no model turn.
+`operator` (or `incidents`) topic, and so does an owner whose last digest Telegram
+refused, such as a deleted topic. The digest is fixed text and costs no model turn.
 A task query the controller answers itself is not listed.
 
 **What "ongoing" means here.** A task is dispatchable when it has never run,
