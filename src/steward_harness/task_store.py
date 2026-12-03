@@ -8,7 +8,10 @@ the slice commit it retains, the observed remote and the live task locks.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -19,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from steward_harness.attempts import Attempt
 from steward_harness.git import (
-    hardened_git_argv, steward_accept_subject, validate_git_remote_url, validate_object_id,
+    hardened_git_argv, run_contained, steward_accept_subject, validate_git_remote_url, validate_object_id,
 )
 from steward_harness.state import (
     CheckpointDisposition, ConversationId, TaskCheckpointSummary, TaskId, TaskOriginKind,
@@ -32,6 +35,14 @@ from steward_harness.lease import Busy, Lease
 PREFIX = "refs/heads/tasks/"
 ZERO = "0" * 40
 GIT_TIMEOUT_SECONDS = 120
+#: Retaining work copies whatever history this store has not seen, and that is
+#: not bounded by the task: on 2026-12-01 a 1.9 MB world task carried 2.2 GB of
+#: world history written since the store last looked. The limit only has to
+#: outlast a transfer that is still moving, and stay inside the stop drain.
+RETAIN_TIMEOUT_SECONDS = 900
+#: No Git here runs longer than a retention, so a temporary pack untouched for
+#: this long belongs to a process that is gone.
+ABANDONED_PACK_SECONDS = 3600
 
 
 class TaskRemoteUnreachable(RuntimeError):
@@ -246,6 +257,7 @@ class GitTaskStore:
         self.default_profile = "balanced"
         # Where a branch the remote refused is held; the owning state supplies it.
         self.attempts = None
+        self._retaining = threading.Lock()
         self.lease = Lease(
             path.parent, lock_name=f".{path.name}.lock", require_existing=not create,
         )
@@ -260,27 +272,28 @@ class GitTaskStore:
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise PermissionError("task store must be controller-private")
 
-    def git(self, *args: str, input_text: str | None = None) -> str:
+    def git(self, *args: str, input_text: str | None = None,
+            timeout: float = GIT_TIMEOUT_SECONDS) -> str:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(GIT_AUTHOR_NAME="Steward", GIT_AUTHOR_EMAIL="steward@localhost",
                    GIT_COMMITTER_NAME="Steward", GIT_COMMITTER_EMAIL="steward@localhost",
                    GIT_NO_LAZY_FETCH="1")
+        verb = next((a for a in args if a in ("fetch", "push")), args[0])
         try:
-            result = subprocess.run(
+            result = run_contained(
                 hardened_git_argv("-c", "core.fsync=committed", "-c", "commit.gpgsign=false", f"--git-dir={self.path}", *args),
-                env=env, input=input_text, text=True, capture_output=True,
-                timeout=GIT_TIMEOUT_SECONDS, umask=0o077,
+                env=env, input_text=input_text, timeout=timeout,
             )
         except subprocess.TimeoutExpired:
             # An OSError, which every caller that survives a failed sync
             # already handles; TimeoutExpired is not, and a slow push killed
             # the controller into the same push on restart.
-            raise TimeoutError(f"task Git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s") from None
+            raise TimeoutError(f"task Git {verb} timed out after {timeout} s") from None
         if result.returncode:
             # The last stderr lines are the cause; without them ten days of
             # "push failed (exit 1)" said nothing about a refused 186 MB blob.
             detail = " ".join(result.stderr.strip().splitlines()[-3:])[-400:]
-            raise RuntimeError(f"task Git {args[0]} failed (exit {result.returncode}): {detail}")
+            raise RuntimeError(f"task Git {verb} failed (exit {result.returncode}): {detail}")
         return result.stdout.strip()
 
     def refs(self, prefix: str = PREFIX) -> dict[str, str]:
@@ -756,10 +769,32 @@ class GitTaskStore:
                     self.attempts.settle(attempt, "moved")
 
     def retain_work(self, repository, broker, sha):
-        """Fetch one exact agent commit's closure into this store, checking every object."""
-        self.git("-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags",
-                 "--no-write-fetch-head", f"--upload-pack={broker.git_service('upload-pack')}",
-                 "--", str(repository.path), sha)
+        """Fetch one exact agent commit's closure into this store, checking every object.
+
+        A killed transfer leaves its partial pack, and Git keeps those for two
+        weeks: ten of them were 19 GB on 2026-12-01. Each retention first
+        removes the ones nothing has written to for an hour, whoever left them
+        and however it died.
+        """
+        packs = self.path / "objects" / "pack"
+        for partial in packs.glob("tmp_pack_*"):
+            try:
+                if time.time() - partial.stat().st_mtime > ABANDONED_PACK_SECONDS:
+                    partial.unlink()
+            except FileNotFoundError:
+                continue
+        # One deadline covers the wait for another retention too: at shutdown
+        # every interrupted task retains at once, and the drain is bounded.
+        deadline = time.monotonic() + RETAIN_TIMEOUT_SECONDS
+        if not self._retaining.acquire(timeout=RETAIN_TIMEOUT_SECONDS):
+            raise TimeoutError(f"task Git fetch waited {RETAIN_TIMEOUT_SECONDS} s for another retention")
+        try:
+            self.git("-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags",
+                     "--no-write-fetch-head", f"--upload-pack={broker.git_service('upload-pack')}",
+                     "--", str(repository.path), sha,
+                     timeout=max(1.0, deadline - time.monotonic()))
+        finally:
+            self._retaining.release()
 
     def push_to_agent(self, repository, broker, *refspecs):
         self.git("push", "--quiet", f"--receive-pack={broker.git_service('receive-pack')}",

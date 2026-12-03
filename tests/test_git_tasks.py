@@ -592,12 +592,12 @@ def test_a_push_that_times_out_is_a_failed_sync_not_a_crash(tmp_path, monkeypatc
     state.tasks.remote = str(task_remote)
     slow = admit_task(state, TaskSpec("app", "Slow", "One")).task_id
     quick = admit_task(state, TaskSpec("app", "Quick", "Two")).task_id
-    run = subprocess.run
+    run = task_store.run_contained
     def slow_push(argv, **kwargs):
         if "push" in argv and any(str(slow) in arg for arg in argv):
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run(argv, **kwargs)
-    monkeypatch.setattr(task_store.subprocess, "run", slow_push)
+    monkeypatch.setattr(task_store, "run_contained", slow_push)
     # The slow branch is held and set aside; nothing escapes as TimeoutExpired.
     for _ in range(2):
         state.tasks.sync()
@@ -609,6 +609,72 @@ def test_a_push_that_times_out_is_a_failed_sync_not_a_crash(tmp_path, monkeypatc
         if "fetch" in argv:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run(argv, **kwargs)
-    monkeypatch.setattr(task_store.subprocess, "run", slow_fetch)
+    monkeypatch.setattr(task_store, "run_contained", slow_fetch)
     with pytest.raises(OSError, match="task Git fetch timed out"):
         state.tasks.sync()
+
+
+def test_a_timed_out_git_takes_its_children_with_it(tmp_path):
+    """The fetch that was killed left `index-pack` writing 2.4 GB after the caller gave up."""
+    import os
+    import subprocess
+    import time
+    import steward_harness.task_store as task_store
+    pid_file = tmp_path / "child"
+    with pytest.raises(subprocess.TimeoutExpired):
+        task_store.run_contained(["/bin/sh", "-c", f"sleep 60 & echo $! > {pid_file}; wait"],
+                        env=dict(os.environ), input_text=None, timeout=1)
+    child = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the timed-out command's child is still running")
+
+
+def test_a_retention_clears_partial_packs_nobody_is_writing(tmp_path, monkeypatch):
+    """Ten killed transfers kept ten partial copies of the same 2.4 GB: Git keeps them two weeks."""
+    import os
+    import time
+    from types import SimpleNamespace
+    bare, clone = _repository(tmp_path)
+    state, _, _, _ = harness(tmp_path / "h", bare, clone, InvestigationAdapter())
+    store = state.tasks
+    packs = store.path / "objects" / "pack"
+    packs.mkdir(parents=True, exist_ok=True)
+    abandoned, live = packs / "tmp_pack_abandoned", packs / "tmp_pack_live"
+    abandoned.write_bytes(b"half a transfer")
+    live.write_bytes(b"someone is writing this")
+    os.utime(abandoned, (time.time() - 7200,) * 2)
+    asked = {}
+    monkeypatch.setattr(store, "git", lambda *args, **kwargs: asked.update(kwargs))
+    broker = SimpleNamespace(git_service=lambda service: f"git-{service}")
+    store.retain_work(SimpleNamespace(path=clone), broker, "0" * 40)
+    assert sorted(path.name for path in packs.glob("tmp_pack_*")) == ["tmp_pack_live"]
+    # A transfer is not held to the limit of a ref update.
+    assert asked["timeout"] > 120
+
+
+def test_a_retention_waiting_for_another_spends_the_same_deadline(tmp_path, monkeypatch):
+    """At shutdown every interrupted task retains at once; queued behind each other they outlast the drain."""
+    from types import SimpleNamespace
+    import steward_harness.task_store as task_store
+    bare, clone = _repository(tmp_path)
+    state, _, _, _ = harness(tmp_path / "h", bare, clone, InvestigationAdapter())
+    store = state.tasks
+    monkeypatch.setattr(task_store, "RETAIN_TIMEOUT_SECONDS", 0.2)
+    asked = []
+    monkeypatch.setattr(store, "git", lambda *args, **kwargs: asked.append(kwargs["timeout"]))
+    broker = SimpleNamespace(git_service=lambda service: f"git-{service}")
+    store._retaining.acquire()
+    try:
+        with pytest.raises(TimeoutError, match="waited"):
+            store.retain_work(SimpleNamespace(path=clone), broker, "0" * 40)
+    finally:
+        store._retaining.release()
+    assert asked == []
+    store.retain_work(SimpleNamespace(path=clone), broker, "0" * 40)
+    assert asked and asked[0] <= 1.0

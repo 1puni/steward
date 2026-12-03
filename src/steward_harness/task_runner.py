@@ -46,6 +46,15 @@ log = logging.getLogger(__name__)
 CONTINUE_WAIT_SECONDS = 900
 
 
+class WorkNotRetained(Exception):
+    """The task store could not take a copy of the work; the branch still holds it.
+
+    Its own type, so that no handler mistakes it for the execution failing and
+    answers by saving and retaining again: a transfer that just ran out its
+    limit would run it out a second time.
+    """
+
+
 def _boundary_failed(error: BaseException) -> bool:
     """Adapters may wrap containment failures to retain native session IDs."""
     seen: set[int] = set()
@@ -318,6 +327,12 @@ class TaskRunner:
                 consumed_input_ids=frozenset(live.consumed),
             )
 
+        except WorkNotRetained as error:
+            # The slice is committed on its branch; only the copy is missing.
+            log.error("task %s: %s", task_id, error)
+            self.state.tasks.finish_slice(
+                task_id, disposition=CheckpointDisposition.BLOCKED,
+                opened_at=opened_at, detail=str(error)[:500])
         except (RuntimeExecutionError, RuntimeUnavailable, ExecutionBoundaryUnavailable) as error:
             if _boundary_failed(error):
                 raise
@@ -339,7 +354,12 @@ class TaskRunner:
                 # still committed here — a live session is not a reason to
                 # leave work uncheckpointed.
                 self._autosave(task)
-                saved = self._retain_work(task)
+                try:
+                    saved = self._retain_work(task)
+                except WorkNotRetained as error:
+                    # Still on its branch; the continuation retains it.
+                    log.error("task %s: %s", task_id, error)
+                    saved = None
                 # A turn stopped before it wrote anything changed nothing: the
                 # task is as dispatchable as it was, publication included.
                 if saved and saved != task.work_sha:
@@ -390,7 +410,13 @@ class TaskRunner:
     ) -> None:
         """Commit any uncommitted work, then close the slice as blocked."""
         self._autosave(task, reason)
-        work_sha = self._retain_work(task)
+        try:
+            work_sha = self._retain_work(task)
+        except WorkNotRetained as error:
+            # Raised from here instead, this ended the process, the restart ran
+            # the task again, and that execution's retention failed the same way.
+            log.error("task %s: %s", task.task_id, error)
+            work_sha, reason = None, f"{error}; {reason}"
         self.state.tasks.finish_slice(
             task.task_id,
             work_sha=work_sha,
@@ -731,5 +757,10 @@ class TaskRunner:
         if result.returncode:
             return task.work_sha
         sha = result.stdout.strip()
-        self.state.tasks.retain_work(repository, self.broker, sha)
+        try:
+            self.state.tasks.retain_work(repository, self.broker, sha)
+        except (OSError, RuntimeError) as error:
+            if _boundary_failed(error):
+                raise
+            raise WorkNotRetained(f"work not retained in the task store: {error}") from error
         return sha

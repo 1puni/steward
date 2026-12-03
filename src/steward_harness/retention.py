@@ -13,7 +13,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from steward_harness.git import ISOLATED_GIT_ENV, git_operation_paths, agent_git, hardened_git_argv
+from steward_harness.git import ISOLATED_GIT_ENV, git_operation_paths, agent_git, hardened_git_argv, run_contained
 from steward_harness.kernel import repository_lease
 from steward_harness.state import ConversationId, TaskId
 from steward_harness.task_lock import task_lock
@@ -340,8 +340,10 @@ def maintain_git(broker, agent_roots, controller_git_dirs) -> None:
             if lock.exists() and time.time() - lock.stat().st_mtime > _STALE_LOCK_MINUTES * 60:
                 lock.unlink()
                 log.warning("removed stale Git maintenance lock %s", lock)
-            subprocess.run(hardened_git_argv(f"--git-dir={git_dir}", *_GC), env=env,
-                           capture_output=True, check=True, timeout=GIT_MAINTENANCE_SECONDS,
-                           umask=0o077)
+            # A timed-out gc must not leave its repack writing behind it.
+            argv = hardened_git_argv(f"--git-dir={git_dir}", *_GC)
+            done = run_contained(argv, env=env, timeout=GIT_MAINTENANCE_SECONDS)
+            if done.returncode:
+                raise subprocess.CalledProcessError(done.returncode, argv, done.stdout, done.stderr)
         except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             log.warning("Git maintenance deferred for %s: %s", git_dir, error)

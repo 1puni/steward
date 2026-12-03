@@ -122,7 +122,11 @@ operators must treat that content as visible to that repository's readers. The a
 record's private routing fields and native session tokens are not rendered into it.
 
 A checkpoint first commits native work, then fetches its closure into task Git through
-the agent's upload-pack and accepts the decision with the work as a second parent. A crash before
+the agent's upload-pack and accepts the decision with the work as a second parent. That
+closure is all product history task Git has not yet seen, so one small task can carry
+gigabytes. The fetch runs in its own process group under its own limit, and a timeout
+ends every process it started. Work it cannot retain closes the slice `blocked` with the
+cause after one attempt; the work stays on its branch. A crash before
 acceptance leaves the prior accepted context plus the retained local worktree; a fresh
 machine can recover only accepted commits. Uncommitted/local-only work still requires
 copying its machine's worktrees when moving hosts. No claim of distributed atomicity is
