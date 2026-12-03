@@ -1078,29 +1078,73 @@ class StewardDaemon:
         next_retention = 0.0
         reports_restored = False
 
-        def reclaim_sessions() -> None:
-            if checkpoint is not None:
-                prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
+        reclaiming = threading.Lock()
 
-        def retain_workspaces() -> None:
+        def reclaim_sessions() -> None:
+            # The hourly pass and a storage-short reclaim never retire the
+            # same checkout at once; the second waits and then finds less to do.
+            with reclaiming:
+                if checkpoint is not None:
+                    prune_world_sessions(checkpoint, self.config.controller.world_session_idle_seconds)
+
+        def reclaim_for_storage() -> None:
+            """Reclaim because a turn is waiting on the reserve; nothing recorded can stand in its way."""
+            try:
+                reclaim_sessions()
+            except OPERATIONAL as error:
+                log.warning("storage reclaim deferred: %s", deferral_cause(error))
+
+        def retain_workspaces() -> tuple[Outcome, str] | None:
+            """Run every retention step, each on its own; say what failed, never stop early.
+
+            Reclaiming checkouts is what keeps the disk, so it runs first. A
+            step that fails is retried with the next hourly pass and reported
+            once (the attempt backs off to the hour), never by stopping the
+            steps after it: one stuck scratch directory must not keep Git
+            maintenance or native-home retirement from running for days.
+            """
             nonlocal abandoned
-            if checkpoint is not None:
-                checkpoint.cleanup_integrations(abandoned)
-                abandoned = ()
-            kernel.tasks.reconcile_worktrees()
-            prune_tasks(kernel.tasks)
-            reclaim_sessions()
-            retire_native_homes(
-                state, self.broker, self.config.provider.native_homes,
-                self.config.world.root if self.config.world else None,
-                {name: repository.path for name, repository in self.config.repositories.items()},
+            failed = []
+
+            def scratch() -> None:
+                nonlocal abandoned
+                if checkpoint is not None:
+                    try:
+                        checkpoint.cleanup_integrations(abandoned)
+                        abandoned = ()
+                    except Busy:
+                        # A turn materialising its checkout holds the world lease
+                        # for minutes. The scratch is as abandoned next hour.
+                        pass
+
+            steps = (
+                ("reclaim checkouts", reclaim_sessions),
+                ("integration scratch", scratch),
+                ("task worktrees", kernel.tasks.reconcile_worktrees),
+                ("finished tasks", lambda: prune_tasks(kernel.tasks)),
+                ("native homes", lambda: retire_native_homes(
+                    state, self.broker, self.config.provider.native_homes,
+                    self.config.world.root if self.config.world else None,
+                    {name: repository.path for name, repository in self.config.repositories.items()},
+                )),
+                ("Git maintenance", lambda: maintain_git(
+                    self.broker,
+                    [repository.path for repository in self.config.repositories.values()]
+                    + ([self.config.world.root] if self.config.world else []),
+                    [state.tasks.path, *(transport.git_dir for transport in state.tasks.transports.values())],
+                )),
             )
-            maintain_git(
-                self.broker,
-                [repository.path for repository in self.config.repositories.values()]
-                + ([self.config.world.root] if self.config.world else []),
-                [state.tasks.path, *(transport.git_dir for transport in state.tasks.transports.values())],
-            )
+            for name, work in steps:
+                try:
+                    work()
+                except OPERATIONAL as error:
+                    log.warning("retention step %s deferred: %s", name, deferral_cause(error))
+                    failed.append(f"{name}: {deferral_cause(error)}")
+            if failed:
+                # Unanswered rather than refused: the environment (a lock, the
+                # disk) is what failed, and the next hour may differ.
+                return "unreachable", "; ".join(failed)
+            return None
 
         def step() -> None:
             nonlocal next_retention, reports_restored
@@ -1108,11 +1152,14 @@ class StewardDaemon:
                 state.attempts.flush_reports()
                 reports_restored = True
             if time.monotonic() >= next_retention:
+                # A step that failed returns as unanswered: retried hourly,
+                # said once, never held for the day a refusal would stand.
                 dispatch.submit(Attempt("workspace-retention"), retain_workspaces)
                 next_retention = time.monotonic() + 3600
             elif self._storage_short.is_set():
                 self._storage_short.clear()
-                dispatch.submit(Attempt("workspace-retention"), reclaim_sessions)
+                # Its own owner, on an input never seen before: no hold applies.
+                dispatch.submit(Attempt("storage-reclaim", f"{time.time():.6f}"), reclaim_for_storage)
             # A branch the remote refuses is held by `sync` itself; what is
             # left to fail here is the store or its remote as a whole.
             dispatch.submit(Attempt("task-intake"), attempted(state.tasks.sync, (*OPERATIONAL, ValueError)))

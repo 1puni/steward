@@ -1395,3 +1395,93 @@ def test_task_intake_that_cannot_proceed_is_held_and_one_nobody_answered_is_retr
         clock[0] += 5
     assert 4 <= ran.count("task-intake") <= 8
     assert len(reports(state)) == 1 and state.attempts.held() == []
+
+
+def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: None):
+    """The real pass, dispatch and ledger around recorded retention steps, on a clock the test turns."""
+    import steward_harness.daemon as daemon_module
+    config = _config(tmp_path)
+    state = StateDatabase(config.provider.state_db)
+    clock = SimpleNamespace(now=1_000_000.0)
+    monkeypatch.setattr(daemon_module, "time", SimpleNamespace(
+        time=lambda: clock.now, monotonic=lambda: clock.now))
+    ran = []
+    monkeypatch.setattr(daemon_module, "prune_world_sessions", lambda item, idle: ran.append("reclaim"))
+    monkeypatch.setattr(daemon_module, "prune_tasks", prune_tasks)
+    for name in ("retire_native_homes", "maintain_git"):
+        monkeypatch.setattr(daemon_module, name, lambda *args, **kwargs: None)
+    daemon = StewardDaemon(config, tmp_path / "steward.yaml")
+    checkpoint = SimpleNamespace(cleanup_integrations=cleanup, world=SimpleNamespace(root=tmp_path),
+                                 lease=None, transport=None, integration_scratch=lambda: ())
+    class Retaining(_Inline):
+        def submit(self, attempt, work) -> None:
+            Dispatch.submit(self, attempt, work)
+            if attempt.owner in self._inflight:
+                self._inflight[attempt.owner][1].exception()
+                self.ran.append(attempt.owner)
+                self.reap()
+
+    dispatch = Retaining(state.attempts)
+    kernel = SimpleNamespace(dispatch=dispatch, owners=lambda: (), reconciler=SimpleNamespace(exchanges={}),
+                             tasks=SimpleNamespace(flush_inputs=lambda: None, reconcile_worktrees=lambda: None))
+    daemon._result_dispatch = _Inline(state.attempts)
+    state.tasks.sync = lambda: None
+    service = object.__new__(ConversationService)
+    service._state = state
+    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint,
+                        abandoned=(tmp_path / "integration-old",))
+    return daemon, state, clock, ran, dispatch.ran, step
+
+
+def test_a_world_lease_held_by_a_checkout_never_ends_the_controller_or_holds_retention(tmp_path, monkeypatch):
+    """A turn materialising a 3.6 GB checkout holds the world lease for minutes, routinely."""
+    asked = []
+    def cleanup(scratch):
+        asked.append(scratch)
+        if len(asked) == 1:
+            raise Busy("world lease is held")
+    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, cleanup)
+    step()  # Without the fix, Busy left the worker as a fault here.
+    assert ran == ["reclaim"] and owners.count("workspace-retention") == 1
+    assert state.attempts.last("workspace-retention") is None and reports(state) == []
+    clock.now += 3600
+    step()
+    # The scratch that could not be removed is still the next hour's to remove.
+    assert asked == [(tmp_path / "integration-old",)] * 2 and ran == ["reclaim"] * 2
+    clock.now += 3600
+    step()
+    assert asked[-1] == ()
+
+
+def test_a_failing_retention_step_is_retried_hourly_said_once_and_never_stops_the_others(tmp_path, monkeypatch):
+    """On a disk that has filled, a day without reclamation is the outage; an hourly alarm is noise."""
+    import steward_harness.daemon as daemon_module
+    def broken(runner):
+        raise OSError("worktree registry unreadable")
+    daemon, state, clock, ran, owners, step = _retention_pass(
+        tmp_path, monkeypatch, lambda scratch: None, prune_tasks=broken)
+    maintained = []
+    monkeypatch.setattr(daemon_module, "maintain_git", lambda *args, **kwargs: maintained.append(1))
+    # The ledger reads the same clock, so its backoff is measured in the test's hours.
+    import steward_harness.attempts as attempts_module
+    monkeypatch.setattr(attempts_module, "time", daemon_module.time)
+    step()
+    # Checkouts were reclaimed, and the steps after the failing one still ran.
+    assert ran == ["reclaim"] and maintained == [1]
+    last = state.attempts.last("workspace-retention")
+    assert last.outcome == "unreachable" and "finished tasks: worktree registry unreadable" in last.detail
+    assert state.attempts.held() == [] and reports(state) == []
+    # A turn waiting on the reserve reclaims at once, whatever failed.
+    for _turn in range(2):
+        clock.now += 60
+        daemon._storage_short.set()
+        step()
+    assert ran == ["reclaim"] * 3 and owners.count("storage-reclaim") == 2
+    assert not daemon._storage_short.is_set()
+    # Every hour tries again; a day of the same failure is said once.
+    for _hour in range(24):
+        clock.now += 3600
+        step()
+    assert ran == ["reclaim"] * 27 and len(maintained) == 25
+    [told] = reports(state)
+    assert "workspace-retention has had no answer" in told
