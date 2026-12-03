@@ -1562,3 +1562,14 @@ def test_topics_handles_missing_configuration_and_non_forum_chat(tmp_path):
     commands.config = commands.config.model_copy(update={"telegram": telegram})
     assert "https://t.me" not in commands("topics", None, 1, 7, 1)
     assert "Workshop" not in commands("topics", None, 2, 7, 1)
+
+
+def test_the_pass_packs_the_world_under_its_lease_not_by_gc_thresholds(tmp_path, monkeypatch):
+    import steward_harness.daemon as daemon_module
+    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, lambda scratch: None)
+    maintained = []
+    monkeypatch.setattr(daemon_module, "maintain_git", lambda *args: maintained.append(args))
+    step()
+    [(_broker, _roots, _controller, worlds)] = maintained
+    # The checkpoint's root and lease: the same lease every world turn takes.
+    assert worlds == [(tmp_path, None)]

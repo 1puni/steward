@@ -316,24 +316,99 @@ def _retire(broker, family, home: Path, target, quiet_seconds: int) -> None:
 GIT_MAINTENANCE_SECONDS = 1800
 _GC = ("-c", "gc.auto=6700", "-c", "gc.autoPackLimit=50", "-c", "gc.autoDetach=false",
        "gc", "--auto", "--quiet")
+# A world's objects are per-turn session records and media of hundreds of
+# kilobytes each, and every checkpoint of an append-only record stores a whole
+# new loose copy of it. gc.auto counts objects, so gigabytes of loose copies
+# accumulate before it acts. Packing a world's loose objects every pass keeps
+# that volume to one hour's ingest: in a pack each copy becomes a delta against
+# the last. The pack is incremental, so its cost is that hour's objects, not
+# the whole store. Only this runs under the world lease, which turns give up
+# on after seconds; `gc --auto`, which may consolidate the whole store, runs
+# outside it as for any repository, and expires unreachable loose objects.
+_PACK_LOOSE = ("repack", "-d", "-l", "-q")
 # A lock older than two deadlines outlived the run that took it, and Git never
 # expires gc.pid.lock on its own: while it stands, no gc runs at all.
 _STALE_LOCK_MINUTES = 2 * GIT_MAINTENANCE_SECONDS // 60
 
 
-def maintain_git(broker, agent_roots, controller_git_dirs) -> None:
-    """Pack each repository when Git's own thresholds say so, one at a time."""
+def _clear_stale_gc_lock(broker, root) -> str:
+    git_dir = agent_git(broker, "rev-parse", "--absolute-git-dir", cwd=root, timeout=60)
+    # Agent-owned: removed as the execution identity, never as root.
+    removed = broker.run(
+        ["find", git_dir, "-maxdepth", "1", "-name", "gc.pid.lock",
+         "-mmin", f"+{_STALE_LOCK_MINUTES}", "-print", "-delete"],
+        cwd=root, timeout=60,
+    ).stdout.strip()
+    if removed:
+        log.warning("removed stale Git maintenance lock %s", removed)
+    return git_dir
+
+
+# Matches task_store.ABANDONED_PACK_SECONDS: nothing has written to a partial
+# pack for this long, so the process that wrote it is gone.
+_ABANDONED_PACK_MINUTES = 60
+
+
+def _remove_abandoned_packs(broker, root, git_dir: str) -> None:
+    """Remove the partial packs a killed repack, gc or fetch left behind.
+
+    Git keeps them for two weeks, and each can be as large as the pack it was
+    writing. Agent-owned: removed as the execution identity.
+    """
+    removed = broker.run(
+        ["find", f"{git_dir}/objects/pack", "-maxdepth", "1", "-type", "f",
+         "(", "-name", "tmp_pack_*", "-o", "-name", ".tmp-*pack*", ")",
+         "-mmin", f"+{_ABANDONED_PACK_MINUTES}", "-print", "-delete"],
+        cwd=root, timeout=60,
+    ).stdout.split()
+    for path in removed:
+        log.warning("removed abandoned partial pack %s", path)
+
+
+def _pack_loose_world(broker, root, lease) -> None:
+    counts = dict(line.split(": ", 1) for line in agent_git(
+        broker, "count-objects", "-v", cwd=root, timeout=60).splitlines())
+    loose = int(counts["size"]) * 1024
+    if not loose:
+        return
+    # The new pack is written before any loose copy goes, so packing needs
+    # room for the loose bytes on top of what new work keeps back.
+    usage = shutil.disk_usage(root)
+    if usage.free < loose + storage_reserve(usage.total):
+        log.warning("left %s's %d MiB of loose objects unpacked: %d MiB free is under "
+                    "that plus the %d MiB storage reserve", root, loose // 2**20,
+                    usage.free // 2**20, storage_reserve(usage.total) // 2**20)
+        return
+    try:
+        with lease:
+            agent_git(broker, *_PACK_LOOSE, cwd=root, timeout=GIT_MAINTENANCE_SECONDS)
+    except Busy:
+        log.info("packing %s left for the next pass: a world turn holds its lease", root)
+
+
+def maintain_git(broker, agent_roots, controller_git_dirs, worlds=()) -> None:
+    """Pack each repository when Git's own thresholds say so, one at a time.
+
+    A world (`worlds`, each root with its world lease) also packs its loose
+    objects every pass, under that lease as the world's Git store rules
+    require, when the disk has room for it. While a world turn holds the
+    lease, the next pass packs.
+    """
+    worlds = {Path(root): lease for root, lease in worlds}
     for root in agent_roots:
+        if Path(root) in worlds:
+            continue
         try:
-            git_dir = agent_git(broker, "rev-parse", "--absolute-git-dir", cwd=root, timeout=60)
-            # Agent-owned: removed as the execution identity, never as root.
-            removed = broker.run(
-                ["find", git_dir, "-maxdepth", "1", "-name", "gc.pid.lock",
-                 "-mmin", f"+{_STALE_LOCK_MINUTES}", "-print", "-delete"],
-                cwd=root, timeout=60,
-            ).stdout.strip()
-            if removed:
-                log.warning("removed stale Git maintenance lock %s", removed)
+            _clear_stale_gc_lock(broker, root)
+            agent_git(broker, *_GC, cwd=root, timeout=GIT_MAINTENANCE_SECONDS)
+        except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired,
+                subprocess.CalledProcessError) as error:
+            log.warning("Git maintenance deferred for %s: %s", root, error)
+    for root, lease in worlds.items():
+        try:
+            git_dir = _clear_stale_gc_lock(broker, root)
+            _remove_abandoned_packs(broker, root, git_dir)
+            _pack_loose_world(broker, root, lease)
             agent_git(broker, *_GC, cwd=root, timeout=GIT_MAINTENANCE_SECONDS)
         except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired,
                 subprocess.CalledProcessError) as error:

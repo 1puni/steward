@@ -1161,9 +1161,9 @@ class StewardDaemon:
                 )),
                 ("Git maintenance", lambda: maintain_git(
                     self.broker,
-                    [repository.path for repository in self.config.repositories.values()]
-                    + ([self.config.world.root] if self.config.world else []),
+                    [repository.path for repository in self.config.repositories.values()],
                     [state.tasks.path, *(transport.git_dir for transport in state.tasks.transports.values())],
+                    [(checkpoint.world.root, checkpoint.lease)] if checkpoint is not None else [],
                 )),
             )
             for name, work in steps:
