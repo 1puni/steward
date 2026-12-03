@@ -184,6 +184,22 @@ blocked tasks and tasks with live locks stay materialized. Removal uses Git
 refs, accepted history and provider records. Dirty, untracked or ignored files,
 unfinished Git operations and unaccepted commits prevent removal and produce a
 warning in the controller log. A retry can rematerialize accepted work.
+
+With a separate execution identity, the same pass bounds that identity's uv cache,
+which uv itself never shrinks: suites regrow it to their dependency closure within a
+day. It touches only a directory carrying uv's `CACHEDIR.TAG`, and only buckets named
+like `archive-v0`. Above `controller.uv_cache_limit_bytes` (default 3 GiB) it removes
+whole bucket entries, oldest written first, until the bytes only the cache holds fit.
+An entry is an unpacked wheel under `archive-v*`, or a whole per-index tree under
+`wheels-v*`, `sdists-v*` or `git-v*`. A file a venv, or a cached environment under
+`environments-v*`, still hardlinks is not counted and its entry is not removed for it,
+because removal would free nothing. An entry written within the last hour stays. Each
+entry is renamed to a `.retiring-` sibling before deletion, so uv sees it whole or not
+at all, and a later pass finishes a deletion an earlier one left. The pass takes uv's
+cache lock exclusively, as `uv cache clean` does, and leaves the cache to the next
+pass while any uv command holds it; three such passes in a row are logged as a
+warning. An evicted entry costs one later download or build; uv treats it as a miss.
+The [uv cache tests](../tests/test_uv_cache_cap.py) hold these boundaries.
 [Retention tests](../tests/test_retention.py) cover these boundaries.
 
 ## Recurring work and world recovery

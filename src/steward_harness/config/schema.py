@@ -529,6 +529,10 @@ class ControllerConfig(BaseModel):
     workers: int = Field(default=8, ge=1, le=32)
     health_bind: str | None = None  # host:port loopback healthz for self-deploy
     world_session_idle_seconds: int = Field(default=3600, ge=1)
+    # The hourly retention pass keeps the bytes only the execution identity's
+    # uv cache holds under this bound. Sized above one suite's dependency
+    # closure, so ordinary traffic never evicts what the next suite would hit.
+    uv_cache_limit_bytes: int = Field(default=3 * 2**30, ge=2**30)
 
 
 class DeskConfig(BaseModel):

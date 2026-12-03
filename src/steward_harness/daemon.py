@@ -16,7 +16,9 @@ from itertools import chain
 from pathlib import Path
 
 from steward_harness.attempts import Attempt, Held, Outcome, unreachable
-from steward_harness.retention import maintain_git, prune_tasks, prune_world_sessions, retire_native_homes
+from steward_harness.retention import (
+    cap_uv_cache, maintain_git, prune_tasks, prune_world_sessions, retire_native_homes,
+)
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.cognition import Cognition, CognitionRequest
 from steward_harness.config.schema import (
@@ -1166,6 +1168,11 @@ class StewardDaemon:
                     [(checkpoint.world.root, checkpoint.lease)] if checkpoint is not None else [],
                 )),
             )
+            if self.config.execution.user is not None:
+                # Only a separate execution identity's cache is the steward's
+                # to bound; without one, `uv cache dir` is the operator's own.
+                steps += (("uv cache", lambda: cap_uv_cache(
+                    self.broker, self.config.controller.uv_cache_limit_bytes)),)
             for name, work in steps:
                 try:
                     work()

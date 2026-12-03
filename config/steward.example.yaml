@@ -21,6 +21,8 @@ controller:
   workers: 8
   # Hourly retention preserves dirty/unaccepted work; retire clean idle world sessions.
   world_session_idle_seconds: 3600 # one hour; each idle owner holds a full copy of the world
+  # With execution.user set, the same pass bounds that identity's uv cache.
+  uv_cache_limit_bytes: 3221225472 # 3 GiB
   # Loopback healthz reporting the running release SHA (STEWARD_RELEASE_SHA);
   # the deploy gate below requires an exact match before keeping a release.
   health_bind: "127.0.0.1:8420"
