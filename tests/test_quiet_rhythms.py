@@ -299,8 +299,8 @@ def _org_config(tmp_path, paths):
     from test_world_rhythms import _config
 
     config = _config(tmp_path, tmp_path / "world").model_dump()
-    config["repositories"] = {"app": {"path": str(tmp_path / "app"),
-                                      "remote_url": "https://example.com/app.git"}}
+    config["repositories"]["app"] = {"path": str(tmp_path / "app"),
+                                     "remote_url": "https://example.com/app.git"}
     config["procedures"]["review"] = config["procedures"]["sleep"] | {"access": "read-only"}
     config["rhythms"] = {"org": {"schedule": 100, "procedure": "review", "input": "repositories/app/main",
                                  "workdir": str(tmp_path), "owner": None, "paths": paths}}
@@ -611,8 +611,8 @@ def test_guard_requires_an_interval_task_rhythm():
         ProcedureRhythmConfig(owner=None, schedule={"quiet": 300}, procedure="p",
                               input="repositories/app/main", guard=ChangeGuard())
     with pytest.raises(ValidationError):
-        ProcedureRhythmConfig(owner=None, schedule=100, procedure="p",
-                              input="world", guard=ChangeGuard())
+        ProcedureRhythmConfig(owner=None, schedule=100, procedure="p", mode="conversation",
+                              input="repositories/world/main", guard=ChangeGuard())
 
 
 def test_guarded_rhythm_skips_unchanged_input_without_a_provider_call(tmp_path):

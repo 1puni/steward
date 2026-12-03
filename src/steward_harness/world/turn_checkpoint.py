@@ -80,8 +80,12 @@ class WorldTurnCheckpoint:
         state: StateDatabase,
         resolve_turn: ResolveTurn | None = None,
         transport: ControllerGitTransport | None = None,
+        name: str = "world",
     ) -> None:
         self.world = world
+        # The repository this checkpoint accepts for: its exchange with the
+        # remote is attempted as `<name>:integrate` and `<name>:publish`.
+        self.name = name
         self.lease = lease
         self.transport = transport
         self.worktrees_root = execution_broker.resolve_path(worktrees_root)
@@ -354,7 +358,7 @@ class WorldTurnCheckpoint:
         ref = self.transport.remote_ref
         # The fetch is an observation. A refused merge must keep observing
         # both writers so that a changed remote or a cleared path can unblock it.
-        owner = "world:integrate"
+        owner = f"{self.name}:integrate"
         for _round in range(2):
             with ExitStack() as integration_attempt:
                 with self.lease:
@@ -369,7 +373,7 @@ class WorldTurnCheckpoint:
                     integration_attempt.enter_context(self.state.attempts.attempting(attempt))
                     if fast_forward:
                         self._apply_revision(remote)
-                        self.state.attempts.settle(Attempt("world:publish"), "moved")
+                        self.state.attempts.settle(Attempt(f"{self.name}:publish"), "moved")
                         return None
                     integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
                     self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
@@ -391,9 +395,9 @@ class WorldTurnCheckpoint:
         else:
             raise WorldUpdatePending("world moved while taking in its remote; retried next pass")
         if head == remote:
-            self.state.attempts.settle(Attempt("world:publish"), "moved")
+            self.state.attempts.settle(Attempt(f"{self.name}:publish"), "moved")
             return None
-        with self.state.attempts.attempting(Attempt("world:publish", f"{head}:{remote}")):
+        with self.state.attempts.attempting(Attempt(f"{self.name}:publish", f"{head}:{remote}")):
             self.transport.fetch_from_agent(self.world.root, self.broker,
                                             f"+{head}:refs/steward/world/published")
             if not self.transport.push_candidate(head, remote):

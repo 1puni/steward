@@ -212,9 +212,11 @@ def test_world_presence_is_the_only_configuration_state() -> None:
         {"identity": {"name": "t", "slug": "t"}, "world": {}}
     )
 
-    assert disabled.world is None
-    assert configured.world is not None
-    assert configured.world.root == "/var/lib/steward/world"
+    assert disabled.conversations is None and not disabled.repositories
+    assert configured.conversations.repository == "world"
+    assert configured.repositories["world"].path == "/var/lib/steward/world"
+    assert configured.repositories["world"].remote_url is None
+    assert not configured.requires_execution_boundary
     with pytest.raises(ValidationError, match="enabled"):
         StewardConfig.model_validate(
             {
@@ -245,7 +247,7 @@ def test_health_bind_and_ack_defaults() -> None:
     config = StewardConfig.model_validate({"identity": {"name": "t", "slug": "t"}})
     assert config.controller.health_bind is None
     assert config.provider.family_order == ("codex", "claude", "glm")
-    assert config.world is None
+    assert config.conversations is None
     assert config.execution.user is None
     assert config.telegram is None
 
@@ -646,7 +648,8 @@ def test_world_rhythm_requires_a_world_and_a_writing_procedure():
     base = dict(identity=dict(name="test", slug="test"), world=dict(root="/srv/world"),
                 procedures={"sleep": procedure | {"access": "workspace-write"}},
                 rhythms={"sleep": rhythm})
-    assert StewardConfig.model_validate(base).rhythms["sleep"].input == "world"
+    normalized = StewardConfig.model_validate(base).rhythms["sleep"]
+    assert (normalized.input, normalized.mode) == ("repositories/world/main", "conversation")
     with pytest.raises(ValidationError, match="requires a configured world"):
         StewardConfig.model_validate(base | {"world": None})
     with pytest.raises(ValidationError, match="workspace-write procedure"):

@@ -45,7 +45,7 @@ def test_configured_reconciliation_adds_policy_to_the_entry_prompt():
     plain = inspector.render_prompt("world-repair")
     configured = inspector.render_prompt("world-repair-configured")
     assert configured["prompt"].startswith(plain["prompt"] + "\n\n")
-    assert configured["prompt"].endswith("<configured world.reconcile procedure instructions>")
+    assert configured["prompt"].endswith("<configured repository reconcile procedure instructions>")
     assert "No instance configuration is loaded" in configured["reads"]
 
 

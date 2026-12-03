@@ -854,7 +854,10 @@ def test_every_started_run_kind_shares_the_controllers_reference_reader(tmp_path
             daemon.stop()
     reader = given["ConversationService"]
     assert isinstance(reader, References) and given["TaskRunner"] is reader
-    assert set(reader.repositories) == set(config.repositories)
+    # The legacy world loads as a repository with no remote: it has no
+    # published history to read, so only the others are the reader's.
+    assert set(reader.repositories) == {
+        name for name, repository in config.repositories.items() if repository.remote_url is not None}
 
 
 def test_rhythm_list_shows_quiet_policy_and_configured_runs_without_history(tmp_path):
@@ -1311,7 +1314,8 @@ def test_world_notices_refresh_only_scoped_repository_labels(tmp_path, monkeypat
     assert ran.count('repository-reader:company') == 1
 
 
-def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, monkeypatch):
+@pytest.mark.parametrize('repository', ['world', 'notes'])
+def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, monkeypatch, repository):
     config = _config(tmp_path)
     state = StateDatabase(config.provider.state_db)
     callbacks, exchanges = [], []
@@ -1325,6 +1329,7 @@ def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, m
         exchanges.append(head[0])
         remote[0] = head[0]
     checkpoint = SimpleNamespace(
+        name=repository,
         transport=SimpleNamespace(remote_url='git@github-webel:one/org-world.git',
                                   branch='main', observed_tip=lambda: (remote[0], None)),
         world=SimpleNamespace(input_cursor=lambda: head[0]), converge=converge)
@@ -1334,7 +1339,8 @@ def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, m
     def exchanged():
         ran.clear()
         step()
-        return 'world:remote' in ran
+        # The exchange is its repository's own owner, named for it.
+        return f'{repository}:remote' in ran
     assert exchanged()
     assert not exchanged()
     callbacks[0]([{'repository': 'unrelated/org-world', 'ref': 'refs/heads/main'}])

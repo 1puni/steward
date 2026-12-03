@@ -310,12 +310,12 @@ def test_explicit_world_lock_is_shared_without_sharing_its_namespace(
 
     broker = UntrustedExecutionBroker.for_steward(config)
 
-    assert broker._protected_paths["world lock directory"] == (
+    assert broker._protected_paths["repository 'world' lock directory"] == (
         tmp_path / "controller-lock"
     )
-    assert "world lock" not in broker._protected_paths
+    assert "repository 'world' lock" not in broker._protected_paths
     assert broker._shared_lock_files == {
-        "world lock": tmp_path / "controller-lock" / "world.lock"
+        "repository 'world' lock": tmp_path / "controller-lock" / "world.lock"
     }
 
 
