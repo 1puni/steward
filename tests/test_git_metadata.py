@@ -61,6 +61,15 @@ def test_included_config_fifo_cannot_outlive_deadline(repository):
     assert time.monotonic() - start < 3
 
 
+def _process_exited(pid):
+    try:
+        status = Path(f'/proc/{pid}/stat').read_text()
+    except FileNotFoundError:
+        # The process can be reaped between any check and the read.
+        return True
+    return status.rsplit(')', 1)[1].split()[0] == 'Z'
+
+
 def test_controller_death_leaves_only_bounded_supervisor(repository):
     fifo = repository / 'blocked-config'
     os.mkfifo(fifo)
@@ -87,9 +96,8 @@ run_metadata(('rev-parse', '--show-toplevel'), cwd=sys.argv[1], timeout=1,
         assert supervisor is not None
         controller.kill()
         controller.communicate(timeout=3)
-        status = Path(f'/proc/{supervisor}/stat')
         deadline = time.monotonic() + 3
-        while status.exists() and status.read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+        while not _process_exited(supervisor):
             assert time.monotonic() < deadline, 'orphan supervisor exceeded its deadline'
             time.sleep(.01)
     finally:
@@ -164,8 +172,7 @@ run_metadata(('rev-parse', '--show-toplevel'), cwd=sys.argv[1], timeout=30,
         controller.send_signal(signal.SIGINT)
         controller.communicate(timeout=3)
         for pid in descendants:
-            status = Path(f'/proc/{pid}/stat')
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            assert _process_exited(pid)
     finally:
         if controller.poll() is None:
             controller.kill()
