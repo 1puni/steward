@@ -656,6 +656,12 @@ class ChangeGuard(BaseModel):
         description="Run even without new input once the last run is this old")
 
 
+#: How many times a world rhythm with a repair owner continues a held run by
+#: itself. Each attempt is one failing health observation, so its incident
+#: policy must reach a repair within the original attempt and these.
+HELD_CONTINUATIONS = 3
+
+
 class ProcedureRhythmConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     # Exactly one of `schedule` or `after`: a world rhythm may run in each
@@ -680,6 +686,11 @@ class ProcedureRhythmConfig(BaseModel):
     # An executable the agent runs in the accepted world, once per interval
     # the rhythm has not yet run: exit 0 is an event, 1 is none. Also OR.
     watch: str | None = None
+    # The repository that owns this world rhythm's mechanism. A held run or a
+    # failing watch is then a failed health observation: a hold continues by
+    # itself, and only one that outlasts its transient rechecks admits a
+    # bounded repair task there, under the instance's incident policy.
+    repair: str | None = None
 
     @model_validator(mode="after")
     def validates_workdir(self):
@@ -771,6 +782,17 @@ class StewardConfig(BaseModel):
         for rhythm in self.rhythms.values():
             if rhythm.procedure not in self.procedures:
                 raise ValueError("rhythm names an unknown procedure")
+            if rhythm.repair is not None and (rhythm.input != "world"
+                                              or rhythm.repair not in self.repositories):
+                raise ValueError("rhythm repair names a configured repository for a world rhythm")
+            # A held run is observed only when it runs: a policy that needs more
+            # failures than the held attempts make would never admit a repair.
+            policy = self.incident_policy
+            if (rhythm.repair is not None
+                    and policy.confirm_after_failures + policy.transient_retries > HELD_CONTINUATIONS + 1):
+                raise ValueError(
+                    f"rhythm repair needs an incident policy that reaches repair within "
+                    f"{HELD_CONTINUATIONS + 1} failures (confirm_after_failures + transient_retries)")
             if rhythm.input == "world":
                 if rhythm.workdir is not None:
                     raise ValueError("a world rhythm takes no organisation workdir")

@@ -1569,7 +1569,10 @@ class StateDatabase:
         # Work that reached the remote is not withdrawable.
         if task.status is TaskStatus.RUNNING:  # a live slice, or a candidate in publication
             self.tasks.hold(task.task_id, "cancelled", "probe recovered")
-        elif task.status in {TaskStatus.PROPOSED, TaskStatus.QUEUED, TaskStatus.BLOCKED}:
+        # A repair waiting on a question asks about a cause that is gone; a
+        # waiting escalation stays the operator's to close.
+        elif (task.status in {TaskStatus.PROPOSED, TaskStatus.QUEUED, TaskStatus.BLOCKED}
+              or (task.status is TaskStatus.WAITING and task.origin_kind is TaskOriginKind.INCIDENT_REPAIR)):
             self.tasks.hold(task.task_id, "cancelled", "probe recovered before incident work completed")
 
     #: A repair task can only have run so many slices before a policy that
@@ -1839,7 +1842,8 @@ class StateDatabase:
                 f"Repair pipeline {pipeline}",
                 f"Pipeline {pipeline} is unhealthy. Latest probe: "
                 f"{normalized_details}. Diagnose the cause and implement the "
-                "smallest durable repair.",
+                "smallest durable repair. If the cause was transient and has "
+                "already cleared, change nothing and say so.",
                 priority=5,
             )
             admission = self._insert_task(

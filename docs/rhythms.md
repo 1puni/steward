@@ -417,6 +417,27 @@ earlier self-retrying hold never silences it. A continuation that cannot be queu
 delays only its own rhythm, for the same thirty minutes. From October 10 to November
 14, 2026, llmpsych's five world rhythms sat held on a usage limit and an expired
 login that had both long cleared, and the hourly stall alert said so 250 times.
+
+A world rhythm may name a repository that owns its mechanism, `repair:
+<repository>`. Its runs then become health observations of a `rhythm-<name>`
+incident under the instance's `incident_policy`, and a hold that ran native
+work continues by itself too: thirty minutes after its latest attempt, at most
+three times, each continuation reconciling retained work exactly as `/rhythm
+run` does. A provider at capacity mid-turn is gone within the hour, and
+without this one such refusal held a nightly rhythm, and the one chained after
+it, for two nights. A hold that outlasts the policy's transient rechecks admits
+one bounded repair task in the named repository, whose brief says to change
+nothing when the cause has already cleared. Past three continuations only a
+landed repair earns one more attempt, whose outcome resolves or escalates the
+incident, and the operator hears the hold under its own interval key as before.
+An accepted run resolves the incident; a hold that cleared by itself before any
+repair was admitted is said to no one. A held run is observed only when it
+runs, so a rhythm with `repair` refuses an incident policy whose
+`confirm_after_failures + transient_retries` exceeds the four observations its
+attempts make. Each incident transition is its own notice, keyed by the observation
+that made it, so an opening and the same day's recovery are both said. A
+recovery also cancels a repair still waiting on a question, since the question
+is about a cause that is gone.
 A held interval prevents newer intervals of that rhythm from replacing
 it, while unrelated rhythms remain eligible. Only a later *accepted* interval
 settles an older interrupted one, because a procedure reads from its own cursor
@@ -501,7 +522,12 @@ Exit 0 is an event, and its output is appended to the turn's instructions as
 what woke it. Exit 1 is nothing to do. Anything else, including a timeout after
 30 seconds, means the watch is broken: the interval runs no model, `/rhythm
 list` shows `input_unobserved`, and the incidents topic is told, because a
-watch that fails quietly looks exactly like a quiet mailbox. The interval is the
+watch that fails quietly looks exactly like a quiet mailbox. With a `repair`
+repository, a failed watch is instead an observation of a `watch-<name>`
+incident: transient failures get the policy's bounded rechecks, a persistent
+failure admits one repair task, and an exhausted repair is escalated. A
+readable watch (exit 0 or 1) resolves that incident, separately from any held
+run of the rhythm. The interval is the
 watch's period, so a 300-second schedule notices mail within five minutes.
 
 The cursor is world state the rhythm itself maintains, not harness state: the

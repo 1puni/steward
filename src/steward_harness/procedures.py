@@ -8,13 +8,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import UTC, datetime
 
 from steward_harness.attempts import Attempt
 from steward_harness.cognition import NO_PROVIDER_PREFIX
+from steward_harness.config.schema import HELD_CONTINUATIONS
 from steward_harness.git_transport import GitTransportError
 from steward_harness.lease import Busy, Lease
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
@@ -517,6 +519,7 @@ class Procedures:
         # edit, held Sleep, News and Finance for five days.
         if self.state.paused():
             return
+        self.continue_held_world_rhythms()
         for name, key in self.due_world_rhythms():
             # A deferred interval is asked again after a growing wait, not on
             # every pass, and the operator hears once if it does not clear.
@@ -524,6 +527,79 @@ class Procedures:
                 continue
             if self.run_world_rhythm(conversations, name, key) in {"ran", "busy"}:
                 return
+
+    # A held rhythm with a repair owner continues by itself: a provider at
+    # capacity or a usage window is gone within the hour, and the continuation
+    # reconciles retained work exactly as `/rhythm run` does. One "model at
+    # capacity" mid-turn once held a nightly rhythm, and the one chained after
+    # it, for two nights because only an operator could say "try again".
+    _HELD_CONTINUATION_BACKOFF = 1800
+    _HELD_CONTINUATIONS = HELD_CONTINUATIONS
+
+    def continue_held_world_rhythms(self, *, now=None):
+        """Continue held obligations a repair owner watches, within bounds."""
+        now = time.time() if now is None else now
+        for name, observed in self.world_rhythm_observations(now=now).items():
+            if self._continuable(name, observed, now):
+                log.info("world rhythm %s continues its held obligation automatically: %s",
+                         observed["event"], self.continue_world_rhythm(name, now=now))
+
+    def held_continuation_due(self, observations, *, now=None):
+        """Whether the world worker must wake for a held obligation alone."""
+        if self.state.paused():
+            return False
+        now = time.time() if now is None else now
+        return any(self._continuable(name, observed, now) for name, observed in observations.items())
+
+    def _continuable(self, name, observed, now):
+        # The bound is the obligation's own attempts, which are durable turns:
+        # a restart neither forgets nor resets it.
+        if (self.config.rhythms[name].repair is None or observed["progress"] != "held"
+                or self.state.rhythm_paused(name) or observed["updated"] is None
+                or now - observed["updated"] < self._HELD_CONTINUATION_BACKOFF):
+            return False
+        index = int(observed["event"].split(":")[2])
+        attempts = rhythm_attempts(self.state.rhythm_turns(ConversationId(f"rhythm:{name}")))[index]
+        # Past its own bounds, only a landed repair earns one more attempt;
+        # that attempt's outcome resolves or escalates the incident.
+        return len(attempts) <= self._HELD_CONTINUATIONS or self._repair_landed(name)
+
+    def _repair_landed(self, name):
+        incident = self.state.get_incident(f"rhythm-{name}")
+        return bool(incident and incident.repair_task_id
+                    and self.state.tasks.get(incident.repair_task_id).status is TaskStatus.DONE)
+
+    def _observe_rhythm_health(self, name, healthy, details, *, source="rhythm"):
+        """A world rhythm's runs are its health; incident policy decides any repair."""
+        rhythm = self.config.rhythms[name]
+        if rhythm.repair is None:
+            return
+        pipeline = f"{source}-{name}"
+        before = self.state.get_incident(pipeline)
+        if healthy and before is None:
+            return
+        observed_at = datetime.now(UTC).isoformat()
+        try:
+            notice = self.state.observe_incident(
+                pipeline=pipeline, repository=rhythm.repair, healthy=healthy, details=details,
+                observed_at=observed_at, rule=self.config.incident_policy,
+                automatic_repair=True, provider=self.config.provider.default_family,
+                profile=self.config.provider.default_profile,
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            # Health bookkeeping must not take the rhythm worker with it; the
+            # run's own hold or receipt is already recorded.
+            log.error("rhythm %s health observation failed: %s", pipeline, error)
+            return
+        # A hold that cleared by itself, before any repair was admitted, is no
+        # one's business. Each transition is said once: keyed by the pipeline
+        # alone, the report of a condition with no input of its own is said
+        # once per UTC day, so a repair opened in the morning would silence
+        # the same day's recovery.
+        unrepaired = before is not None and before.repair_task_id is None and before.status.value in {
+            "healthy", "failing", "confirmed"}
+        if notice and not (healthy and unrepaired):
+            self.alert(f"incident:{pipeline}:{observed_at}", notice)
 
     def _world_changed(self, name, paths, sources=()):
         """Did paths or turn sources change since this rhythm's last accepted run?
@@ -556,8 +632,14 @@ class Procedures:
             woke, detail = None, str(error)
         if woke is None:
             log.error("rhythm %s watch failed: %s", name, detail[-600:])
-            self.alert(f"watch:{name}", f"⚠️ The {name} rhythm's watch failed, so it cannot "
-                       f"wake: {detail[-600:]}")
+            if self.config.rhythms[name].repair is None:
+                self.alert(f"watch:{name}", f"⚠️ The {name} rhythm's watch failed, so it cannot "
+                           f"wake: {detail[-600:]}")
+        self._observe_rhythm_health(
+            name, woke is not None,
+            f"Watch {command}: {detail[-600:]}" if woke is None else f"Watch {command} readable",
+            source="watch",
+        )
         self._watched[name] = (index, woke)
         return woke
 
@@ -718,6 +800,10 @@ class Procedures:
                     owner, source, "harness:rhythm", f"Scheduled {name} rhythm ({key}).")
                 self.state.interrupt_turn(failed.turn_id, str(error))
             log.error("world rhythm %s held: %s", key, error)
+            self._observe_rhythm_health(name, False, f"{key} held: {str(error)[-600:]}")
+            attempts = rhythm_attempts(self.state.rhythm_turns(owner)).get(index, [])
+            if rhythm.repair is not None and len(attempts) <= self._HELD_CONTINUATIONS:
+                return "ran"  # It continues by itself; a lasting hold reaches incident policy.
             # A refusal by every provider is retried by itself and said once a
             # day per rhythm. Any other hold needs the operator and keeps its
             # own key, so an earlier "retried by itself" never silences it.
@@ -741,4 +827,5 @@ class Procedures:
                                   and str(result.turn_id) not in self.state.notification_sources()),
             "recorded_at": time.time(),
         })
+        self._observe_rhythm_health(name, True, f"{key} accepted")
         return "ran"
