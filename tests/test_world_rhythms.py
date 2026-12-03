@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -1570,6 +1571,19 @@ def test_configuration_refuses_a_repair_owner_it_cannot_route(tmp_path):
         StewardConfig.model_validate(config | {"rhythms": {"review": review}})
 
 
+def test_configuration_refuses_a_repair_policy_held_runs_cannot_reach(tmp_path):
+    config = _night(tmp_path, tmp_path / "world", {"sleep": CHAIN["sleep"] | {"repair": "app"}}).model_dump()
+    # The original attempt and three continuations make four observations.
+    StewardConfig.model_validate(config | {"incident_policy": {"confirm_after_failures": 3,
+                                                               "transient_retries": 1}})
+    with pytest.raises(ValueError, match="reaches repair within 4 failures"):
+        StewardConfig.model_validate(config | {"incident_policy": {"confirm_after_failures": 4,
+                                                                   "transient_retries": 1}})
+    # Without a repair owner the incident policy is the pipelines' alone.
+    del config["rhythms"]["sleep"]["repair"]
+    StewardConfig.model_validate(config | {"incident_policy": {"confirm_after_failures": 9}})
+
+
 def _repaired(tmp_path, cognition):
     state, checkpoint, service, cognition = runtime(tmp_path, cognition)
     config = _night(tmp_path, checkpoint.world.root, {"sleep": CHAIN["sleep"] | {"repair": "app"}})
@@ -1601,6 +1615,43 @@ def test_a_transient_hold_continues_by_itself_and_touches_nothing(tmp_path):
     assert state.result_receipt("rhythm:sleep:20")
     assert alerts == [] and state.tasks.all() == []
     assert state.get_incident("rhythm-sleep").status.value == "healthy"
+
+
+def test_a_confirmed_hold_that_clears_before_any_repair_is_said_to_no_one(tmp_path):
+    class AtCapacityTwice(EditingCognition):
+        def run(self, request, *, execution_id=None):
+            if self.calls < 2:
+                self.calls += 1
+                request()
+                raise RuntimeExecutionError("Selected model is at capacity.")
+            return super().run(request, execution_id=execution_id)
+
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, AtCapacityTwice())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    procedures.continue_held_world_rhythms(now=time.time() + 3600)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.get_incident("rhythm-sleep").status.value == "confirmed"
+    procedures.continue_held_world_rhythms(now=time.time() + 3600)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.result_receipt("rhythm:sleep:20")
+    assert state.get_incident("rhythm-sleep").status.value == "healthy"
+    assert alerts == [] and state.tasks.all() == []
+
+
+def test_a_paused_controller_wakes_no_worker_and_a_failed_observation_stays_contained(tmp_path):
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, AtCapacityOnce())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    observations = procedures.world_rhythm_observations(now=time.time() + 3600)
+    assert procedures.held_continuation_due(observations, now=time.time() + 3600)
+    state.set_paused(True)
+    assert not procedures.held_continuation_due(observations, now=time.time() + 3600)
+    state.set_paused(False)
+
+    def broken(**_):
+        raise sqlite3.OperationalError("database is locked")
+
+    state.observe_incident = broken
+    procedures._observe_rhythm_health("sleep", False, "held")  # Logged, not raised.
 
 
 def test_a_lasting_hold_admits_one_bounded_repair_and_then_tells_the_operator(tmp_path):

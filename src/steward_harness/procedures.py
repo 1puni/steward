@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from datetime import UTC, datetime
 
 from steward_harness.attempts import Attempt
 from steward_harness.cognition import NO_PROVIDER_PREFIX
+from steward_harness.config.schema import HELD_CONTINUATIONS
 from steward_harness.git_transport import GitTransportError
 from steward_harness.lease import Busy, Lease
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
@@ -532,7 +534,7 @@ class Procedures:
     # capacity" mid-turn once held a nightly rhythm, and the one chained after
     # it, for two nights because only an operator could say "try again".
     _HELD_CONTINUATION_BACKOFF = 1800
-    _HELD_CONTINUATIONS = 3
+    _HELD_CONTINUATIONS = HELD_CONTINUATIONS
 
     def continue_held_world_rhythms(self, *, now=None):
         """Continue held obligations a repair owner watches, within bounds."""
@@ -544,6 +546,8 @@ class Procedures:
 
     def held_continuation_due(self, observations, *, now=None):
         """Whether the world worker must wake for a held obligation alone."""
+        if self.state.paused():
+            return False
         now = time.time() if now is None else now
         return any(self._continuable(name, observed, now) for name, observed in observations.items())
 
@@ -575,17 +579,26 @@ class Procedures:
         if healthy and before is None:
             return
         observed_at = datetime.now(UTC).isoformat()
-        notice = self.state.observe_incident(
-            pipeline=pipeline, repository=rhythm.repair, healthy=healthy, details=details,
-            observed_at=observed_at, rule=self.config.incident_policy,
-            automatic_repair=True, provider=self.config.provider.default_family,
-            profile=self.config.provider.default_profile,
-        )
-        # A transient hold that cleared by itself is no one's business. Each
-        # transition is said once: keyed by the pipeline alone, the report of
-        # a condition with no input of its own is said once per UTC day, so a
-        # repair opened in the morning would silence the same day's recovery.
-        if notice and not (healthy and before.status.value in {"healthy", "failing"}):
+        try:
+            notice = self.state.observe_incident(
+                pipeline=pipeline, repository=rhythm.repair, healthy=healthy, details=details,
+                observed_at=observed_at, rule=self.config.incident_policy,
+                automatic_repair=True, provider=self.config.provider.default_family,
+                profile=self.config.provider.default_profile,
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            # Health bookkeeping must not take the rhythm worker with it; the
+            # run's own hold or receipt is already recorded.
+            log.error("rhythm %s health observation failed: %s", pipeline, error)
+            return
+        # A hold that cleared by itself, before any repair was admitted, is no
+        # one's business. Each transition is said once: keyed by the pipeline
+        # alone, the report of a condition with no input of its own is said
+        # once per UTC day, so a repair opened in the morning would silence
+        # the same day's recovery.
+        unrepaired = before is not None and before.repair_task_id is None and before.status.value in {
+            "healthy", "failing", "confirmed"}
+        if notice and not (healthy and unrepaired):
             self.alert(f"incident:{pipeline}:{observed_at}", notice)
 
     def _world_changed(self, name, paths, sources=()):

@@ -430,8 +430,11 @@ one bounded repair task in the named repository, whose brief says to change
 nothing when the cause has already cleared. Past three continuations only a
 landed repair earns one more attempt, whose outcome resolves or escalates the
 incident, and the operator hears the hold under its own interval key as before.
-An accepted run resolves the incident; a hold that cleared by itself is said to
-no one. Each incident transition is its own notice, keyed by the observation
+An accepted run resolves the incident; a hold that cleared by itself before any
+repair was admitted is said to no one. A held run is observed only when it
+runs, so a rhythm with `repair` refuses an incident policy whose
+`confirm_after_failures + transient_retries` exceeds the four observations its
+attempts make. Each incident transition is its own notice, keyed by the observation
 that made it, so an opening and the same day's recovery are both said. A
 recovery also cancels a repair still waiting on a question, since the question
 is about a cause that is gone.
