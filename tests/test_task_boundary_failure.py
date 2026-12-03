@@ -7,7 +7,7 @@ import pytest
 from steward_harness.runtime.contracts import RuntimeExecutionError
 from steward_harness.runtime.execution import ExecutionBoundaryUnavailable
 from steward_harness.state import CheckpointDisposition
-from steward_harness.task_runner import TaskRunner, _boundary_failed
+from steward_harness.task_runner import TaskRunner, WorkNotRetained, _boundary_failed
 
 
 @pytest.mark.parametrize('wrapped', [False, True, 'oserror'])
@@ -137,3 +137,42 @@ def test_deferred_storage_leaves_the_task_queued_without_ending_the_controller(t
     runner._run_owned = Mock(return_value='task')
     assert runner.prepare('task') == 'task'
     runner._run_owned.assert_called_once()
+
+
+@pytest.mark.parametrize('failure', [TimeoutError('task Git fetch timed out after 900 s'),
+                                     RuntimeError('task Git fetch failed (exit 128): no space')])
+@pytest.mark.parametrize('executed', [True, False])
+def test_work_that_cannot_be_retained_blocks_the_task_once(failure, executed):
+    """2026-12-01: the retention was tried again in the error path, and that one was uncaught."""
+    task = SimpleNamespace(repository='repo', procedure=None, branch='tasks/task',
+                           session_id='owner', task_id='task', work_sha='prior')
+    tasks = SimpleNamespace(get=Mock(return_value=task), cancelled=Mock(return_value=False),
+                            finish_slice=Mock(), change=Mock(), retain_work=Mock(side_effect=failure))
+    runner = object.__new__(TaskRunner)
+    runner.state = SimpleNamespace(tasks=tasks)
+    runner.repositories = {'repo': SimpleNamespace(path='/fixture')}
+    runner.broker = object()
+    runner._stopping = Mock()
+    runner._stopping.is_set.return_value = False
+    checkpoint = SimpleNamespace(stage=Mock(), commit=Mock())
+    runner._open_worktree = Mock(return_value=(None, '/fixture', checkpoint))
+    runner._work = Mock(return_value=(CheckpointDisposition.IDLE, None, None)) if executed else Mock(
+        side_effect=OSError('worktree unavailable'))
+
+    import steward_harness.task_runner as task_runner
+    original = task_runner.run_agent_git
+    task_runner.run_agent_git = Mock(return_value=SimpleNamespace(returncode=0, stdout='0' * 40 + '\n'))
+    try:
+        assert runner._run_owned('task', 'revision') == 'task'
+    finally:
+        task_runner.run_agent_git = original
+    # One transfer, not a second one from the handler of the first.
+    tasks.retain_work.assert_called_once()
+    tasks.finish_slice.assert_called_once()
+    result = tasks.finish_slice.call_args.kwargs
+    assert result['disposition'] == CheckpointDisposition.BLOCKED
+    assert not result.get('work_sha')
+    assert result['detail'].startswith('work not retained in the task store: task Git fetch')
+    if executed:
+        checkpoint.commit.assert_not_called()
+
