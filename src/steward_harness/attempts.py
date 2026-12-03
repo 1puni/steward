@@ -34,6 +34,16 @@ HELD = ("refused", "unmoved")
 REPROBE_SECONDS = 86_400
 #: The longest wait between attempts nobody answered.
 BACKOFF_CAP_SECONDS = 3600
+#: How the detail of a fault begins: an error that left a worker and ended the
+#: controller, as distinct from an answer the work itself returned.
+FAULT = "fault: "
+#: Work that runs a model writes its own record, so its input moves under it
+#: and no hold on an input stops it. After this many faults in a row it is
+#: held whatever its input.
+FAULT_LIMIT = 2
+#: The least wait after a fault nobody answered. Every repeat costs a start,
+#: and a supervisor that bounds starts per hour turns a fast loop into an outage.
+FAULT_WAIT_SECONDS = 900
 
 DDL = """
 CREATE TABLE IF NOT EXISTS attempts (
@@ -109,11 +119,17 @@ def unreachable(error: BaseException) -> bool:
 def decide(attempt: Attempt, last: Last | None, now: float,
            spent: int = 0, limit: int = 8) -> Wait | Hold | None:
     """Why this attempt must not run now, or None when it may."""
+    faulted = last is not None and last.detail.startswith(FAULT)
+    if faulted and attempt.model and last.count >= FAULT_LIMIT:
+        return Hold(last.detail)
     if last is not None and last.input == attempt.input:
         if last.outcome in HELD and (attempt.model or now - last.at <= REPROBE_SECONDS):
             return Hold(last.detail)
-        if last.outcome == "unreachable" and now < last.at + backoff(last.count):
-            return Wait(last.at + backoff(last.count))
+        wait = backoff(last.count)
+        if faulted:
+            wait = max(wait, FAULT_WAIT_SECONDS)
+        if last.outcome == "unreachable" and now < last.at + wait:
+            return Wait(last.at + wait)
     if attempt.model and spent >= limit:
         return Hold(f"{spent} model starts since {attempt.cause}")
     return None
@@ -152,8 +168,13 @@ class Attempts:
     def due(self, attempt: Attempt) -> bool:
         return self.verdict(attempt) is None
 
-    def settle(self, attempt: Attempt, outcome: Outcome, detail: str = "", *, report_hold: bool = True) -> None:
-        """Record how an attempt ended, and say a new hold once."""
+    def settle(self, attempt: Attempt, outcome: Outcome, detail: str = "", *,
+               report_hold: bool = True, fault: bool = False) -> None:
+        """Record how an attempt ended, and say a new hold once.
+
+        `fault` says the work did not end at all: an error left its worker.
+        Faults in a row are counted across inputs.
+        """
         previous = self.last(attempt.owner)
         if outcome == "moved":
             if previous is not None:
@@ -165,13 +186,27 @@ class Attempts:
         # across inputs; a refusal is a fact about one input.
         repeated = (previous is not None and previous.outcome == outcome
                     and (outcome == "unreachable" or previous.input == attempt.input))
+        detail = redact_command_output(detail, tail=True) or outcome
+        owner = attempt.owner
+        twice = False
+        if fault:
+            detail = FAULT + detail
+            again = previous is not None and previous.detail.startswith(FAULT)
+            twice = again and attempt.model and previous.count + 1 == FAULT_LIMIT
+            if again and attempt.model:
+                # Held from here whatever it was: the hold is what /status lists.
+                outcome = "refused"
+            repeated = again and (repeated or attempt.model)
         count = previous.count + 1 if repeated else 1
         now = datetime.fromtimestamp(time.time(), UTC).isoformat()
         first_at = previous.first_at if repeated else now
-        detail = redact_command_output(detail, tail=True) or outcome
-        owner = attempt.owner
         notice = None
-        if outcome in HELD and not repeated and report_hold:
+        if twice and report_hold:
+            notice = (
+                f"⚠️ Held {owner}: it ended the controller {count} times in a row, last with {detail}\n"
+                "Its own record moved in between, so it is held whatever its input, "
+                f"until `/retry {owner}`.")
+        elif outcome in HELD and not repeated and report_hold:
             notice = (
                 f"⚠️ Held {owner}: {detail}\n"
                 + (f"Caused by {attempt.cause}. " if attempt.cause else "")
