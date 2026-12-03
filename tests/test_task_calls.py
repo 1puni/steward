@@ -784,3 +784,46 @@ def test_only_a_telegram_turn_with_the_capability_is_shown_the_telegram_operatio
     (telegram, telegram_operations), (desk, desk_operations) = prompts
     assert '- telegram: operation, action' in telegram and 'telegram' in telegram_operations
     assert 'telegram' not in desk.lower() and 'telegram' not in desk_operations
+
+
+def test_listing_reads_the_store_once_however_many_tasks_it_holds(tmp_path, monkeypatch):
+    """A listing is one snapshot, not one ref listing and one lock scan per task.
+
+    With about 700 tasks and 500 task locks the per-task loop ran a minute
+    with the task lease held, so the tool timed out and task intake deferred.
+    """
+    import steward_harness.task_store as task_store
+    from steward_harness.task_lock import task_lock
+
+    state = StateDatabase(tmp_path / 'state.db')
+    state.tasks.repositories = {'app', 'gone'}
+    owner = state.open_conversation(ConversationId('telegram:owner'),
+                                    provider='codex', profile='balanced')
+    turn, _ = state.start_turn(owner.conversation_id, 'event', 'operator', 'work')
+    calls = TaskCalls(state, turn.turn_id)
+    mine = [calls(submission(f'k{n}') | {'title': f'Task {n}'})['task_id'] for n in range(6)]
+    state.tasks.create(TaskSpec('app', 'Theirs', 'Private'), owner='telegram:other')
+    state.tasks.create(TaskSpec('gone', 'Unauthorized', 'Elsewhere'), owner='telegram:owner')
+    state.tasks.repositories = {'app'}
+    state.tasks.locks_root.mkdir(exist_ok=True)
+    for task_id in mine:
+        (state.tasks.locks_root / f'{task_id}.lock').touch()
+
+    calls({'operation': 'list'})  # every record is now known by its revision
+    git_calls, scans = [], []
+    git, scan = state.tasks.git, task_store.locked_tasks
+    monkeypatch.setattr(state.tasks, 'git', lambda *a, **k: git_calls.append(a[0]) or git(*a, **k))
+    monkeypatch.setattr(task_store, 'locked_tasks',
+                        lambda *a, **k: scans.append(a[1:]) or scan(*a, **k))
+    with task_lock(state.tasks.locks_root, mine[0]):
+        listed = calls({'operation': 'list'})
+    assert sorted(row['task_id'] for row in listed['tasks']) == sorted(mine)
+    assert {row['task_id']: row['status'] for row in listed['tasks']}[mine[0]] == 'running'
+    assert git_calls == ['for-each-ref']
+    assert scans == [(None,)]
+
+    scans.clear()
+    assert state.tasks.get(TaskId(mine[1])).status.value == 'queued'
+    assert scans == [([TaskId(mine[1])],)]  # one task probes one lock
+    with task_lock(state.tasks.locks_root, mine[1]):
+        assert state.tasks.get(TaskId(mine[1])).status.value == 'running'
