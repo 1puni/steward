@@ -338,7 +338,7 @@ class _ClaudeLifecycle:
 class ClaudeInputStream:
     """One candidate writer, closed after every offered command and its result."""
 
-    def __init__(self, request: RuntimeRequest, lifecycle: _ClaudeLifecycle):
+    def __init__(self, request: RuntimeRequest, lifecycle: _ClaudeLifecycle, *, attest: bool = False):
         self.request = request
         self.lifecycle = lifecycle
         self.writer: ProcessInput | None = None
@@ -364,6 +364,9 @@ class ClaudeInputStream:
         # The message each (sub)agent is streaming: a usage delta names no message.
         self.streaming: dict[object, object] = {}
         self.text_model: str | None = None
+        # Only Anthropic's own endpoint is held to the answering model; the
+        # adapter says so from its family, never from a display name.
+        self.attest = attest and request.text_only
         self.synthetic = False
         self.lock = RLock()
 
@@ -445,7 +448,7 @@ class ClaudeInputStream:
         event = self.lifecycle.decode(line)
         if self.request.text_only:
             reject_claude_tools(event)
-            if event.get("type") == "assistant" and self.lifecycle.provider == "claude":
+            if event.get("type") == "assistant" and self.attest:
                 self._attest(event)
             if event.get("type") == "result" and isinstance(event.get("result"), str) and len(event["result"]) > _MAX_RESPONSE_CHARS:
                 raise RuntimeExecutionError("Text-only output exceeded limit")
@@ -704,20 +707,25 @@ class ClaudeRuntime:
                 environment["CLAUDE_CODE_PROJECT_DIR_NAME"] = "steward"
             return self._execute(request, session_id, environment, resume=workspace.resume)
 
+    def _stream(self, request, session_id, token=None) -> ClaudeInputStream:
+        """The input stream and lifecycle one call reads its output through."""
+        lifecycle = _ClaudeLifecycle(
+            session_id,
+            self.display_name,
+            sensitive_event_value=token,
+            on_progress=request.on_progress,
+            allow_empty_output=request.allow_empty_output,
+        )
+        return ClaudeInputStream(request, lifecycle, attest=self.family == "claude")
+
     def _execute(self, request, session_id, environment, *, resume=None):
         command = self._command(request, resume or session_id,
                                 native_tmp=environment.get("CLAUDE_CODE_TMPDIR"))
         if request.sandbox_mode == "workspace-write":
             environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         # Any configured router token must never survive into recorded events.
-        lifecycle = _ClaudeLifecycle(
-            session_id,
-            self.display_name,
-            sensitive_event_value=environment.get("ANTHROPIC_AUTH_TOKEN"),
-            on_progress=request.on_progress,
-            allow_empty_output=request.allow_empty_output,
-        )
-        stream = ClaudeInputStream(request, lifecycle)
+        stream = self._stream(request, session_id, environment.get("ANTHROPIC_AUTH_TOKEN"))
+        lifecycle = stream.lifecycle
         try:
             output = self._controller.run(
                 command,

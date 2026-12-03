@@ -168,9 +168,12 @@ SESSION = '11111111-1111-4111-8111-111111111111'
 
 
 def _text_stream(tmp_path, family='claude'):
-    from steward_harness.runtime.providers.claude import ClaudeInputStream, _ClaudeLifecycle
+    """The stream exactly as `ClaudeRuntime.execute` builds it for this family."""
+    runtime = ClaudeRuntime(controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())),
+                            native_home=tmp_path, family=family)
     request = replace(runtime_request(tmp_path), resolved=resolve_model(family, 'balanced'))
-    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, family))
+    stream = runtime._stream(request, None)
+    assert stream.lifecycle.provider == runtime.display_name  # "Claude", "GLM": not the family
     stream.consume(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': SESSION, 'tools': [],
                                'model': request.resolved.model}))
     return stream
