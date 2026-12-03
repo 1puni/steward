@@ -47,6 +47,26 @@ the log before deciding. Distinct turn IDs minutes apart, each appending a few l
 is the harness working; identical state seconds apart is a loop. The remaining cost is
 `git log` readability, not storage, and it does not justify a subsystem.
 
+## What the controller packs, and when
+
+Every checkpoint of an append-only record writes a whole new loose copy of it; only a
+pack stores the next version as a delta. Git's `gc.auto` counts loose objects, and a
+world's are records and media of hundreds of kilobytes each, so gigabytes of loose
+copies build up long before the count is reached. The hourly retention pass therefore
+packs a world's loose objects every time: `git repack -d -l`, under the world lease.
+The repack is incremental, so it costs one hour's ingest rather than a rewrite of the
+store, and loose volume stays bounded by that hour. The new pack is written before any
+loose copy goes, so the pass skips the repack, and says so, unless the disk has room
+for the loose bytes on top of the storage reserve. While a world turn holds the lease,
+the repack waits for the next hour. `gc --auto` then runs outside the lease, as for
+any repository: consolidating every pack can take far longer than a turn waits for the
+lease. It merges packs once they pass `gc.autoPackLimit` and expires unreachable
+objects, which the repack does not pack. Partial packs a killed repack, gc or fetch
+left behind (`tmp_pack_*`, `.tmp-*pack*`) are removed once nothing has written to them
+for an hour. In the
+[maintenance tests](../tests/test_git_maintenance.py), thirty checkpoints of one record
+take 3.4 MB loose and 0.3 MB packed.
+
 ## Paths left to Git
 
 A checkout holds what a turn or task works on, not everything the repository keeps.
