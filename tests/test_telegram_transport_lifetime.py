@@ -44,7 +44,7 @@ def test_shutdown_keeps_telegram_open_until_kernel_results_and_inbound_answers_d
     events = []
     daemon = object.__new__(StewardDaemon)
     daemon._stop = threading.Event()
-    daemon._world_events = None
+    daemon._world_events = SimpleNamespace(close=lambda: events.append('stop world notices'))
     daemon._telegram = SimpleNamespace(
         request_stop=lambda: events.append('stop intake'),
         stop=lambda: events.append('drain ingress and close transport'),
@@ -61,6 +61,6 @@ def test_shutdown_keeps_telegram_open_until_kernel_results_and_inbound_answers_d
     daemon._health = SimpleNamespace(stop=lambda: events.append('stop health'))
     daemon.stop()
     # Inbound answers reply through Telegram, so they drain before it closes.
-    assert events == ['stop intake', 'stop inbound claims', 'interrupt task turns', 'drain cognition',
+    assert events == ['stop world notices', 'stop intake', 'stop inbound claims', 'interrupt task turns', 'drain cognition',
                       'drain task results', 'drain inbound answers',
                       'drain ingress and close transport', 'stop health']

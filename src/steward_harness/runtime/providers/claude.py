@@ -126,6 +126,10 @@ def _declines_turn(message: str) -> bool:
     )
 
 
+#: The model Claude Code names on assistant messages it writes itself.
+SYNTHETIC_MODEL = "<synthetic>"
+
+
 class _ClaudeLifecycle:
     """Validates the strict Claude stream-json lifecycle for one persistent turn."""
 
@@ -334,7 +338,7 @@ class _ClaudeLifecycle:
 class ClaudeInputStream:
     """One candidate writer, closed after every offered command and its result."""
 
-    def __init__(self, request: RuntimeRequest, lifecycle: _ClaudeLifecycle):
+    def __init__(self, request: RuntimeRequest, lifecycle: _ClaudeLifecycle, *, attest: bool = False):
         self.request = request
         self.lifecycle = lifecycle
         self.writer: ProcessInput | None = None
@@ -359,6 +363,11 @@ class ClaudeInputStream:
         self.meter = TokenMeter(request.token_budget)
         # The message each (sub)agent is streaming: a usage delta names no message.
         self.streaming: dict[object, object] = {}
+        self.text_model: str | None = None
+        # Only Anthropic's own endpoint is held to the answering model; the
+        # adapter says so from its family, never from a display name.
+        self.attest = attest and request.text_only
+        self.synthetic = False
         self.lock = RLock()
 
     def connect(self, writer: ProcessInput) -> None:
@@ -405,6 +414,33 @@ class ClaudeInputStream:
             if source.receipt:
                 self.receipts.add(command)
 
+    def _attest(self, event: dict) -> None:
+        """Record the model that answered; a missing or changed one fails the call.
+
+        Claude Code writes its own notices, such as reaching the output-token
+        maximum or an API error, as assistant messages from `<synthetic>`.
+        They are not an answer and name no model.
+        """
+        message = event.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeExecutionError("Text-only assistant event has no message object")
+        model = message.get("model")
+        if model == SYNTHETIC_MODEL:
+            self.synthetic = True
+            return
+        if not isinstance(model, str) or not model or (self.text_model is not None and model != self.text_model):
+            raise RuntimeExecutionError("Text-only answer omitted or changed actual model")
+        self.text_model = model
+
+    def answered_model(self) -> str:
+        """The attested model of a finished text-only answer."""
+        if self.text_model is None:
+            raise RuntimeExecutionError(
+                "Text-only answer was only a Claude Code notice (<synthetic>), "
+                "such as reaching the output-token limit" if self.synthetic
+                else "Text-only answer has no actual model")
+        return self.text_model
+
     def consume(self, line: str) -> None:
         # The common parser checks credential content, JSON shape and session
         # identity. Native queue events can precede system/init, so hold their
@@ -412,6 +448,8 @@ class ClaudeInputStream:
         event = self.lifecycle.decode(line)
         if self.request.text_only:
             reject_claude_tools(event)
+            if event.get("type") == "assistant" and self.attest:
+                self._attest(event)
             if event.get("type") == "result" and isinstance(event.get("result"), str) and len(event["result"]) > _MAX_RESPONSE_CHARS:
                 raise RuntimeExecutionError("Text-only output exceeded limit")
         with self.lock:
@@ -669,20 +707,25 @@ class ClaudeRuntime:
                 environment["CLAUDE_CODE_PROJECT_DIR_NAME"] = "steward"
             return self._execute(request, session_id, environment, resume=workspace.resume)
 
+    def _stream(self, request, session_id, token=None) -> ClaudeInputStream:
+        """The input stream and lifecycle one call reads its output through."""
+        lifecycle = _ClaudeLifecycle(
+            session_id,
+            self.display_name,
+            sensitive_event_value=token,
+            on_progress=request.on_progress,
+            allow_empty_output=request.allow_empty_output,
+        )
+        return ClaudeInputStream(request, lifecycle, attest=self.family == "claude")
+
     def _execute(self, request, session_id, environment, *, resume=None):
         command = self._command(request, resume or session_id,
                                 native_tmp=environment.get("CLAUDE_CODE_TMPDIR"))
         if request.sandbox_mode == "workspace-write":
             environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         # Any configured router token must never survive into recorded events.
-        lifecycle = _ClaudeLifecycle(
-            session_id,
-            self.display_name,
-            sensitive_event_value=environment.get("ANTHROPIC_AUTH_TOKEN"),
-            on_progress=request.on_progress,
-            allow_empty_output=request.allow_empty_output,
-        )
-        stream = ClaudeInputStream(request, lifecycle)
+        stream = self._stream(request, session_id, environment.get("ANTHROPIC_AUTH_TOKEN"))
+        lifecycle = stream.lifecycle
         try:
             output = self._controller.run(
                 command,
@@ -724,6 +767,10 @@ class ClaudeRuntime:
             )
         stream.finish()
         reply, confirmed_session_id, effective_model = lifecycle.finish()
+        if request.text_only and self.family == "claude":
+            # Init reports the requested selection; the assistant message reports
+            # the model which actually answered (including native fallback).
+            effective_model = stream.answered_model()
         return RuntimeResult(
             output=reply,
             resolved=request.resolved,
@@ -804,6 +851,10 @@ class ClaudeRuntime:
         if request.text_only:
             # Explicit CLI settings suppress settings/plugin hooks while keeping OAuth.
             settings.update(disableAllHooks=True, autoMemoryEnabled=False)
+            if request.token_budget is not None and self.family == "claude":
+                # Bound the provider request as well as the local stream meter.
+                # Other families on this adapter keep their endpoint's own default.
+                settings.setdefault("env", {})["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(request.token_budget)
             command = [str(self.executable), "--output-format", "stream-json", "--verbose",
                 "--settings", json.dumps(settings), "--setting-sources", "",
                 "--tools", "", "--disable-slash-commands", "--strict-mcp-config",

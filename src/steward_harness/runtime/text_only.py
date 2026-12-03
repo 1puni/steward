@@ -61,8 +61,12 @@ def reject_claude_tools(event: dict) -> None:
         "task_started", "task_notification", "hook_started", "hook_response",
     }:
         raise RuntimeExecutionError("Native activity in text-only inference")
-    blocks = event.get("message", {}).get("content", [])
-    partial = event.get("event", {}).get("content_block")
+    message = event.get("message", {})
+    if not isinstance(message, dict):
+        raise RuntimeExecutionError("Text-only assistant event has no message object")
+    blocks = message.get("content", [])
+    stream = event.get("event", {})
+    partial = stream.get("content_block") if isinstance(stream, dict) else None
     if isinstance(partial, dict):
         blocks = [*blocks, partial]
     if isinstance(blocks, list) and any(
