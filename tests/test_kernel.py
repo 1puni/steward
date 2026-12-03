@@ -424,3 +424,127 @@ def test_faulted_owner_is_held_after_restart_and_changed_input_runs(tmp_path):
     finally:
         restarted.stop()
     assert ran == ["changed"] and state.attempts.last("worker") is None
+
+
+def test_a_task_whose_slice_faults_is_not_run_again_by_the_restart(tmp_path, monkeypatch):
+    """2026-12-01: left dispatchable, one task met the same fault on 470 restarts.
+
+    The fault still ends the process. The ledger records the task and the
+    revision it faulted on before it does, so the restart leaves the task alone
+    until its record moves or the operator sends `/retry`.
+    """
+    from state_fixtures import reports
+    original, _ = build(tmp_path, DistinctFiles(), workers=1)
+    task_id = admit(original.state)
+    monkeypatch.setattr(TaskRunner, "_work", lambda *args, **kwargs: (_ for _ in ()).throw(
+        ValueError("Prompt must be non-empty and bounded")))
+    try:
+        with pytest.raises(ValueError, match="Prompt must be non-empty"):
+            until(original, lambda: False)
+    finally:
+        original.stop()
+
+    ran = []
+    monkeypatch.setattr(TaskRunner, "prepare", lambda self, task: ran.append(task))
+    for _restart in range(3):
+        kernel, _ = build(tmp_path, DistinctFiles(), workers=1,
+                          state=StateDatabase(tmp_path / "state.db"))
+        try:
+            assert kernel.state.tasks.get(task_id).dispatchable
+            for _ in range(3):
+                advance(kernel)
+        finally:
+            kernel.stop()
+    assert ran == []
+    [held] = kernel.state.attempts.held()
+    assert held.owner == f"task:{task_id}" and "ValueError: Prompt must be non-empty" in held.detail
+    [told] = reports(kernel.state)
+    assert f"/retry task:{task_id}" in told
+
+    assert kernel.state.attempts.release(f"task:{task_id}")
+    kernel, _ = build(tmp_path, DistinctFiles(), workers=1, state=StateDatabase(tmp_path / "state.db"))
+    try:
+        advance(kernel)
+    finally:
+        kernel.stop()
+    assert ran == [task_id]
+
+
+def test_a_task_that_moves_its_own_record_before_faulting_is_held_at_the_second_fault(tmp_path, monkeypatch):
+    """A hold on the revision alone never stops a slice that commits to its task record and then faults."""
+    from state_fixtures import reports
+    original, _ = build(tmp_path, DistinctFiles(), workers=1)
+    task_id = admit(original.state)
+    original.stop()
+    ran = []
+
+    def write_then_fault(self, task):
+        ran.append(self.state.tasks.get(task).revision)
+        self.state.tasks.note(task, f"progress {len(ran)}", source="steward")
+        raise ValueError("Prompt must be non-empty and bounded")
+
+    monkeypatch.setattr(TaskRunner, "prepare", write_then_fault)
+    for _start in range(4):
+        kernel, _ = build(tmp_path, DistinctFiles(), workers=1, state=StateDatabase(tmp_path / "state.db"))
+        try:
+            assert kernel.state.tasks.get(task_id).dispatchable
+            for _pass in range(15):
+                try:
+                    advance(kernel)
+                except ValueError:
+                    break
+                threading.Event().wait(0.05)
+        finally:
+            kernel.stop()
+    assert len(ran) == 2 and ran[0] != ran[1], "each fault met a record the slice itself had moved"
+    [held] = kernel.state.attempts.held()
+    assert (held.owner, held.count) == (f"task:{task_id}", 2)
+    first, second = reports(kernel.state)
+    assert "until its input changes" in first and "2 times in a row" in second
+    assert f"/retry task:{task_id}" in second
+
+    # The operator's retry is one more attempt, and a slice that returns clears the count.
+    assert kernel.state.attempts.release(f"task:{task_id}")
+    monkeypatch.setattr(TaskRunner, "prepare", lambda self, task: ran.append("returned") or task)
+    kernel, _ = build(tmp_path, DistinctFiles(), workers=1, state=StateDatabase(tmp_path / "state.db"))
+    try:
+        until(kernel, lambda: ran[-1] == "returned")
+    finally:
+        kernel.stop()
+    assert kernel.state.attempts.last(f"task:{task_id}") is None
+
+
+def test_a_ledger_that_cannot_record_a_fault_does_not_replace_it(tmp_path, monkeypatch, caplog):
+    """On a full disk the ledger write fails too; the fault is still what ends the pass."""
+    state = StateDatabase(tmp_path / "state.db")
+    dispatch = Dispatch(1, state.attempts)
+    def unwritable(*args, **kwargs):
+        raise OSError("database or disk is full")
+    monkeypatch.setattr(state.attempts, "settle", unwritable)
+    try:
+        dispatch.submit(Attempt("worker", "input"), lambda: (_ for _ in ()).throw(ValueError("broken invariant")))
+        dispatch._inflight["worker"][1].exception()
+        with pytest.raises(ValueError, match="broken invariant"):
+            dispatch.reap()
+    finally:
+        dispatch.stop()
+    assert "the fault of worker could not be recorded" in caplog.text
+
+
+def test_a_fault_nobody_answered_waits_instead_of_holding_and_never_loops_fast(tmp_path):
+    from steward_harness import attempts as attempts_module
+    state = StateDatabase(tmp_path / "state.db")
+    dispatch = Dispatch(1, state.attempts, "boot")
+    try:
+        dispatch.submit(Attempt("repository:world"), lambda: (_ for _ in ()).throw(TimeoutError("fetch timed out")))
+        dispatch._inflight["repository:world"][1].exception()
+        with pytest.raises(TimeoutError):
+            dispatch.reap()
+    finally:
+        dispatch.stop()
+    last = state.attempts.last("repository:world")
+    assert last.outcome == "unreachable" and state.attempts.held() == []
+    waiting = attempts_module.decide(Attempt("repository:world", "boot"), last, last.at + 60)
+    assert waiting == attempts_module.Wait(last.at + attempts_module.FAULT_WAIT_SECONDS)
+    assert attempts_module.decide(Attempt("repository:world", "boot"), last, last.at + 901) is None
+

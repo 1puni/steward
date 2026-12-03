@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 
-from .attempts import Attempt, Attempts, Outcome
+from .attempts import Attempt, Attempts, Outcome, unreachable
 from .config.schema import ControllerConfig
 from .repository_reconciler import RepositoryReconciler
 from .state import StateDatabase, TaskId
 from .task_runner import TaskRunner
 from .lease import Busy, Lease
+
+log = logging.getLogger(__name__)
 
 # What a lane yields: the attempt, and the work that makes it. Work that ended
 # short of moving returns how and why, as `(outcome, detail)`.
@@ -79,13 +83,21 @@ class Dispatch:
             try:
                 ended = job.result()
             except Exception as error:
-                self.attempts.settle(attempt, "refused", f"{type(error).__name__}: {error}")
+                try:
+                    self.attempts.settle(
+                        attempt, "unreachable" if unreachable(error) else "refused",
+                        f"{type(error).__name__}: {error}", fault=True)
+                except Exception:
+                    # A ledger that cannot be written must not replace the
+                    # fault it failed to record: that one is the cause.
+                    log.exception("the fault of %s could not be recorded: %s: %s",
+                                  attempt.owner, type(error).__name__, error)
                 raise
             self.attempts.settle(attempt, *(ended if isinstance(ended, tuple) else ("moved",)))
 
     def submit(self, attempt: Attempt, work: Callable[[], object]) -> None:
         if not attempt.input:
-            attempt = Attempt(attempt.owner, self.boot, attempt.model, attempt.cause)
+            attempt = replace(attempt, input=self.boot)
         if attempt.owner not in self._inflight and self.attempts.due(attempt):
             self._inflight[attempt.owner] = attempt, self._pool.submit(work)
 
@@ -144,7 +156,7 @@ class StewardKernel:
             for task in self.state.tasks.all():
                 if task.dispatchable:
                     # Every decision and input is a commit on the task's ref.
-                    yield (Attempt(f"task:{task.task_id}", task.revision, model=True),
+                    yield (Attempt(f"task:{task.task_id}", task.revision, model=True, writes_input=True),
                            lambda task_id=task.task_id: self.tasks.prepare(task_id))
 
         for repository in self.reconciler.repositories:
