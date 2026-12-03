@@ -362,6 +362,20 @@ else waits for the drain. Admission is asked again when a message is answered,
 because a retained update is not a grant; an unreadable administrator list is a
 deferral, not a refusal.
 
+`/topics` is a read-only control command: it labels the current topic and links
+General plus `telegram.topics` in the configured chat, using configuration names
+and marking passive feeds. It reads no conversation history and creates no
+conversation. Undeclared topics remain admitted but are not discovered or listed;
+use Telegram's topic list for those. Links follow Telegram's
+[forum topic link contract](https://core.telegram.org/api/links#forum-topic-links).
+Opening a link selects a topic in the client; it neither moves messages nor copies
+context. The client owns the open composer, notification navigation and topic
+notification settings; the Bot API supplies message thread IDs, not the operator's
+intended destination. Before continuing a subject from a group entry or notification,
+open the intended topic and check its header. `/topics` can identify the current
+route when unsure. `/clear` deliberately resets only the current conversation and
+is not a way to resume another topic's context.
+
 In a forum, Telegram sends no thread ID for General, so topic `0` is a valid route in
 both directions. Ingress logs whether the thread field was present, its value and the
 selected route, and never infers a destination from message content. `passive_topics`
