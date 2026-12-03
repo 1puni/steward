@@ -124,17 +124,18 @@ telegram:
         cwd: "/home/steward/app"
         timeout_seconds: 30
 
-# Presence of this block configures the steward's Git world; omit it for a
-# worldless, read-only conversational runtime that orients in the checkout at
-# provider.workdir, so a single-repository organisation keeps its charter and
-# documentation map repository-owned until it needs a world.
-world:
-  root: "/var/lib/steward/world"
-  # Optional. Other clones (a laptop, a phone host) push here, and every
-  # accepted turn is published here; the controller holds the credentials.
-  # remote_url: "git@github.com:owner/world.git"
-  # branch: main
-  # Canonical durable knowledge belongs in docs/ at its lowest owning Git world.
+# The configured repository operator conversations write: the steward's Git
+# world. Omit it for a worldless, read-only conversational runtime that
+# orients in the checkout at provider.workdir, so a single-repository
+# organisation keeps its charter and documentation map repository-owned until
+# it needs a world. The repository is an ordinary `repositories:` entry; give
+# it `remote_url: null` to keep it local. Other clones (a laptop, a phone
+# host) push to its remote, and every accepted turn is published there; the
+# controller holds the credentials. An existing `world:` block still loads as
+# `repositories.world`. See docs/repository-bindings.md.
+# Canonical durable knowledge belongs in docs/ at its lowest owning Git world.
+conversations:
+  repository: world
 
 # Tool servers offered to native executions besides the harness's own. No tool
 # server from a provider account, a provider home or a repository loads
@@ -177,8 +178,9 @@ targets:
     ref: repositories/steward-harness/main
     driver: /usr/local/libexec/steward-targets/steward-harness
 
-# Optional world.reconcile names a workspace-write procedure for world conflicts;
-# otherwise world reconciliation uses the configured default cognition settings.
+# A conversation repository's optional `reconcile` names a workspace-write
+# procedure for its merge conflicts; otherwise reconciliation uses the
+# configured default cognition settings.
 
 # To enable the web desk panel, configure this block. The sidecar queues panel
 # messages into inbox_dir as
@@ -190,6 +192,9 @@ targets:
 #   events_file: "/var/lib/steward/desk/events.jsonl"
 
 repositories:
+  world:
+    path: "/var/lib/steward/world"
+    remote_url: null  # or "git@github.com:owner/world.git"
   app:
     path: "/home/steward/app"
     remote_url: "ssh://git@example.invalid/app.git"

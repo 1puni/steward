@@ -72,9 +72,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
     for name, pipeline in config.pipelines.items():
         probe = pipeline.probe.type
         print(f"  pipeline {name}: probe={probe} repair={pipeline.repair_mode.value}")
-    if config.world is not None:
-        # Rhythms are files on the world's default branch, not configuration;
-        # `check` validates the config it was handed, and does not read a world.
+    if config.conversations is not None:
+        print(f"  conversations: repository {config.conversations.repository}")
+    if config.rhythms:
         print(f"  rhythms: {len(config.rhythms)} configured procedures")
     return 0
 

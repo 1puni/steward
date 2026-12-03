@@ -168,25 +168,26 @@ class UntrustedExecutionBroker:
                 media_root = Path(telegram.inbound_media_dir)
                 protected_paths["Telegram inbound media"] = media_root
                 readable_roots["Telegram inbound media"] = media_root
-        world = config.world
-        if world is not None:
-            lock_path = world.lock_path(state_path)
-            protected_paths["world lock directory"] = lock_path.parent
-            if world.lock_dir:
+        for name in sorted(config.conversation_repositories):
+            repository = config.repositories[name]
+            lock_path = repository.lock_path(name, state_path)
+            protected_paths[f"repository {name!r} lock directory"] = lock_path.parent
+            if repository.lock_dir:
                 # An explicit lock directory coordinates controller writes with
                 # external writers. Only the pre-created lock file is shared;
                 # its stable controller-owned namespace remains protected.
-                shared_lock_files["world lock"] = lock_path
+                shared_lock_files[f"repository {name!r} lock"] = lock_path
             else:
-                protected_paths["world lock"] = lock_path
-            writable_paths["Git world"] = Path(world.root)
+                protected_paths[f"repository {name!r} lock"] = lock_path
+            writable_paths[f"repository {name!r} sessions"] = Path(config.session_workdir(name))
         if config.desk is not None:
             protected_paths["desk inbox"] = Path(config.desk.inbox_dir)
             protected_paths["desk events"] = Path(config.desk.events_file)
         for name, repository in config.repositories.items():
-            protected_paths[f"repository {name!r} controller Git store"] = (
-                controller_git_dir(state_path, name)
-            )
+            if repository.remote_url is not None:
+                protected_paths[f"repository {name!r} controller Git store"] = (
+                    controller_git_dir(state_path, name)
+                )
         return cls(
             config.execution,
             # Every child obtained from the complete-steward factory enforces

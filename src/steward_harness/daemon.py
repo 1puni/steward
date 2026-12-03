@@ -32,7 +32,6 @@ from steward_harness.git_transport import (
     ControllerGitTransport,
     GitTransportError,
     controller_transport,
-    world_transport,
 )
 from steward_harness.incidents.kernel import IncidentProbeLoop
 from steward_harness.kernel import Dispatch, Owner, StewardKernel, repository_lease
@@ -472,7 +471,7 @@ class KernelCommands:
                             else f"after {rhythm.schedule.quiet}s of quiet Git activity")
                 count = sum(bool(run and run.event.startswith(f"rhythm:{name}:")) for run in runs)
                 history = f"{count} accepted runs" if count else "no accepted run recorded"
-                if rhythm.input == "world":
+                if rhythm.mode == "conversation":
                     key = f"rhythm:{name}:{interval(self.config.rhythms, name, time.time())}"
                     turn = self.state.turn_for_source(ConversationId(f"rhythm:{name}"), key)
                     history = f"this interval: {turn.state if turn else 'not run yet'}"
@@ -498,7 +497,7 @@ class KernelCommands:
             if self.state.rhythm_paused(parts[1]):
                 return f"Rhythm {parts[1]} is paused; /rhythm resume {parts[1]} first."
             rhythm = self.config.rhythms[parts[1]]
-            if rhythm.input == "world":
+            if rhythm.mode == "conversation":
                 return self.procedures.continue_world_rhythm(parts[1])
             repository, candidate, base, activity = self.procedures.observe(rhythm, name=parts[1])
             task = self.procedures.request(rhythm.procedure, repository, candidate, base,
@@ -671,17 +670,27 @@ class StewardDaemon:
         # A drain takes in-flight children with it: once stopping, a failure records nothing.
         state.attempts.stopping = self._stop
         state.tasks.remote = self.config.tasks.remote_url
-        state.tasks.repositories = set(self.config.repositories)
         state.tasks.default_provider = self.config.provider.default_family
         state.tasks.default_profile = self.config.provider.default_profile
         alert = state.attempts.report
+        # A repository without a remote has nothing to publish to: it takes
+        # no tasks and has no transport, but conversations may still write it.
         transports = {
             name: controller_transport(self.config, name)
-            for name in self.config.repositories
+            for name, repository in self.config.repositories.items()
+            if repository.remote_url is not None
         }
+        state.tasks.repositories = set(transports)
+        conversation = self.config.conversations.repository if self.config.conversations else None
         for name, transport in transports.items():
-            transport.on_unpublished = lambda text, name=name: alert(
-                f"default-branch-drift:{name}", text)
+            if name == conversation:
+                # Accepted turns move this checkout under its conversation
+                # lease, and wait there to be published: a reader must not
+                # move it too, nor call that wait drift.
+                transport.moves_checkout = False
+            else:
+                transport.on_unpublished = lambda text, name=name: alert(
+                    f"default-branch-drift:{name}", text)
         adapters = self.adapters if self.adapters is not None else build_runtimes(self.config.provider, self.broker)
 
         def misconfigured(provider: str, cause: str, reason: str) -> None:
@@ -701,7 +710,7 @@ class StewardDaemon:
                 f"none are lost. {reason}")),
         )
         def resolve(turn: ResolverTurn) -> None:
-            name = self.config.world.reconcile if self.config.world else None
+            name = self.config.repositories[conversation].reconcile if conversation else None
             procedure = self.config.procedures.get(name) if name else None
             prompt = build_conflict_prompt(turn.conflicted_files, turn.base_ref,
                 turn.branch, turn.stop_index, max_stops=20)
@@ -717,7 +726,8 @@ class StewardDaemon:
                    else dict(provider_order=self.config.provider.family_order)),
                 sandbox_mode="workspace-write", native_memory=False))
 
-        checkpoint = self._world_checkpoint(state, resolve)
+        checkpoint = (self._repository_checkpoint(state, conversation, resolve, transports.get(conversation))
+                      if conversation else None)
         # Every origin admits through the accepted task Git store.
         worktrees_root = Path(self.config.provider.workdir) / "worktrees"
         state.tasks.transports = transports
@@ -769,7 +779,7 @@ class StewardDaemon:
         self._procedures, self._targets = procedures, targets
         reconciler = RepositoryReconciler(
             state=state,
-            repositories=self.config.repositories,
+            repositories={name: self.config.repositories[name] for name in transports},
             transports=transports,
             worktrees_root=worktrees_root,
             broker=self.broker,
@@ -777,7 +787,7 @@ class StewardDaemon:
         )
         tasks = TaskRunner(
             state=state,
-            repositories=self.config.repositories,
+            repositories={name: self.config.repositories[name] for name in transports},
             transports=transports,
             worktrees_root=worktrees_root,
             broker=self.broker,
@@ -1100,14 +1110,17 @@ class StewardDaemon:
             sources = {}
             upstream_sources = {}
             for name, transport in state.tasks.transports.items():
-                due = ExchangeDue()
-                readers[name] = (transport, due)
-                identities = [(github_repository(transport.remote_url), "refs/heads/" + transport.branch)]
+                identities = []
                 if transport.upstream is not None:
                     identity = (github_repository(transport.upstream.remote_url),
                                 "refs/heads/" + transport.upstream.branch)
                     identities.append(identity)
                     upstream_sources.setdefault(identity, []).append(transport.upstream_exchange)
+                if checkpoint is not None and name == checkpoint.name:
+                    continue  # Its own exchange below reads the conversation repository.
+                due = ExchangeDue()
+                readers[name] = (transport, due)
+                identities.append((github_repository(transport.remote_url), "refs/heads/" + transport.branch))
                 for identity in identities:
                     sources.setdefault(identity, []).append(due)
             own = None
@@ -1148,13 +1161,26 @@ class StewardDaemon:
             if published:
                 log.info("world published %s", published)
 
+        def converge_repository() -> None:
+            # A conversation repository that also takes tasks has one driver
+            # at a time, like any other repository.
+            lease = repository_lease(state, checkpoint.name)
+            try:
+                lease.acquire()
+            except Busy:
+                return  # Its driver is publishing; the exchange stays due.
+            try:
+                converge_world()
+            finally:
+                lease.release()
+
         def world_remote() -> Iterator[Owner]:
             # Publication, like repository publication, continues while paused.
             if checkpoint is None or checkpoint.transport is None:
                 return
             head = checkpoint.world.input_cursor()
             if exchange.due(head):
-                yield Attempt("world:remote", head), attempted(converge_world)
+                yield Attempt(f"{checkpoint.name}:remote", head), attempted(converge_repository)
 
         def refresh_reader(name, transport, due):
             due.begin()
@@ -1225,7 +1251,7 @@ class StewardDaemon:
                 ("finished tasks", lambda: prune_tasks(kernel.tasks)),
                 ("native homes", lambda: retire_native_homes(
                     state, self.broker, self.config.provider.native_homes,
-                    self.config.world.root if self.config.world else None,
+                    checkpoint.world.root if checkpoint else None,
                     {name: repository.path for name, repository in self.config.repositories.items()},
                 )),
                 ("Git maintenance", lambda: maintain_git(
@@ -1281,25 +1307,22 @@ class StewardDaemon:
 
         return step
 
-    def _world_checkpoint(
-        self, state: StateDatabase, resolve: ResolveTurn,
-    ) -> WorldTurnCheckpoint | None:
-        """One object owns the configured world, lease, and acceptance boundary."""
-        config = self.config.world
-        if config is None:
-            return None
+    def _repository_checkpoint(
+        self, state: StateDatabase, name: str, resolve: ResolveTurn,
+        transport: ControllerGitTransport | None,
+    ) -> WorldTurnCheckpoint:
+        """One object owns a conversation repository, its lease, and its acceptance boundary."""
+        repository = self.config.repositories[name]
+        lock = repository.lock_path(name, state.path)
         return WorldTurnCheckpoint(
-            GitWorld(config.root, execution_broker=self.broker),
-            Lease(
-                (lock := config.lock_path(state.path)).parent,
-                lock_name=lock.name,
-                require_existing=config.lock_dir is not None,
-            ),
-            Path(self.config.provider.workdir) / "world-turns",
+            GitWorld(repository.path, execution_broker=self.broker),
+            Lease(lock.parent, lock_name=lock.name, require_existing=repository.lock_dir is not None),
+            self.config.session_workdir(name),
             execution_broker=self.broker,
             state=state,
             resolve_turn=resolve,
-            transport=world_transport(self.config),
+            transport=transport,
+            name=name,
         )
 
     @staticmethod

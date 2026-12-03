@@ -297,9 +297,10 @@ and [z.ai business errors](https://docs.z.ai/api-reference/api-code).
 ## World Git reconciler
 
 ```yaml
-world:
-  # Other world settings omitted here.
-  reconcile: resolve-world
+repositories:
+  world:
+    # Other repository settings omitted here.
+    reconcile: resolve-world
 procedures:
   resolve-world:
     instructions: /etc/steward/procedures/resolve-world.md
@@ -308,7 +309,8 @@ procedures:
     access: workspace-write
 ```
 
-`world.reconcile` names the procedure for world-turn acceptance conflicts. Without
+A conversation repository's `reconcile` names the procedure for its turn
+acceptance conflicts. Without
 it, default cognition settings apply. Repository publication performs deterministic
 integration only: conflicts and failed gates return evidence to the owning ordinary
 task, preserving its native session and exploration history.

@@ -542,7 +542,7 @@ def test_rhythm_command_reports_the_obligation_and_refuses_an_extra_run(tmp_path
         cast(RepositoryReconciler, SimpleNamespace()), {},
         UntrustedExecutionBroker(UntrustedExecutionConfig()), procedures=procedures,
     )
-    assert "sleep: every 86400s, sleep, world, owner=telegram:3; this interval: not run yet" in (
+    assert "sleep: every 86400s, sleep, repositories/world/main, owner=telegram:3; this interval: not run yet" in (
         commands("rhythm", "list", 1, 3, 7))
     assert "no interrupted obligation" in commands("rhythm", "run sleep", 1, 3, 7)
     assert state.tasks.all() == []
@@ -555,8 +555,8 @@ def _night(root, world_root, rhythms, **procedure):
     config["rhythms"] = rhythms
     if any(rhythm.get("repair") for rhythm in rhythms.values()):
         # The repository that owns the rhythms' mechanism, where repairs land.
-        config["repositories"] = {"app": {"path": str(root / "app"),
-                                          "remote_url": "https://example.com/app.git"}}
+        config["repositories"]["app"] = {"path": str(root / "app"),
+                                         "remote_url": "https://example.com/app.git"}
     return StewardConfig.model_validate(config)
 
 
@@ -731,8 +731,8 @@ def test_configuration_refuses_an_unfollowable_chain(tmp_path, rhythms, error):
 
 def test_after_and_paths_belong_to_world_rhythms(tmp_path):
     config = _config(tmp_path, tmp_path / "world").model_dump()
-    config["repositories"] = {"app": {"path": str(tmp_path / "app"),
-                                      "remote_url": "https://example.com/app.git"}}
+    config["repositories"]["app"] = {"path": str(tmp_path / "app"),
+                                     "remote_url": "https://example.com/app.git"}
     config["procedures"]["review"] = config["procedures"]["sleep"] | {"access": "read-only"}
     review = {"schedule": DAY, "procedure": "review", "input": "repositories/app/main", "owner": None}
     config["rhythms"] = {"review": review, "rem": CHAIN["rem"] | {"after": "review"}}
@@ -862,7 +862,7 @@ def test_rhythm_list_names_a_dependent_by_its_predecessor(tmp_path):
         cast(RepositoryReconciler, SimpleNamespace()), {},
         UntrustedExecutionBroker(UntrustedExecutionConfig()), procedures=procedures,
     )
-    assert "rem: after sleep, sleep, world, owner=retained only; this interval: not run yet" in (
+    assert "rem: after sleep, sleep, repositories/world/main, owner=retained only; this interval: not run yet" in (
         commands("rhythm", "list", 1, 3, 7))
 
 
@@ -1636,7 +1636,8 @@ def test_transient_watch_failure_recovers_without_repair_or_alert(tmp_path):
 
 @pytest.mark.parametrize("rhythm,error", [
     ({"input": "repositories/app/main", "watch": "/bin/true"}, "watch applies only to world"),
-    ({"input": "world", "watch": "watch.sh"}, "bounded absolute path"),
+    ({"mode": "conversation", "input": "repositories/world/main", "watch": "watch.sh"},
+     "bounded absolute path"),
 ])
 def test_configuration_refuses_a_misplaced_watch(rhythm, error):
     from steward_harness.config.schema import ProcedureRhythmConfig
