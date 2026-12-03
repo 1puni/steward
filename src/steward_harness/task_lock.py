@@ -23,20 +23,27 @@ def task_lock(root: str | Path, task_id: object, *, timeout: float = 0) -> Lease
     return Lease(root, lock_name=f"{task_id}.lock", timeout_seconds=timeout)
 
 
-def locked_tasks(root: str | Path) -> frozenset[str]:
+def locked_tasks(root: str | Path, task_ids=None) -> frozenset[str]:
     """Every task whose lock some live process currently holds.
 
     Bounded by the number of tasks ever dispatched in this workdir, and it
-    costs no Git invocation at all.
+    costs no Git invocation at all. A caller asking about named tasks probes
+    only their locks: scanning every lock ever made to answer for one task
+    made a listing of N tasks cost N scans.
     """
     directory = Path(root)
     if not directory.is_dir():
         return frozenset()
+    if task_ids is None:
+        names = [path.stem for path in sorted(directory.glob("*.lock"))]
+    else:
+        names = [str(task_id) for task_id in task_ids
+                 if (directory / f"{task_id}.lock").is_file()]
     running = set()
-    for path in sorted(directory.glob("*.lock")):
+    for name in names:
         try:
-            if task_lock(directory, path.stem).held():
-                running.add(path.stem)
+            if task_lock(directory, name).held():
+                running.add(name)
         except OSError:
             continue  # not a lock anyone can hold
     return frozenset(running)

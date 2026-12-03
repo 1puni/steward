@@ -387,12 +387,32 @@ class GitTaskStore:
                                for ref, sha in self.refs().items()])
         return sorted(tasks, key=lambda t: (-t.priority, t.created_at, str(t.task_id)))
 
+    def readable(self, keep: Callable[[Task], bool] = lambda _task: True) -> list[Task]:
+        """Every task this store may read and `keep` selects, observed together, in ref order.
+
+        One ref listing and one observation for the whole set. A record that
+        is malformed or outside this store's authority is left out, exactly
+        as reading it alone would refuse it; `all` instead fails on one.
+        `keep` sees the accepted record, so tasks it drops cost no observation.
+        """
+        records = []
+        for ref, sha in self.refs().items():
+            try:
+                record = self._record(TaskId(ref.removeprefix(PREFIX)), sha)
+            except (LookupError, PermissionError, ValueError):
+                continue
+            if keep(record):
+                records.append(record)
+        return self._observe(records)
+
     def queued(self) -> tuple[TaskId, ...]:
         return tuple(task.task_id for task in self.all() if task.dispatchable)
 
     def _observe(self, tasks: list[Task]) -> list[Task]:
         """Overlay the facts the accepted graph cannot hold: locks and landing."""
-        running = locked_tasks(self.locks_root)
+        # One task asks about its own lock; a listing scans the directory once.
+        running = locked_tasks(
+            self.locks_root, [tasks[0].task_id] if len(tasks) == 1 else None)
         tips: dict[str, tuple | None] = {}
         observed = []
         for task in tasks:

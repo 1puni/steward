@@ -1326,7 +1326,8 @@ class StateDatabase:
         desk or a rhythm is not somewhere the operator reads. So each UTC day
         the tasks stuck longer than a day are listed, without a model turn:
         one digest to each Telegram owner, and one to the configured operator
-        route for everything else. The day is the idempotency key, so a
+        route for everything else, including an owner whose last digest
+        Telegram refused. The day is the idempotency key, so a
         restart or a second pass sends nothing new. Returns digests recorded.
         """
         now = datetime.now(UTC).timestamp() if now is None else now
@@ -1336,6 +1337,25 @@ class StateDatabase:
             TaskStatus.BLOCKED: ("Blocked", "resume: /task retry {id} [diagnostics]"),
             TaskStatus.PROPOSED: ("Proposed", "admit: /task confirm {id}"),
         }
+        # A topic Telegram refused the last digest for is not somewhere the
+        # operator reads either: a deleted topic otherwise has its waiting
+        # task named into a refused send every day after.
+        latest: dict[str, tuple[int, bool]] = {}
+        for path in self.result_receipt_path("").parent.glob("*.json"):
+            try:
+                receipt = json.loads(path.read_text())
+            except (OSError, ValueError) as error:
+                # One unreadable receipt must not withhold every digest.
+                log.warning("open-task digest skipped unreadable receipt %s: %s", path.name, error)
+                continue
+            if not isinstance(receipt, dict):
+                log.warning("open-task digest skipped unreadable receipt %s: not an object", path.name)
+                continue
+            prefix, _, sent = receipt.get("source_key", "").rpartition(":")
+            if prefix.startswith("task_open:") and receipt.get("owner") and sent.isdigit():
+                latest[receipt["owner"]] = max(
+                    latest.get(receipt["owner"], (-1, False)), (int(sent), bool(receipt.get("rejected"))))
+        refused = {owner for owner, (_, rejected) in latest.items() if rejected}
         routes: dict[str | None, list[str]] = {}
         for task in self.tasks.all():
             status = task.status
@@ -1351,7 +1371,8 @@ class StateDatabase:
             if task.reason:
                 entry.append("  " + " ".join(task.reason.split())[:300])
             entry.append(f"  {action.format(id=task.task_id)} · or /task cancel {task.task_id}")
-            owner = task.owner if task.owner and ConversationId(task.owner).kind == "telegram" else None
+            owner = task.owner if (task.owner and ConversationId(task.owner).kind == "telegram"
+                                   and task.owner not in refused) else None
             routes.setdefault(owner, []).append("\n".join(entry))
         recorded = 0
         for owner, entries in routes.items():

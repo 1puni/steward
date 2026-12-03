@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler
 from threading import Thread
 
 from steward_harness.state import ConversationId, TaskAction, TaskId, TaskSpec, TaskOriginKind, TaskStatus
-from steward_harness.task_store import PREFIX, OfferRejected
+from steward_harness.task_store import OfferRejected
 
 logger = logging.getLogger(__name__)
 
@@ -131,10 +131,14 @@ class TaskCalls:
             task = self.state.tasks.get(TaskId(task_id))
         except (LookupError, PermissionError):
             raise ValueError("this conversation does not own that task") from None
-        owner = self.notify_owner if self.owner.kind == "rhythm" else str(self.owner)
-        if task.owner != owner and not (task.owner is None and self.owner.kind != "rhythm" and not operator_id.startswith("harness:")):
+        if not self._owns(task, operator_id):
             raise ValueError("this conversation does not own that task")
         return task
+
+    def _owns(self, task, operator_id):
+        owner = self.notify_owner if self.owner.kind == "rhythm" else str(self.owner)
+        return task.owner == owner or (
+            task.owner is None and self.owner.kind != "rhythm" and not operator_id.startswith("harness:"))
 
     @property
     def operations(self):
@@ -223,13 +227,10 @@ class TaskCalls:
             if operation in {"list", "show"}:
                 require_current_source()
             if operation == "list":
-                found = []
-                for ref in tasks.refs():
-                    try:
-                        task = self._owned(ref.removeprefix(PREFIX), operator_id)
-                    except (ValueError, PermissionError):
-                        continue
-                    found.append(task)
+                # One snapshot: reading each task alone listed every ref and
+                # probed every task lock once per task, a minute for 700 tasks
+                # with the task lease held throughout.
+                found = tasks.readable(lambda task: self._owns(task, operator_id))
                 newest = sorted(found, key=lambda task: task.updated_at, reverse=True)[:200]
                 return {"operation": operation, "tasks": [self._summary(task) for task in newest],
                         "truncated": len(found) > 200}

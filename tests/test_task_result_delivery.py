@@ -353,6 +353,44 @@ def test_open_ask_is_named_again_once_a_day_without_a_model_turn(tmp_path):
     assert state.remind_open_tasks(now=_day_after(state, task_id, 3)) == 0, "answered is not open"
 
 
+def test_open_task_whose_topic_refused_its_digest_goes_to_the_operator_route(tmp_path):
+    # A deleted topic refuses its waiting task's digest as "message thread
+    # not found"; left on that route, the digest is refused every day.
+    service, facts, cognition, owner, task_id = admitted(tmp_path)
+    state = service._state
+    close_task_slice(state, task_id, 'ask', detail='Continue with a warning, or stop ingress?')
+    cognition.replies.append(_reply(''))
+    service.deliver_task_result(owner, send=lambda *_: None)
+    assert state.remind_open_tasks(now=_day_after(state, task_id)) == 1
+    [digest] = [r for r in state.pending_result_receipts() if r["source_key"].startswith("task_open:")]
+    assert digest["owner"] == str(owner)
+    # What the daemon records when Telegram refuses the send for good.
+    digest.update(done=True, rejected="Bad Request: message thread not found", rejected_at=0.0)
+    state.save_result_receipt(digest)
+
+    for later in (2, 3):  # and it stays there: the operator's digest is not refused
+        assert state.remind_open_tasks(now=_day_after(state, task_id, later)) == 1
+        [receipt] = [r for r in state.pending_result_receipts() if r["source_key"].startswith("task_open:")]
+        assert receipt["owner"] is None and receipt["source_key"].startswith("task_open:operator:")
+        assert "Continue with a warning, or stop ingress?" in receipt["reply"]
+        receipt["done"] = True
+        state.save_result_receipt(receipt)
+
+
+
+def test_an_unreadable_receipt_does_not_withhold_the_open_task_digest(tmp_path, caplog):
+    service, facts, cognition, owner, task_id = admitted(tmp_path)
+    state = service._state
+    close_task_slice(state, task_id, 'ask', detail='Continue with a warning, or stop ingress?')
+    cognition.replies.append(_reply(''))
+    service.deliver_task_result(owner, send=lambda *_: None)
+    receipts = state.result_receipt_path('').parent
+    (receipts / 'torn.json').write_text('{"source_key": "task_open:')
+    (receipts / 'list.json').write_text('[]')
+    with caplog.at_level('WARNING'):
+        assert state.remind_open_tasks(now=_day_after(state, task_id)) == 1
+    assert 'torn.json' in caplog.text and 'list.json' in caplog.text
+
 def test_blocked_task_owned_off_telegram_goes_to_the_operator_route(tmp_path):
     service, facts, cognition, owner, task_id = admitted(tmp_path)
     state = service._state
