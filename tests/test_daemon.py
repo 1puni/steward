@@ -1453,27 +1453,35 @@ def test_a_world_lease_held_by_a_checkout_never_ends_the_controller_or_holds_ret
     assert asked[-1] == ()
 
 
-def test_a_failed_retention_is_held_for_its_hour_only_and_never_holds_the_storage_reclaim(tmp_path, monkeypatch):
-    """On a disk that has filled, a day without reclamation is the outage."""
+def test_a_failing_retention_step_is_retried_hourly_said_once_and_never_stops_the_others(tmp_path, monkeypatch):
+    """On a disk that has filled, a day without reclamation is the outage; an hourly alarm is noise."""
+    import steward_harness.daemon as daemon_module
     def broken(runner):
         raise OSError("worktree registry unreadable")
     daemon, state, clock, ran, owners, step = _retention_pass(
         tmp_path, monkeypatch, lambda scratch: None, prune_tasks=broken)
+    maintained = []
+    monkeypatch.setattr(daemon_module, "maintain_git", lambda *args, **kwargs: maintained.append(1))
+    # The ledger reads the same clock, so its backoff is measured in the test's hours.
+    import steward_harness.attempts as attempts_module
+    monkeypatch.setattr(attempts_module, "time", daemon_module.time)
     step()
-    # Checkouts were reclaimed before the step that failed.
-    assert ran == ["reclaim"]
-    assert state.attempts.last("workspace-retention").outcome == "refused"
-    assert len(reports(state)) == 1 and "Held workspace-retention" in reports(state)[0]
-    # A turn waiting on the reserve reclaims at once, whatever is held.
+    # Checkouts were reclaimed, and the steps after the failing one still ran.
+    assert ran == ["reclaim"] and maintained == [1]
+    last = state.attempts.last("workspace-retention")
+    assert last.outcome == "unreachable" and "finished tasks: worktree registry unreadable" in last.detail
+    assert state.attempts.held() == [] and reports(state) == []
+    # A turn waiting on the reserve reclaims at once, whatever failed.
     for _turn in range(2):
         clock.now += 60
         daemon._storage_short.set()
         step()
     assert ran == ["reclaim"] * 3 and owners.count("storage-reclaim") == 2
     assert not daemon._storage_short.is_set()
-    # A restart inside the hour does not repeat the failed pass; the next hour does, and says so.
-    held = state.attempts.last("workspace-retention")
-    assert not state.attempts.due(Attempt("workspace-retention", held.input))
-    clock.now += 3600
-    step()
-    assert ran == ["reclaim"] * 4 and len(reports(state)) == 2
+    # Every hour tries again; a day of the same failure is said once.
+    for _hour in range(24):
+        clock.now += 3600
+        step()
+    assert ran == ["reclaim"] * 27 and len(maintained) == 25
+    [told] = reports(state)
+    assert "workspace-retention has had no answer" in told
