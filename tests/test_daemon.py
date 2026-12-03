@@ -1341,6 +1341,7 @@ def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stall
         world_rhythm_observations=lambda *, now=None: {
             "x-posting": {"evidence_age_seconds": 1800 * 5, "eligible": False}},
         stalled_world_rhythms=lambda observations: ["x-posting"],
+        held_continuation_due=lambda observations, now=None: False,
         advance_rhythms=lambda: None)
     kernel = SimpleNamespace(
         dispatch=SimpleNamespace(reap=lambda: None, submit=lambda *a, **k: None,
