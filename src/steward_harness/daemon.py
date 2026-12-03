@@ -55,7 +55,7 @@ from steward_harness.telegram.service import (
     TelegramReceiptsUnadopted,
     TelegramService,
 )
-from steward_harness.telegram.tasks import app_link, task_card
+from steward_harness.telegram.tasks import app_link, discussion_link, markdown_text, task_card
 from steward_harness.web.health import HealthServer, release_sha
 from steward_harness.web.tasks import TaskBoard, TaskWeb
 from steward_harness.world_events import ExchangeDue, Subscription, github_repository
@@ -216,6 +216,8 @@ class KernelCommands:
             chat = self.config.telegram.chat_id if self.config.telegram else None
             cards = "\n\n".join(task_card(task, url, chat) for task in tasks)
             return heading + "\n\n" + (cards or "No tasks yet.")
+        if name == "topics":
+            return self._topics(chat_id, topic_id)
         if name == "pause":
             self.state.set_paused(True)
             return "⏸️ Scheduler paused; accepted publication and target convergence remain active."
@@ -242,6 +244,30 @@ class KernelCommands:
         if adapter is not None:
             return self._adapter(adapter, name, arg, chat_id, topic_id, user_id)
         raise ValueError(f"command {name!r} is not admitted")
+
+    def _topics(self, chat_id: int, topic_id: int) -> str:
+        """Navigate configured topics without reading or changing conversations."""
+        telegram = self.config.telegram
+        if telegram is None or chat_id != telegram.chat_id:
+            return "Topic navigation is available in the configured Telegram chat."
+        if not telegram.topics:
+            return "No named Telegram topics are configured. Select the intended conversation in Telegram."
+        names = {0: "General", **{topic: name for name, topic in telegram.topics.items()}}
+        current = names.get(topic_id, f"Topic {topic_id} (not named in configuration)")
+        lines = [f"You are in: {markdown_text(current)}.",
+                 "Each topic keeps its own conversation. Open the intended topic before composing.",
+                 "Configured topics (names from configuration):"]
+        for topic, name in names.items():
+            label = markdown_text(name)
+            link = discussion_link(f"telegram:{topic}", chat_id)
+            entry = f"[{label}]({link})" if link else label
+            if name in telegram.passive_topics:
+                entry += " — feed only; bot does not answer here"
+            if topic == topic_id:
+                entry += " — current"
+            lines.append(entry)
+        lines.append("For topics absent here, use Telegram's topic list. Opening a link leaves existing messages and context in place.")
+        return "\n\n".join(lines)
 
     def _conversation(self, name: str, arg: str | None, topic_id: int) -> str:
         """Commands scoped to this topic's ordinary conversation."""

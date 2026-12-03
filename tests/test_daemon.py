@@ -431,8 +431,6 @@ def test_one_cancel_closes_several_superseded_tasks(tmp_path) -> None:
         assert closed.reason == "superseded by the consolidated rollout"
 
 
-
-
 def _cancel_conversation_task(
     state: StateDatabase, transport: str, transport_key: str
 ) -> TaskId:
@@ -761,8 +759,6 @@ def test_status_reports_the_steward_its_repositories_and_its_running_owners(
 
     commands("resume", None, 1, 42, 7)
     assert commands("status", None, 1, 42, 7) == idle
-
-
 
 
 @pytest.mark.parametrize(
@@ -1507,3 +1503,61 @@ def test_a_backed_off_retention_is_asked_for_again_on_the_next_poll_not_an_hour_
         clock.now += 30  # the pass's own duration, and the next poll
         step()
     assert owners.count("workspace-retention") == 31
+
+
+@pytest.mark.parametrize("topic", [0, 7, 77])
+def test_topics_navigates_configured_chat_without_touching_context(tmp_path, monkeypatch, topic):
+    from steward_harness.config.schema import TelegramConfig
+    from test_telegram import _service
+
+    commands = _status_commands(tmp_path)
+    chat = -100123456
+    telegram = TelegramConfig(
+        chat_id=chat, allowed_users=(1,),
+        topics={"Workshop [desk]": 7, "Feed": 8}, passive_topics=("Feed",),
+    )
+    commands.config = commands.config.model_copy(update={"telegram": telegram})
+    state = commands.state
+    before = [state.get_or_create_conversation("telegram", str(key), provider="codex",
+                                             profile="balanced") for key in (0, 7)]
+    service = _service(tmp_path, **telegram.model_dump(exclude={"token_path"}))
+    service.command_handler = commands
+    service.turn_handler = lambda *a: pytest.fail("navigation invoked cognition")
+    service._native_turn_handler = lambda *a: pytest.fail("navigation steered an active turn")
+    service._ongoing_topics = lambda: (topic,)
+    sent = []
+    monkeypatch.setattr(service.api, "send_message",
+                        lambda chat, text, **kw: sent.append((chat, text, kw)) or 1)
+    message = {"chat": {"id": chat}, "from": {"id": 1}, "text": "/topics"}
+    if topic:
+        message["message_thread_id"] = topic
+    service._ingest_update({"update_id": 1, "message": message})
+
+    assert len(sent) == 1
+    target, rendered, options = sent[0]
+    assert target == chat and options["topic_id"] == topic
+    assert 'href="https://t.me/c/123456/1"' in rendered
+    assert 'href="https://t.me/c/123456/7"' in rendered
+    assert 'href="https://t.me/c/123456/8"' in rendered
+    assert "Workshop [desk]" in rendered
+    assert "feed only; bot does not answer here" in rendered
+    current = {0: "General", 7: "Workshop [desk]", 77: "Topic 77 (not named in configuration)"}[topic]
+    assert f"You are in: {current}." in rendered
+    assert "/77" not in rendered  # Current unconfigured topic is labelled, not invented as a directory entry.
+    assert not service.inbox.pending()  # Control command answered even while this topic is busy.
+    assert [state.get_conversation(c.conversation_id) for c in before] == before
+    assert state.find_conversation("telegram", "77") is None
+
+
+def test_topics_handles_missing_configuration_and_non_forum_chat(tmp_path):
+    from steward_harness.config.schema import TelegramConfig
+
+    commands = _status_commands(tmp_path)
+    assert "configured Telegram chat" in commands("topics", None, 1, 0, 1)
+    telegram = TelegramConfig(chat_id=1, allowed_users=(1,))
+    commands.config = commands.config.model_copy(update={"telegram": telegram})
+    assert "No named Telegram topics" in commands("topics", None, 1, 0, 1)
+    telegram = telegram.model_copy(update={"topics": {"Workshop": 7}})
+    commands.config = commands.config.model_copy(update={"telegram": telegram})
+    assert "https://t.me" not in commands("topics", None, 1, 7, 1)
+    assert "Workshop" not in commands("topics", None, 2, 7, 1)

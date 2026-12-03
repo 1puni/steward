@@ -289,6 +289,7 @@ Start from [the minimal config](config/steward.minimal.yaml); the
 | Command | Purpose |
 | --- | --- |
 | `steward task add --config C --repository R --title T --owner telegram:N --brief-file F [--priority P]` | File a task from the host CLI ([details](docs/git-native-tasks.md#operator-cli-admission)) |
+| `/topics` | Show the current conversation and links to configured Telegram topics |
 | `/status`, `/tasks` | Daemon and backlog state |
 | `/pause`, `/resume` | Stop or resume new slices, probes and rhythms |
 | `/model [fast\|balanced\|deep]` | Inspect or change this conversation's profile |

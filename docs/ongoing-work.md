@@ -372,6 +372,7 @@ the external system actually serves.
 | `/git reconcile <repo>` | Publish whatever that repository owes, now |
 | `/git target <name>` | Converge a configured target and report the external observation |
 | `/pause`, `/resume` | Stop or resume taking on new work |
+| `/topics` | Identify this conversation and open a configured Telegram topic ([navigation limits](kernel-contract.md#telegram-ingress)) |
 | `/status` | Show daemon state, including what is held and why |
 | `/retry <owner>` | Attempt a held owner again without waiting for its input to change |
 | `/model [fast\|balanced\|deep]` | Inspect or change the steward conversation's profile |
