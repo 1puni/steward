@@ -142,7 +142,10 @@ as above. With `guard` set:
 - **`max_stale`**: once the last admitted run is this old, the rhythm admits
   even without new input, ignoring `debounce` and `window`. Configure this on
   daily rhythms to keep their guaranteed daily run once their input stops
-  moving.
+  moving. This is the one opt-in model start driven by the clock rather than
+  by input, and it is still capped at one run per bucket. For a guard added
+  to a rhythm that already ran, the last admitted run is that rhythm's newest
+  run until the guard admits one of its own.
 - A bucket with **no new input** is unaffected by `debounce` or `window`: it
   is skipped exactly as the unconditional admission check already skips it,
   unless `max_stale` forces the run anyway.

@@ -691,6 +691,25 @@ def test_guard_max_stale_runs_a_long_unchanged_rhythm(tmp_path):
     assert procedures._guard_cursor("hourly")["ran_at"] == 600
 
 
+def test_a_guard_added_after_a_run_counts_staleness_from_that_run(tmp_path):
+    import time
+    _, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
+    unguarded = ProcedureRhythmConfig(owner=None, schedule=100,
+        procedure="security-one", input="repositories/app/main")
+    config.rhythms = {"hourly": unguarded}
+    start = time.time()
+    procedures.advance_rhythms(now=start)
+    first = state.tasks.queued()[0]
+    runner.prepare(first)
+    # The guard arrives once the input has stopped moving: it has no cursor
+    # of its own, so the existing run is the last admitted one.
+    config.rhythms = {"hourly": unguarded.model_copy(update={"guard": ChangeGuard(max_stale=500)})}
+    procedures.advance_rhythms(now=start + 100)
+    assert len(state.tasks.all()) == 1
+    procedures.advance_rhythms(now=start + 600)
+    assert len(state.tasks.all()) == 2
+
+
 def test_guarded_blocked_rhythm_run_is_still_superseded(tmp_path):
     _, state, runner, config, procedures, adapter = quiet_harness(tmp_path)
     config.rhythms = {"hourly": ProcedureRhythmConfig(owner=None, schedule=100,

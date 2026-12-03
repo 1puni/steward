@@ -364,12 +364,19 @@ class Procedures:
             observed = ({*(activity or {}).values()} if rhythm.paths and activity is not None
                         else {candidate, *(activity or {}).values()})
             guard, cursor = rhythm.guard, (self._guard_cursor(name) if rhythm.guard else {})
+            # The last admitted run: the guard's own record, or, for a guard
+            # added to a rhythm that already ran, its newest run's admission.
+            # Without the fallback a rhythm whose input had stopped moving
+            # would never reach `max_stale`.
+            ran_at = cursor.get("ran_at")
+            if guard and ran_at is None and runs:
+                ran_at = max(datetime.fromisoformat(task.created_at).timestamp() for task in runs)
             if observed <= captured(runs):
                 self._quiet.pop(name, None)
                 # A guard's staleness cap forces a run even without new input;
                 # otherwise this interval's unconditional skip is unchanged.
-                stale = (guard and guard.max_stale is not None and cursor.get("ran_at") is not None
-                         and now - cursor["ran_at"] >= guard.max_stale)
+                stale = (guard and guard.max_stale is not None and ran_at is not None
+                         and now - ran_at >= guard.max_stale)
                 if not stale:
                     if guard:
                         self._save_guard_cursor(name, cursor, checked_at=now)
@@ -386,7 +393,7 @@ class Procedures:
                 self._save_guard_cursor(name, cursor, seen=seen, seen_at=seen_at, checked_at=now)
                 cursor = {**cursor, "seen": seen, "seen_at": seen_at}
                 due = (now - seen_at >= guard.debounce
-                       and (cursor.get("ran_at") is None or now - cursor["ran_at"] >= guard.window))
+                       and (ran_at is None or now - ran_at >= guard.window))
                 if not due:
                     continue
             if not periodic:
