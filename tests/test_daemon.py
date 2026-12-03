@@ -1414,12 +1414,13 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
     checkpoint = SimpleNamespace(cleanup_integrations=cleanup, world=SimpleNamespace(root=tmp_path),
                                  lease=None, transport=None, integration_scratch=lambda: ())
     class Retaining(_Inline):
-        def submit(self, attempt, work) -> None:
-            Dispatch.submit(self, attempt, work)
-            if attempt.owner in self._inflight:
+        def submit(self, attempt, work) -> bool:
+            accepted = Dispatch.submit(self, attempt, work)
+            if accepted:
                 self._inflight[attempt.owner][1].exception()
                 self.ran.append(attempt.owner)
                 self.reap()
+            return accepted
 
     dispatch = Retaining(state.attempts)
     kernel = SimpleNamespace(dispatch=dispatch, owners=lambda: (), reconciler=SimpleNamespace(exchanges={}),
@@ -1485,3 +1486,24 @@ def test_a_failing_retention_step_is_retried_hourly_said_once_and_never_stops_th
     assert ran == ["reclaim"] * 27 and len(maintained) == 25
     [told] = reports(state)
     assert "workspace-retention has had no answer" in told
+
+
+def test_a_backed_off_retention_is_asked_for_again_on_the_next_poll_not_an_hour_later(tmp_path, monkeypatch):
+    """The backoff is counted from the end of a pass; counting the hour from its start skipped every other hour."""
+    import sqlite3
+    import steward_harness.daemon as daemon_module
+    import steward_harness.attempts as attempts_module
+    def locked(runner):
+        raise sqlite3.OperationalError("database is locked")
+    daemon, state, clock, ran, owners, step = _retention_pass(
+        tmp_path, monkeypatch, lambda scratch: None, prune_tasks=locked)
+    monkeypatch.setattr(attempts_module, "time", daemon_module.time)
+    step()
+    # A locked database is a failed step, not a fault that holds retention for a day.
+    assert state.attempts.last("workspace-retention").outcome == "unreachable"
+    for _hour in range(30):
+        clock.now += 3600
+        step()
+        clock.now += 30  # the pass's own duration, and the next poll
+        step()
+    assert owners.count("workspace-retention") == 31
