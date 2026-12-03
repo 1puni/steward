@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -1137,7 +1138,7 @@ class StewardDaemon:
             for name, work in steps:
                 try:
                     work()
-                except OPERATIONAL as error:
+                except (*OPERATIONAL, sqlite3.Error) as error:
                     log.warning("retention step %s deferred: %s", name, deferral_cause(error))
                     failed.append(f"{name}: {deferral_cause(error)}")
             if failed:
@@ -1151,10 +1152,12 @@ class StewardDaemon:
             if not reports_restored:
                 state.attempts.flush_reports()
                 reports_restored = True
-            if time.monotonic() >= next_retention:
-                # A step that failed returns as unanswered: retried hourly,
-                # said once, never held for the day a refusal would stand.
-                dispatch.submit(Attempt("workspace-retention"), retain_workspaces)
+            # A step that failed returns as unanswered: retried hourly, said
+            # once, never held for the day a refusal would stand. The hour
+            # starts when a pass is accepted, so a pass the ledger still backs
+            # off is asked for again on the next poll, not an hour later.
+            if time.monotonic() >= next_retention and dispatch.submit(
+                    Attempt("workspace-retention"), retain_workspaces):
                 next_retention = time.monotonic() + 3600
             elif self._storage_short.is_set():
                 self._storage_short.clear()

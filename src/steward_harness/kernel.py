@@ -95,11 +95,14 @@ class Dispatch:
                 raise
             self.attempts.settle(attempt, *(ended if isinstance(ended, tuple) else ("moved",)))
 
-    def submit(self, attempt: Attempt, work: Callable[[], object]) -> None:
+    def submit(self, attempt: Attempt, work: Callable[[], object]) -> bool:
+        """Queue the work unless its owner is already queued or not due; say whether it was."""
         if not attempt.input:
             attempt = replace(attempt, input=self.boot)
         if attempt.owner not in self._inflight and self.attempts.due(attempt):
             self._inflight[attempt.owner] = attempt, self._pool.submit(work)
+            return True
+        return False
 
     def observation(self) -> dict:
         """Current worker pressure, derived from the executor's existing futures."""
