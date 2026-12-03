@@ -1015,6 +1015,16 @@ class StateDatabase:
             ).fetchone()
         return self._turn(row) if row is not None else None
 
+    def last_world_root(self, owner: ConversationId) -> str | None:
+        """The repository this conversation's latest accepted turn was written in."""
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT world_root FROM turns WHERE conversation_id=? AND state='completed' "
+                "ORDER BY completed_at DESC, rowid DESC LIMIT 1",
+                (str(owner),),
+            ).fetchone()
+        return row["world_root"] if row is not None else None
+
     def last_world_candidate(self, owner: ConversationId) -> str | None:
         """The world revision this conversation's latest accepted turn produced."""
         with self.connect() as connection:

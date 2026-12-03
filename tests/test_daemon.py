@@ -1440,7 +1440,7 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
     for name in ("retire_native_homes", "maintain_git"):
         monkeypatch.setattr(daemon_module, name, lambda *args, **kwargs: None)
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
-    checkpoint = SimpleNamespace(cleanup_integrations=cleanup, world=SimpleNamespace(root=tmp_path),
+    checkpoint = SimpleNamespace(name="world", cleanup_integrations=cleanup, world=SimpleNamespace(root=tmp_path),
                                  lease=None, transport=None, integration_scratch=lambda: ())
     class Retaining(_Inline):
         def submit(self, attempt, work) -> bool:
@@ -1459,7 +1459,7 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
     service = object.__new__(ConversationService)
     service._state = state
     step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint,
-                        abandoned=(tmp_path / "integration-old",))
+                        abandoned={"world": (tmp_path / "integration-old",)})
     return daemon, state, clock, ran, dispatch.ran, step
 
 

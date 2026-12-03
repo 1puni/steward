@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import RLock
@@ -72,6 +72,7 @@ class ConversationService:
         telegram_admin=None,
         references=None,
         tool_servers: tuple[ToolServer, ...] = (),
+        workspaces: Mapping[str, WorldTurnCheckpoint] | None = None,
     ) -> None:
         if not provider_order or len(set(provider_order)) != len(provider_order):
             raise ValueError("conversation provider order must be nonempty and unique")
@@ -80,6 +81,8 @@ class ConversationService:
                 raise ValueError("conversation and world checkpoint must share state")
         elif not workspace.is_absolute() or not workspace.is_dir():
             raise ValueError("conversation workspace must be an existing absolute directory")
+        if any(checkpoint.state is not state for checkpoint in (workspaces or {}).values()):
+            raise ValueError("conversation and repository checkpoints must share state")
         if timeout_seconds <= 0:
             raise ValueError("conversation timeout must be positive")
         self._input_lock = RLock()
@@ -97,6 +100,9 @@ class ConversationService:
         self._desk_provider = desk_provider
         self._desk_profile = desk_profile
         self._workspace = workspace
+        # Owners bound to another repository than the default, by trusted
+        # configuration; never a destination a model call selects.
+        self._workspaces = dict(workspaces or {})
         self._timeout_seconds = timeout_seconds
 
         self._telegram_admin = telegram_admin
@@ -106,6 +112,21 @@ class ConversationService:
         # What the instance declared for operator conversations. A rhythm's
         # turn names its own procedure's servers instead.
         self._tool_servers = tool_servers
+
+    def workspace_for(self, owner: ConversationId) -> Path | WorldTurnCheckpoint:
+        """The checkpoint this owner writes, or the read-only directory it reads."""
+        return self._workspaces.get(str(owner), self._workspace)
+
+    def _checkpoint_for(self, owner: ConversationId) -> WorldTurnCheckpoint | None:
+        workspace = self.workspace_for(owner)
+        return workspace if isinstance(workspace, WorldTurnCheckpoint) else None
+
+    def _checkpoint_at(self, root: str) -> WorldTurnCheckpoint:
+        """Retained output is accepted in the repository it was written in, or nowhere."""
+        for checkpoint in (self._workspace, *self._workspaces.values()):
+            if isinstance(checkpoint, WorldTurnCheckpoint) and str(checkpoint.world.root) == root:
+                return checkpoint
+        raise ValueError(f"retained output belongs to a repository no longer configured: {root}")
 
     def native_telegram_topics(self) -> tuple[int, ...]:
         """Topics with a real provider input handle, never an additional writer."""
@@ -214,7 +235,7 @@ class ConversationService:
             )
         def build_prompt(operations: tuple[str, ...]) -> str:
             """Prepare discovery inside the guarded turn, so failures release it."""
-            checkpoint = self._workspace if isinstance(self._workspace, WorldTurnCheckpoint) else None
+            checkpoint = self._checkpoint_for(conversation.conversation_id)
             # A worldless turn reads the checkout it runs in, read-only.
             orientation = (world_orientation(workspace=checkpoint.world.root, transport=transport)
                            if checkpoint else
@@ -307,7 +328,7 @@ class ConversationService:
                 if current is not None and current[0] == turn.turn_id:
                     del self._native_inputs[conversation.conversation_id]
 
-        checkpoint = self._workspace if isinstance(self._workspace, WorldTurnCheckpoint) else None
+        checkpoint = self._checkpoint_for(conversation.conversation_id)
         worktree = None
         result = None
         withdrawn = False
@@ -325,6 +346,12 @@ class ConversationService:
                               drive_tasks=drive_tasks, references=self._references if read else None,
                               reply_delivered=conversation.conversation_id.kind != "rhythm")
             prompt = build_prompt(calls.operations)
+            root = str(checkpoint.world.root) if checkpoint else None
+            if conversation.provider_session_id and self._state.last_world_root(
+                    conversation.conversation_id) not in {None, root}:
+                # A native session remembers the repository it read and wrote.
+                # Carried into another one, it would mix the two owners' knowledge.
+                raise ValueError("conversation repository changed; clear its native session before rebinding")
             if checkpoint is not None:
                 try:
                     worktree = checkpoint.checkout(workspace_id=conversation.conversation_id.workspace)
@@ -364,8 +391,7 @@ class ConversationService:
                 native_generation=lambda provider: lineage_generation + (provider != lineage_provider),
                 profile=cast(ProviderProfile, conversation.profile),
                 prompt=prompt,
-                cwd=(worktree.path if worktree else self._workspace.world.root
-                     if isinstance(self._workspace, WorldTurnCheckpoint) else self._workspace),
+                cwd=worktree.path if worktree else cast(Path, self._workspace),
                 **(procedure.limits(self._timeout_seconds) if procedure
                    else dict(timeout_seconds=self._timeout_seconds)),
                 # A procedure's model pins only its own provider; fallbacks run their own.
@@ -486,10 +512,9 @@ class ConversationService:
             raise ConversationBusy(
                 f"turn {event_id} has no retained provider completion; inspect its native records"
             )
-        checkpoint = self._workspace if isinstance(self._workspace, WorldTurnCheckpoint) else None
-        if row["world_root"] != (str(checkpoint.world.root) if checkpoint else None):
+        if row["world_root"] is None:
             raise ValueError("completed output belongs to another world")
-        assert checkpoint is not None  # a worldless turn is prepared once its output is retained
+        checkpoint = self._checkpoint_at(row["world_root"])
         candidate_sha = checkpoint.retain(
             WorldTurnWorktree(checkpoint.workspace(ConversationId(row["conversation_id"]).workspace),
                               row["base_sha"]),
@@ -544,9 +569,7 @@ class ConversationService:
             return self._state.accept_turn(event_id)
 
         if fresh and row["world_root"] is not None:
-            if not isinstance(self._workspace, WorldTurnCheckpoint):
-                raise RuntimeError("pending turn requires its configured Git world")
-            row = self._workspace.apply(event_id, finalize)
+            row = self._checkpoint_at(row["world_root"]).apply(event_id, finalize)
         else:
             row = finalize()
         admission = None
