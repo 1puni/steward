@@ -81,11 +81,18 @@ class WorldTurnCheckpoint:
         resolve_turn: ResolveTurn | None = None,
         transport: ControllerGitTransport | None = None,
         name: str = "world",
+        validate_revision: Callable[[str, str], object] | None = None,
+        publish_revision: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.world = world
         # The repository this checkpoint accepts for: its exchange with the
         # remote is attempted as `<name>:integrate` and `<name>:publish`.
         self.name = name
+        # The repository's gates and required reviews, when it has any: run
+        # on a turn's revision before it is applied, and on what the exchange
+        # publishes before the push. Raising keeps the candidate.
+        self.validate_revision = validate_revision
+        self.publish_revision = publish_revision
         self.lease = lease
         self.transport = transport
         self.worktrees_root = execution_broker.resolve_path(worktrees_root)
@@ -316,6 +323,8 @@ class WorldTurnCheckpoint:
                 if self._applied(event_id, row["base_sha"], head):
                     return finalize()
                 if head == row["base_sha"]:
+                    if self.validate_revision is not None:
+                        self.validate_revision(row["candidate_sha"], head)
                     self._apply_revision(row["candidate_sha"])
                     return finalize()
                 integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
@@ -336,7 +345,10 @@ class WorldTurnCheckpoint:
                     # Another acceptance may have won while the resolver ran.
                     if self.world.input_cursor() != head:
                         continue
-                    self._apply_revision(self._git(integration, "rev-parse", "HEAD").stdout.strip())
+                    candidate = self._git(integration, "rev-parse", "HEAD").stdout.strip()
+                    if self.validate_revision is not None:
+                        self.validate_revision(candidate, head)
+                    self._apply_revision(candidate)
                     return finalize()
             finally:
                 self._remove_worktree(integration)
@@ -398,9 +410,13 @@ class WorldTurnCheckpoint:
             self.state.attempts.settle(Attempt(f"{self.name}:publish"), "moved")
             return None
         with self.state.attempts.attempting(Attempt(f"{self.name}:publish", f"{head}:{remote}")):
-            self.transport.fetch_from_agent(self.world.root, self.broker,
-                                            f"+{head}:refs/steward/world/published")
-            if not self.transport.push_candidate(head, remote):
+            if self.publish_revision is not None:
+                published = self.publish_revision(head, remote)
+            else:
+                self.transport.fetch_from_agent(self.world.root, self.broker,
+                                                f"+{head}:refs/steward/world/published")
+                published = self.transport.push_candidate(head, remote)
+            if not published:
                 if self.transport.fetch() != remote:
                     raise WorldUpdatePending("world remote moved during publication; retried next pass")
                 raise WorldContentConflict("world remote refused publication of the same revision")

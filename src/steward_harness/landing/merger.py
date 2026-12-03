@@ -238,6 +238,38 @@ class PromotionEngine:
         ) as exc:
             return ValidationFailure(f"Promotion failure: {redact_command_output(str(exc))}", actionable=False)
 
+    def test_revision(self, candidate: str, base: str, *, retain: bool = True) -> Tested | ValidationFailure:
+        """Gate an exact revision as it is, keeping the history its author wrote.
+
+        A conversation turn is already a meaningful commit, so nothing is
+        collapsed or replayed: the gates run on the candidate itself. With
+        `retain`, the candidate is imported for publication onto `base`.
+        """
+        validate_object_id(candidate)
+        validate_object_id(base)
+        if not self.config.gates:
+            if retain:
+                self.transport.import_candidate(self.repo_path, candidate, base, self.execution_broker)
+            return Tested(base, candidate)
+        identity = "revision-" + uuid.uuid4().hex
+        branch = "landing/" + identity
+        worktree = self.worktree_mgr.create_worktree(identity, branch_name=branch, base_sha=candidate)
+        try:
+            if retain:
+                self.transport.import_candidate(worktree, candidate, base, self.execution_broker)
+            passed, results = self._run_gates(worktree)
+            if not passed:
+                failed = next(result for result in results if not result.passed)
+                return ValidationFailure(
+                    f"Gate failed: {' '.join(failed.command)} (exit {failed.exit_code})\n"
+                    f"stdout: {redact_command_output(failed.stdout, tail=True)}\n"
+                    f"stderr: {redact_command_output(failed.stderr, tail=True)}",
+                    candidate=candidate)
+            return Tested(base, candidate)
+        finally:
+            self.worktree_mgr.remove_worktree(identity)
+            run_agent_git(self.execution_broker, "branch", "-D", branch, cwd=self.repo_path, timeout=120)
+
     def _run_gates(self, worktree: Path) -> tuple[bool, list[GateResult]]:
         passed, results = GateRunner.run_all(
             self.config.gates, worktree, broker=self.execution_broker,
