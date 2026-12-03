@@ -180,3 +180,20 @@ def test_the_table_joins_an_existing_database_without_an_epoch_change(tmp_path) 
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT epoch FROM steward_schema").fetchone()[0] == SCHEMA_EPOCH
         assert connection.execute("SELECT count(*) FROM attempts").fetchone()[0] == 1
+
+
+def test_a_fault_on_each_new_release_is_not_a_hold_for_work_that_does_not_move_its_input(tmp_path) -> None:
+    """A rhythm attempted on the release faults once per release; a deploy is still its fresh try."""
+    from steward_harness.state import StateDatabase
+    state = StateDatabase(tmp_path / "state.db")
+    for release in ("release-1", "release-2", "release-3"):
+        rhythm = Attempt("rhythm:world", release, model=True)
+        assert state.attempts.due(rhythm)
+        state.attempts.settle(rhythm, "refused", "ValueError: broken", fault=True)
+        assert not state.attempts.due(rhythm), "the same release is not tried again"
+    task = Attempt("task:a", "revision-1", model=True, writes_input=True)
+    state.attempts.settle(task, "refused", "ValueError: broken", fault=True)
+    moved = Attempt("task:a", "revision-2", model=True, writes_input=True)
+    assert state.attempts.due(moved)
+    state.attempts.settle(moved, "refused", "ValueError: broken", fault=True)
+    assert not state.attempts.due(Attempt("task:a", "revision-3", model=True, writes_input=True))

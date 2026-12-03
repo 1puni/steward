@@ -156,7 +156,7 @@ class StewardKernel:
             for task in self.state.tasks.all():
                 if task.dispatchable:
                     # Every decision and input is a commit on the task's ref.
-                    yield (Attempt(f"task:{task.task_id}", task.revision, model=True),
+                    yield (Attempt(f"task:{task.task_id}", task.revision, model=True, writes_input=True),
                            lambda task_id=task.task_id: self.tasks.prepare(task_id))
 
         for repository in self.reconciler.repositories:
