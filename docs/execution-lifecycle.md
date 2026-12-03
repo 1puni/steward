@@ -176,7 +176,9 @@ The controller checks retention on its first pass and hourly thereafter, through
 its shared worker budget. A terminal (`done` or `cancelled`) task checkout can be
 removed only under its task lock, repository lease and accepted-decision lease,
 with status rechecked.
-Its HEAD must be reachable in the accepted task graph. Unpublished idle tasks,
+Its HEAD must be reachable in the accepted task graph, or be an ancestor of the
+observed default branch: a task cancelled before its first slice retained no work,
+and its clean checkout of a published commit holds nothing of its own. Unpublished idle tasks,
 blocked tasks and tasks with live locks stay materialized. Removal uses Git
 `worktree remove` without force, followed by `worktree prune`; it preserves task
 refs, accepted history and provider records. Dirty, untracked or ignored files,

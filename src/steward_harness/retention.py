@@ -92,7 +92,12 @@ def prune_tasks(runner) -> None:
                 if replace(current, running=False).status.value not in {"done", "cancelled"}:
                     continue
                 head = _head_if_clean(runner.broker, Path(repository.path), path)
-                if not runner.state.tasks.contains(head, current.revision):
+                # A task cancelled before its first slice retained no work, so
+                # task Git never holds the base its checkout was made at. A
+                # clean checkout of a published commit holds nothing of its own.
+                transport = runner.transports.get(task.repository)
+                if not (runner.state.tasks.contains(head, current.revision)
+                        or (transport is not None and transport.published_contains(head))):
                     raise ValueError("HEAD is not retained in accepted task Git")
                 _remove(runner.broker, Path(repository.path), path)
         except Busy:
