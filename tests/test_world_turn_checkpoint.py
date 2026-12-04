@@ -5,7 +5,9 @@ from __future__ import annotations
 from state_fixtures import prepare_turn
 
 import json
+import os
 import subprocess
+import time
 import threading
 from pathlib import Path
 
@@ -19,7 +21,9 @@ from steward_harness.runtime.providers.claude import ClaudeRuntime
 from steward_harness.state import StateDatabase
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Lease
-from steward_harness.world.turn_checkpoint import WorldTurnCheckpoint, WorldUpdatePending
+from steward_harness.world.turn_checkpoint import (
+    STALE_INDEX_LOCK_MINUTES, WorldTurnCheckpoint, WorldUpdatePending,
+)
 
 
 def _broker() -> UntrustedExecutionBroker:
@@ -957,6 +961,34 @@ def test_an_unresolved_conflict_runs_its_resolver_once_per_world_head(tmp_path):
     with pytest.raises(RuntimeError, match="world content conflict"):
         checkpoint.apply(event_id, accept)
     assert len(resolver_runs) == 2 * ran
+
+
+def test_a_stale_index_lock_in_a_retained_checkout_is_cleared_and_a_fresh_one_is_left(tmp_path):
+    """A Git command killed mid-write leaves `index.lock`, which Git never expires.
+
+    One left in a rhythm's checkout during a full disk refused every later
+    attempt identically until the checkout itself was retired days later.
+    """
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="conversation-locked")
+    lock = Path(_git("rev-parse", "--absolute-git-dir", cwd=turn.path).strip()) / "index.lock"
+    (world.root / "note.md").write_text("accepted elsewhere\n")
+    _commit_all(world.root, "another writer")
+
+    # A young lock may belong to a live command: the checkout is refused, as
+    # a deferral, and the lock stands.
+    lock.write_text("")
+    with pytest.raises(RuntimeError, match="index.lock"):
+        checkpoint.checkout(workspace_id="conversation-locked")
+    assert lock.exists()
+
+    # Older than any deadline a Git step here is given, no command holds it.
+    old = time.time() - (STALE_INDEX_LOCK_MINUTES + 2) * 60
+    os.utime(lock, (old, old))
+    again = checkpoint.checkout(workspace_id="conversation-locked")
+    assert not lock.exists()
+    assert (again.path / "note.md").read_text() == "accepted elsewhere\n"
 
 
 def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path):
