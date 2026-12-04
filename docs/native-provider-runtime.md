@@ -402,8 +402,18 @@ its server table at once. Before each launch the adapter asks Codex itself,
 with `codex mcp list --json` under the launch home and working directory, which
 servers it resolves, and disables each enabled one by name; declared servers
 are passed complete. Only Codex is asked, because it alone knows which
-workspace files it trusts and what its configuration syntax accepts. Codex
-declines the run, and the next configured provider takes it, when
+workspace files it trusts and what its configuration syntax accepts. Each
+disabling override repeats the listed `command` or `url`, so it remains a valid
+entry when Codex reloads configuration somewhere that does not see the file the
+server came from.
+
+The listing is not free of side effects for an HTTP server. For each `url`
+server registered in the home or a trusted workspace, Codex checks its
+authentication state while listing: it contacts that server, including one that
+is about to be withheld, and waits up to about five seconds for it. Register
+only stdio servers in a provider home, or none, to keep launches off the network.
+
+Codex declines the run, and the next configured provider takes it, when
 
 - the listing fails;
 - a configured server's name cannot be addressed by an override (a dotted
@@ -413,13 +423,24 @@ declines the run, and the next configured provider takes it, when
   would reach or break the declared command. Remove the entry from the Codex
   configuration when declaring a server of that name.
 
-DeepSeek's launch home carries only the instance's patch file; the harness adds
-its own server and one client per declared server to the launch patch.
+Every decline is logged with the provider and the reason. These three last until
+configuration changes, so the operator is also told through the controller's
+report route, once a day per cause, that the provider is declining runs while
+another takes them.
 
-At startup the controller logs once, per provider, what its home and account
+DeepSeek's launch home carries only the instance's patch file; the harness adds
+its own server and one client per declared server to the launch patch. Its
+client has a per-call timeout, which receives `tool_timeout_seconds`, and no
+startup timeout.
+
+After startup the controller logs once, per provider, what its home and account
 hold that no execution is offered: servers registered in the home that are not
 declared, account connectors, account skills and the account features switched
-off. That line is where an operator sees what an upgrade removed.
+off. That line is where an operator sees what an upgrade removed. A declared
+name the Codex home also configures, or a name no override can address, is
+reported to the operator then too, before any run meets it. The inventory runs
+beside the controller once health is bound, so a provider slow to answer delays
+neither startup nor a rollback.
 
 ### Rolling it out and back
 
