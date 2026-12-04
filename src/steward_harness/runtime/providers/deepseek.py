@@ -130,11 +130,22 @@ def tool_server_patches(request: RuntimeRequest) -> list[dict]:
     The launch home carries only the instance's patch file, so these and the
     harness's own are the run's servers. A declared server that fails to start
     costs the run that server, as it does under the other providers.
+
+    A declared name is within the client's documented `serverName` rule,
+    `[A-Za-z0-9_-]{1,32}`. The patch entry's own id is written with hyphens
+    only, like the harness's entry; declared names hold no hyphen, so the
+    mapping keeps them distinct. The client has a per-call timeout and no
+    setting for startup, which its SDK bounds at a minute.
     """
-    return [{'insert': [{'id': 'tool-server-' + server.name, 'name': '@deepseek-ai/dsh-mcp-client',
-                         'config': {'serverName': server.name, 'transport': 'stdio', **server.launch(),
-                                    'failOnStartupError': False, 'reconnect': {'enabled': False}}}]}
-            for server in request.tool_servers]
+    patches = []
+    for server in request.tool_servers:
+        config = {'serverName': server.name, 'transport': 'stdio', **server.launch(),
+                  'failOnStartupError': False, 'reconnect': {'enabled': False}}
+        if server.tool_timeout_seconds is not None:
+            config['toolCallTimeoutMs'] = server.tool_timeout_seconds * 1000
+        patches.append({'insert': [{'id': 'tool-server-' + server.name.replace('_', '-'),
+                                    'name': '@deepseek-ai/dsh-mcp-client', 'config': config}]})
+    return patches
 
 
 class DeepSeekRuntime:

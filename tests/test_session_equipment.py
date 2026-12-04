@@ -283,8 +283,16 @@ def test_deepseek_launch_patch_adds_one_client_per_declared_server(tmp_path) -> 
     assert client["id"] == "tool-server-browser" and client["name"] == "@deepseek-ai/dsh-mcp-client"
     assert client["config"] == {
         "serverName": "browser", "transport": "stdio", "command": BROWSER.command,
-        "args": list(BROWSER.args), "failOnStartupError": False, "reconnect": {"enabled": False}}
+        "args": list(BROWSER.args), "failOnStartupError": False, "reconnect": {"enabled": False},
+        "toolCallTimeoutMs": 60_000}
+    # The client has no startup timeout to set; only the per-call one is passed.
     assert broker["insert"][0]["config"]["serverName"] == "broker"
+    assert not [key for key in broker["insert"][0]["config"] if "imeout" in key]
+    # The server keeps its declared name; the patch entry's id is hyphenated.
+    notes, = tool_server_patches(request(
+        tmp_path, "deepseek", tool_servers=(ToolServer("team_notes_2", "/bin/notes"),)))
+    assert notes["insert"][0]["id"] == "tool-server-team-notes-2"
+    assert notes["insert"][0]["config"]["serverName"] == "team_notes_2"
 
 
 def test_text_only_inference_takes_no_tool_servers(tmp_path) -> None:
