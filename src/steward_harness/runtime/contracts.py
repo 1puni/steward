@@ -56,6 +56,18 @@ class RuntimeUnavailable(RuntimeError):
     """Raised when the specifically requested provider cannot run."""
 
 
+class RuntimeMisconfigured(RuntimeUnavailable):
+    """The provider declines this run, and every one like it, until its configuration changes.
+
+    A usage limit passes by itself. This does not, so besides letting the next
+    provider take the run it is told to the operator, once per `cause`.
+    """
+
+    def __init__(self, message: str, *, cause: str) -> None:
+        super().__init__(message)
+        self.cause = cause
+
+
 class NativeStorageDeferred(Busy):
     """Storage refused admission before any provider started.
 

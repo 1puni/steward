@@ -71,25 +71,32 @@ from steward_harness.world.turn_checkpoint import (
 log = logging.getLogger(__name__)
 
 
-def report_withheld_equipment(adapters, declared: frozenset[str]) -> None:
+def report_withheld_equipment(adapters, declared: frozenset[str],
+                              misconfigured: Callable[[str, str, str], None] = lambda *_: None) -> None:
     """Say once, by name, what provider homes and accounts hold that no execution is offered.
 
     An execution's tool servers are the declared ones only, so an upgrade or a
     new registration in a provider home changes nothing a run sees. This line
-    is where an operator learns what that left out.
+    is where an operator learns what that left out. What would make a provider
+    decline its runs outright, and is knowable before any run, goes to
+    `misconfigured` as (provider, cause, reason).
     """
     for family, adapter in adapters.items():
-        inspect = getattr(adapter, "withheld", None)
+        inspect = getattr(adapter, "inventory", None)
         if inspect is None:
             continue
         try:
-            names = "; ".join(inspect(declared))
+            withheld, blocking = inspect(declared)
+            names = "; ".join(withheld)
+            blocking = [(str(cause), str(reason)) for cause, reason in blocking]
         except Exception as error:  # Inspection informs; it never decides startup.
             log.warning("could not inspect what %s executions are not offered: %s", family, error)
             continue
         if names:
             log.warning("%s executions are not offered: %s. Declare a tool server under "
                         "tool_servers to offer it.", family, names)
+        for cause, reason in blocking:
+            misconfigured(family, cause, reason)
 
 #: How often the world exchanges with its remote, when it has one.
 WORLD_EXCHANGE_SECONDS = 30
@@ -671,11 +678,19 @@ class StewardDaemon:
             transport.on_unpublished = lambda text, name=name: alert(
                 f"default-branch-drift:{name}", text)
         adapters = self.adapters if self.adapters is not None else build_runtimes(self.config.provider, self.broker)
-        report_withheld_equipment(adapters, frozenset(self.config.tool_servers))
+
+        def misconfigured(provider: str, cause: str, reason: str) -> None:
+            # Once a day per cause: a fallback provider keeps the work going,
+            # so nothing else would tell the operator this one never runs.
+            alert(f"provider-configuration:{provider}:{cause}",
+                  f"⚠️ {provider} is declining runs until its configuration changes; "
+                  f"another configured provider takes them meanwhile. {reason}")
+
         cognition = Cognition(
             adapters,
             self.config.provider.models,
             writable_roots=self.broker.writable_roots,
+            on_misconfigured=misconfigured,
             on_storage_deferred=lambda reason: (self._storage_short.set(), alert(
                 "storage", "⚠️ Disk below the native storage reserve: new turns are waiting, "
                 f"none are lost. {reason}")),
@@ -821,6 +836,12 @@ class StewardDaemon:
                 observation_max_age=max(60, self.config.controller.poll_seconds * 3),
             )
             self._health.start()
+        # Each provider is given up to half a minute to list what it holds.
+        # Health is bound first and nothing waits for the answer.
+        threading.Thread(
+            target=report_withheld_equipment, name="withheld-equipment", daemon=True,
+            args=(adapters, frozenset(self.config.tool_servers), misconfigured),
+        ).start()
         # Capture existing scratch before ingress can create an integration.
         # Removal and Git maintenance run with ordinary workers after health binds.
         abandoned = checkpoint.integration_scratch() if checkpoint else ()

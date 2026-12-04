@@ -778,18 +778,22 @@ class ClaudeRuntime:
             provider_session_id=confirmed_session_id,
         )
 
-    def withheld(self, declared: frozenset[str]) -> list[str]:
-        """What this provider's home and account would add that no execution is offered."""
+    def inventory(self, declared: frozenset[str]) -> tuple[list[str], list[tuple[str, str]]]:
+        """What this provider's home and account would add that no execution is offered.
+
+        Nothing registered there can keep a launch from its declared servers,
+        so the second part, what blocks the provider, is always empty.
+        """
         broker = self._controller.broker
         result = broker.run([broker.python_executable, "-I", "-c", _WITHHELD, str(self.native_home)],
                             cwd="/", timeout=30)
         if result.returncode:
             raise RuntimeExecutionError(f"{self.display_name} home could not be inspected")
         found = json.loads(result.stdout)
-        return [*(f"tool server {name} ({self.display_name} home)" for name in found["servers"]
-                  if name not in declared),
-                *(f"account connector {name}" for name in found["connectors"]),
-                *(f"account skill {name}" for name in found["skills"])]
+        return ([*(f"tool server {name} ({self.display_name} home)" for name in found["servers"]
+                   if name not in declared),
+                 *(f"account connector {name}" for name in found["connectors"]),
+                 *(f"account skill {name}" for name in found["skills"])], [])
 
     def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
         environment = dict(os.environ if inherited is None else inherited)

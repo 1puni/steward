@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,7 +19,8 @@ from steward_harness.cognition import Cognition, CognitionRequest
 from steward_harness.config.schema import ProviderConfig, StewardConfig, UntrustedExecutionConfig
 from steward_harness.conversations import ConversationService
 from steward_harness.runtime.contracts import (
-    ResolvedModel, RuntimeRequest, RuntimeResult, RuntimeUnavailable, ToolServer, resolve_model,
+    ResolvedModel, RuntimeMisconfigured, RuntimeRequest, RuntimeResult, RuntimeUnavailable, ToolServer,
+    resolve_model,
 )
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.native_workspace import native_workspace
@@ -138,12 +141,18 @@ def overrides(arguments: list[str]) -> dict[str, object]:
 
 def test_codex_launch_switches_off_account_additions_and_configured_servers(tmp_path) -> None:
     settings = overrides(tool_server_arguments(
-        request(tmp_path, "codex", tool_servers=(BROKER,)), ("browser", "steward_tasks")))
+        request(tmp_path, "codex", tool_servers=(BROKER,)),
+        (("browser", {"command": "/bin/browser"}), ("web", {"url": "https://tools.example/mcp"}),
+         ("opaque", {}), ("steward_tasks", {"command": "python3"}))))
     assert settings == {
         "features.apps": False, "features.plugins": False, "features.remote_plugin": False,
         "features.tool_suggest": False, "features.skill_mcp_dependency_install": False,
-        # Resolved by Codex from its own configuration, declared by nobody.
-        "mcp_servers.browser.enabled": False,
+        # Resolved by Codex from its own configuration, declared by nobody. Each
+        # override carries the listed transport, so it stays a valid entry in a
+        # reload that does not see the file the server came from.
+        "mcp_servers.browser.command": "/bin/browser", "mcp_servers.browser.enabled": False,
+        "mcp_servers.web.url": "https://tools.example/mcp", "mcp_servers.web.enabled": False,
+        "mcp_servers.opaque.enabled": False,
         "mcp_servers.broker.command": BROKER.command, "mcp_servers.broker.args": [],
         "mcp_servers.broker.enabled": True, "mcp_servers.broker.startup_timeout_sec": 45,
     }
@@ -181,9 +190,14 @@ def fake_codex(tmp_path: Path, listing: object, *, status: int = 0) -> Path:
     return executable
 
 
-def listed_server(name: str, *, enabled: bool = True) -> dict:
-    return {"name": name, "enabled": enabled, "disabled_reason": None,
-            "transport": {"type": "stdio", "command": "/bin/" + name, "args": []}}
+def listed_server(name: str, *, enabled: bool = True, url: str | None = None) -> dict:
+    """One entry of `codex mcp list --json`, as Codex 0.160.1 and 0.172.0 print it."""
+    transport = ({"type": "stdio", "command": "/bin/" + name, "args": [], "env": None, "env_vars": [],
+                  "cwd": None} if url is None else
+                 {"type": "streamable_http", "url": url, "bearer_token_env_var": None, "http_headers": None,
+                  "env_http_headers": None, "http_headers_helper": None})
+    return {"name": name, "enabled": enabled, "disabled_reason": None, "transport": transport,
+            "startup_timeout_sec": None, "tool_timeout_sec": 60.0, "auth_status": "unsupported"}
 
 
 def codex_runtime(tmp_path: Path, listing: object, **fake) -> CodexAppServerRuntime:
@@ -197,7 +211,7 @@ def codex_runtime(tmp_path: Path, listing: object, **fake) -> CodexAppServerRunt
 def test_codex_is_asked_which_servers_it_resolves_for_the_launch(tmp_path) -> None:
     runtime = codex_runtime(tmp_path, [
         listed_server("browser"), listed_server("project-tool"), listed_server("retired", enabled=False),
-        listed_server("steward_tasks")])
+        listed_server("web", url="https://tools.example/mcp"), listed_server("steward_tasks")])
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     launch_home = tmp_path / "launch-home"
@@ -205,7 +219,9 @@ def test_codex_is_asked_which_servers_it_resolves_for_the_launch(tmp_path) -> No
     # Only what Codex reports enabled is switched off: a file the harness could
     # read but Codex does not load (an untrusted workspace's) is never named.
     assert runtime._configured_servers(
-        launch_home, request(workspace, "codex"), runtime.environment({})) == ("browser", "project-tool")
+        launch_home, request(workspace, "codex"), runtime.environment({})) == (
+            ("browser", {"command": "/bin/browser"}), ("project-tool", {"command": "/bin/project-tool"}),
+            ("web", {"url": "https://tools.example/mcp"}))
 
 
 def test_codex_lists_with_the_launch_home_and_working_directory(tmp_path) -> None:
@@ -219,60 +235,164 @@ def test_codex_lists_with_the_launch_home_and_working_directory(tmp_path) -> Non
                                          "cwd": str(workspace.resolve())}
 
 
-@pytest.mark.parametrize("listing,fake,message", [
-    ([listed_server("broker")], {}, "'broker' is declared by the instance and also configured in .*"
-                                    "codex-home/config.toml or .*/.codex/config.toml"),
-    ([listed_server("broker", enabled=False)], {}, "'broker' is declared by the instance and also"),
-    ([listed_server("a.b")], {}, "'a.b' in .*codex-home/config.toml or .*has a name no Codex override"),
-    ("not json", {}, "could not list the tool servers"),
-    ([], {"status": 1}, "could not list the tool servers"),
-    ({"servers": []}, {}, "could not list the tool servers"),
+@pytest.mark.parametrize("listing,fake,cause,message", [
+    ([listed_server("broker")], {}, "tool-server-collision:broker",
+     "'broker' is declared by the instance and also configured in .*"
+     "codex-home/config.toml or .*/.codex/config.toml"),
+    ([listed_server("broker", enabled=False)], {}, "tool-server-collision:broker",
+     "'broker' is declared by the instance and also"),
+    ([listed_server("a.b")], {}, "tool-server-name:a.b",
+     "'a.b' in .*codex-home/config.toml or .*has a name no Codex override"),
+    ("not json", {}, "tool-server-listing", "could not list the tool servers"),
+    ([], {"status": 1}, "tool-server-listing", "could not list the tool servers"),
+    ({"servers": []}, {}, "tool-server-listing", "could not list the tool servers"),
 ])
 def test_codex_declines_a_run_it_cannot_give_exactly_its_declared_servers(
-        tmp_path, listing, fake, message) -> None:
+        tmp_path, listing, fake, cause, message) -> None:
     runtime = codex_runtime(tmp_path, listing, **fake)
-    # Declining lets the next configured provider take the run.
-    with pytest.raises(RuntimeUnavailable, match=message):
+    # Declining lets the next configured provider take the run; the cause is
+    # one that lasts until an operator changes configuration.
+    with pytest.raises(RuntimeMisconfigured, match=message) as declined:
         runtime._configured_servers(
             runtime.native_home, request(tmp_path, "codex", tool_servers=(BROKER,)), runtime.environment({}))
+    assert isinstance(declined.value, RuntimeUnavailable) and declined.value.cause == cause
 
 
-@pytest.mark.skipif(shutil.which("codex") is None, reason="needs the native Codex CLI")
+class Declining:
+    family = "codex"
+
+    def __init__(self, error):
+        self.error = error
+        from steward_harness.runtime.contracts import SESSION_WORKSPACE_CAPABILITIES
+        self.capabilities = SESSION_WORKSPACE_CAPABILITIES
+
+    def available(self):
+        from steward_harness.runtime.contracts import Availability
+        return Availability(True)
+
+    def execute(self, request):
+        raise self.error
+
+
+def test_a_decline_is_never_silent_when_a_fallback_takes_the_run(tmp_path, caplog) -> None:
+    told = []
+    fallback = RecordingAdapter()
+    fallback.family = "claude"
+
+    def run(error):
+        cognition = Cognition({"codex": Declining(error), "claude": fallback},
+                              on_misconfigured=lambda *report: told.append(report))
+        with caplog.at_level("WARNING", logger="steward_harness.cognition"):
+            return cognition.run(CognitionRequest(
+                execution_id="rhythm-turn", profile="fast", prompt="work", cwd=tmp_path, timeout_seconds=10,
+                provider_order=("codex", "claude")))
+
+    # Something that passes by itself: logged, and nobody is paged.
+    assert run(RuntimeUnavailable("usage limit reached")).resolved.provider == "claude"
+    assert caplog.records[-1].getMessage() == "codex declined rhythm-turn: usage limit reached"
+    assert told == []
+    # Something that lasts until configuration changes: also handed on, by cause.
+    assert run(RuntimeMisconfigured("server 'broker' is configured twice",
+                                    cause="tool-server-collision:broker")).resolved.provider == "claude"
+    assert caplog.records[-1].getMessage() == "codex declined rhythm-turn: server 'broker' is configured twice"
+    assert told == [("codex", "tool-server-collision:broker", "server 'broker' is configured twice")]
+
+
+def test_a_failing_operator_report_does_not_cost_the_run(tmp_path) -> None:
+    def broken(*_):
+        raise OSError("state unavailable")
+
+    fallback = RecordingAdapter()
+    fallback.family = "claude"
+    cognition = Cognition({"codex": Declining(RuntimeMisconfigured("x", cause="c")), "claude": fallback},
+                          on_misconfigured=broken)
+    assert cognition.run(CognitionRequest(
+        execution_id="e", profile="fast", prompt="work", cwd=tmp_path, timeout_seconds=10,
+        provider_order=("codex", "claude"))).output == "done"
+
+
+def test_the_operator_is_told_once_per_cause_through_the_report_ledger(tmp_path) -> None:
+    from steward_harness.attempts import Attempts
+    state = StateDatabase(tmp_path / "state.db")
+    report = Attempts(state).report
+    first = report("provider-configuration:codex:tool-server-collision:broker", "declining")
+    again = report("provider-configuration:codex:tool-server-collision:broker", "declining")
+    other = report("provider-configuration:codex:tool-server-name:a.b", "declining")
+    assert (first, again, other) == (True, False, True)
+
+
+# CI installs the CLI, so there its absence fails instead of skipping.
+@pytest.mark.skipif(shutil.which("codex") is None and not os.environ.get("CI"),
+                    reason="needs the native Codex CLI")
 def test_the_native_codex_accepts_the_composed_arguments(tmp_path) -> None:
-    """Contract with the installed CLI: no model call, a private home."""
-    home, workspace = tmp_path / "codex-home", tmp_path / "workspace"
+    """Contract with the installed CLI: no model call, a private home, no network beyond loopback."""
+    home, workspace, elsewhere = tmp_path / "codex-home", tmp_path / "workspace", tmp_path / "elsewhere"
     (workspace / ".codex").mkdir(parents=True)
     home.mkdir()
-    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
-    # A home entry in TOML that Python's parser rejects, and a server in a
-    # workspace Codex does not trust: Codex loads the first and not the second.
+    elsewhere.mkdir()
+    untrusted = tmp_path / "untrusted"
+    (untrusted / ".codex").mkdir(parents=True)
+    for repository in (workspace, untrusted):
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    # A home entry in TOML that Python's parser rejects, an HTTP server, and a
+    # workspace Codex is told to trust. A second workspace it does not trust
+    # carries a server Codex never loads.
     (home / "config.toml").write_text(
-        '[mcp_servers.home-tool]\ncommand = "/bin/true"\nenv = {\n  A = "1",\n}\n')
-    (workspace / ".codex/config.toml").write_text('[mcp_servers.untrusted-tool]\ncommand = "/bin/true"\n')
+        '[mcp_servers.home-tool]\ncommand = "/bin/true"\nenv = {\n  A = "1",\n}\n'
+        '[mcp_servers.web-tool]\nurl = "http://127.0.0.1:9/mcp"\n'
+        f'[projects.{json.dumps(str(workspace.resolve()))}]\ntrust_level = "trusted"\n')
+    (workspace / ".codex/config.toml").write_text('[mcp_servers.project-tool]\ncommand = "/bin/true"\n')
+    (untrusted / ".codex/config.toml").write_text('[mcp_servers.untrusted-tool]\ncommand = "/bin/true"\n')
     runtime = CodexAppServerRuntime(
         Path(shutil.which("codex")), native_home=home,
         controller=ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig())))
-    run = request(workspace, "codex", tool_servers=(BROWSER,), native_memory=False,
-                  task_call_socket="/run/tasks.sock", task_call_operations=("notify",))
     environment = runtime.environment({"PATH": os.environ["PATH"], "HOME": str(tmp_path)})
-    configured = runtime._configured_servers(home, run, environment)
-    assert configured == ("home-tool",)
     from steward_harness.runtime.task_call_mcp import codex_arguments
-    arguments = [*tool_server_arguments(run, configured),
-                 *codex_arguments(run.task_call_socket, run.task_call_operations)]
-    native = dict(cwd=workspace, env={**environment, "CODEX_HOME": str(home)},
-                  capture_output=True, text=True, timeout=60)
-    # The same configuration load an app-server launch performs.
-    resolved = subprocess.run([str(runtime.executable), *arguments, "mcp", "list", "--json"], **native)
-    assert resolved.returncode == 0, resolved.stderr
-    assert {server["name"]: server["enabled"] for server in json.loads(resolved.stdout)} == {
-        "home-tool": False, "browser": True, "steward_tasks": True}
-    started = subprocess.run(
-        [str(runtime.executable), "app-server", "--stdio", "-c", "sqlite_home=" + json.dumps(str(home)),
-         *arguments],
-        input=json.dumps({"id": 1, "method": "initialize",
-                          "params": {"clientInfo": {"name": "contract", "version": "0"}}}) + "\n", **native)
-    assert "result" in json.loads(started.stdout.splitlines()[0]), started.stderr
+
+    def composed(cwd):
+        run = request(cwd, "codex", tool_servers=(BROWSER,), native_memory=False,
+                      task_call_socket="/run/tasks.sock", task_call_operations=("notify",))
+        configured = runtime._configured_servers(home, run, environment)
+        return configured, [*tool_server_arguments(run, configured),
+                            *codex_arguments(run.task_call_socket, run.task_call_operations)]
+
+    def native(cwd):
+        return dict(cwd=cwd, env={**environment, "CODEX_HOME": str(home)},
+                    capture_output=True, text=True, timeout=60)
+
+    configured, arguments = composed(untrusted)
+    assert dict(configured) == {"home-tool": {"command": "/bin/true"},
+                                "web-tool": {"url": "http://127.0.0.1:9/mcp"}}
+    configured, arguments = composed(workspace)
+    assert dict(configured) == {"home-tool": {"command": "/bin/true"},
+                                "web-tool": {"url": "http://127.0.0.1:9/mcp"},
+                                "project-tool": {"command": "/bin/true"}}
+    # The same configuration load an app-server launch performs: where the
+    # workspace's file is seen, and where a reload does not see it.
+    for cwd in (workspace, elsewhere):
+        resolved = subprocess.run([str(runtime.executable), *arguments, "mcp", "list", "--json"], **native(cwd))
+        assert resolved.returncode == 0, resolved.stderr
+        assert {server["name"]: server["enabled"] for server in json.loads(resolved.stdout)} == {
+            "home-tool": False, "web-tool": False, "project-tool": False,
+            "browser": True, "steward_tasks": True}
+        # Input stays open until the answer arrives: a closed pipe lets the
+        # server leave before it has replied.
+        server = subprocess.Popen(
+            [str(runtime.executable), "app-server", "--stdio", "-c", "sqlite_home=" + json.dumps(str(home)),
+             *arguments], cwd=cwd, env={**environment, "CODEX_HOME": str(home)}, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            server.stdin.write(json.dumps({"id": 1, "method": "initialize", "params": {
+                "clientInfo": {"name": "contract", "version": "0"}}}) + "\n")
+            server.stdin.flush()
+            answered = threading.Thread(target=lambda: replies.append(server.stdout.readline()), daemon=True)
+            replies: list[str] = []
+            answered.start()
+            answered.join(60)
+            assert replies and "result" in json.loads(replies[0]), server.poll()
+        finally:
+            server.kill()
+            server.communicate()
 
 
 def test_deepseek_launch_patch_adds_one_client_per_declared_server(tmp_path) -> None:
@@ -363,25 +483,71 @@ def test_startup_names_what_provider_homes_and_accounts_hold_that_no_run_is_offe
     (home / "skills/synced/bucket/office").mkdir(parents=True)
     (home / "skills/synced/bucket/office/SKILL.md").write_text("account skill")
     codex = codex_runtime(tmp_path, [listed_server("browser"), listed_server("broker"),
-                                     listed_server("retired", enabled=False)])
-    assert claude.withheld(frozenset({"broker"})) == [
-        "tool server browser (Claude home)", "account connector claude.ai Mail", "account skill office"]
-    assert codex.withheld(frozenset({"broker"}))[0] == "tool server browser (Codex configuration)"
+                                     listed_server("a.b"), listed_server("retired", enabled=False)])
+    assert claude.inventory(frozenset({"broker"})) == ([
+        "tool server browser (Claude home)", "account connector claude.ai Mail", "account skill office"], [])
+    withheld, blocking = codex.inventory(frozenset({"broker"}))
+    assert withheld[0] == "tool server browser (Codex configuration)"
+    # Knowable before any run: a declared name Codex also configures, and a
+    # name no override can address.
+    assert [cause for cause, _ in blocking] == ["tool-server-collision:broker", "tool-server-name:a.b"]
+    assert "codex-home/config.toml" in blocking[0][1]
 
     class Broken:
-        def withheld(self, declared):
+        def inventory(self, declared):
             raise OSError("home unreadable")
 
+    told = []
     with caplog.at_level("WARNING", logger="steward_harness.daemon"):
         report_withheld_equipment({"claude": claude, "codex": codex, "glm": Broken(), "other": object()},
-                                  frozenset({"broker"}))
+                                  frozenset({"broker"}), lambda *report: told.append(report))
     claude_line, codex_line, broken_line = [record.getMessage() for record in caplog.records]
     assert claude_line.startswith("claude executions are not offered: tool server browser (Claude home); "
                                   "account connector claude.ai Mail; account skill office.")
-    assert "tool server browser (Codex configuration); account feature apps" in codex_line
-    assert "broker" not in claude_line + codex_line and "retired" not in codex_line
+    assert "tool server browser (Codex configuration); " in codex_line and "account feature apps" in codex_line
+    assert "tool server broker" not in claude_line + codex_line and "retired" not in codex_line
     # Inspection informs an operator; it never decides whether the steward starts.
     assert broken_line == "could not inspect what glm executions are not offered: home unreadable"
+    assert [(provider, cause) for provider, cause, _ in told] == [
+        ("codex", "tool-server-collision:broker"), ("codex", "tool-server-name:a.b")]
+
+
+def test_startup_does_not_wait_for_the_inventory(tmp_path) -> None:
+    """A provider slow to say what it holds delays neither startup nor health."""
+    from steward_harness.daemon import StewardDaemon
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    config = StewardConfig.model_validate({
+        "identity": {"name": "Steward", "slug": "test"},
+        "provider": {"state_db": str(tmp_path / "state.db"), "workdir": str(workdir)}})
+    asked, release = threading.Event(), threading.Event()
+
+    class Slow(RecordingAdapter):
+        def inventory(self, declared):
+            asked.set()
+            assert release.wait(30)
+            return [], [("tool-server-collision:broker", "configured twice")]
+
+    daemon = StewardDaemon(config, tmp_path / "steward.yaml", adapters={"codex": Slow()})
+    key = "hold:provider-configuration:codex:tool-server-collision:broker:"
+    with daemon._daemon_lease():
+        daemon._start_owned()
+        try:
+            # Startup has returned while the provider is still being asked.
+            assert asked.wait(10) and not release.is_set()
+            state = StateDatabase(tmp_path / "state.db")
+            day = int(time.time() // 86_400)
+            assert not state.result_receipt(key + str(day))
+            release.set()
+            deadline = time.monotonic() + 10
+            while not (state.result_receipt(key + str(day)) or state.result_receipt(key + str(day + 1))):
+                assert time.monotonic() < deadline, "the operator was not told what blocks the provider"
+                time.sleep(.02)
+            told = state.result_receipt(key + str(day)) or state.result_receipt(key + str(day + 1))
+            assert "codex is declining runs" in told["reply"] and "configured twice" in told["reply"]
+        finally:
+            release.set()
+            daemon.stop()
 
 
 # Provider memory: a scheduled or procedure run neither receives nor writes it.

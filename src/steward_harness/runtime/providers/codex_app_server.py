@@ -23,6 +23,7 @@ from steward_harness.runtime.contracts import (
     RuntimeExecutionError,
     RuntimeInput,
     RuntimeInputResult,
+    RuntimeMisconfigured,
     RuntimeRequest,
     RuntimeResult,
     RuntimeUnavailable,
@@ -52,17 +53,24 @@ def _setting(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def tool_server_arguments(request: RuntimeRequest, configured: tuple[str, ...]) -> list[str]:
+def tool_server_arguments(request: RuntimeRequest,
+                          configured: tuple[tuple[str, Mapping[str, object]], ...]) -> list[str]:
     """Overrides that leave a session the harness's and the declared servers only.
 
-    `configured` names the enabled servers Codex resolved from its own
-    configuration for this home and workspace; none of them is declared.
+    `configured` holds the enabled servers Codex resolved from its own
+    configuration for this home and workspace, each with the transport it
+    listed; none of them is declared.
     """
     settings: dict[str, object] = {f"features.{name}": False for name in _ACCOUNT_FEATURES}
     if not request.native_memory:
         settings["features.memories"] = False
-    for name in configured:
+    for name, transport in configured:
         if name != "steward_tasks":
+            # Codex reloads configuration in places that do not see the file a
+            # server came from, such as a trusted workspace's. An override that
+            # only disabled it would then name a server with no transport and
+            # fail that reload, so the override carries the transport itself.
+            settings.update({f"mcp_servers.{name}.{key}": value for key, value in transport.items()})
             settings[f"mcp_servers.{name}.enabled"] = False
     for server in request.tool_servers:
         prefix = f"mcp_servers.{server.name}."
@@ -74,6 +82,34 @@ def tool_server_arguments(request: RuntimeRequest, configured: tuple[str, ...]) 
             settings[prefix + "tool_timeout_sec"] = server.tool_timeout_seconds
     return [argument for key, value in settings.items()
             for argument in ("-c", f"{key}={_setting(value)}")]
+
+
+def _transport(server: Mapping[str, object]) -> dict[str, object]:
+    """The one key that makes a server entry a valid transport by itself."""
+    transport = server.get("transport")
+    if isinstance(transport, dict):
+        for key in ("command", "url"):
+            if isinstance(transport.get(key), str):
+                return {key: transport[key]}
+    return {}
+
+
+def _misconfigured(servers: list[dict], declared: frozenset[str] | set[str], files: str) -> list[tuple[str, str]]:
+    """Configured servers that keep Codex from giving a run exactly its declared ones."""
+    found = []
+    for server in servers:
+        name = server["name"]
+        if name in declared:
+            # Codex would merge the two key by key: a `url` or `env` of the
+            # file's entry would reach, or break, the declared command.
+            found.append((f"tool-server-collision:{name}",
+                          f"Tool server {name!r} is declared by the instance and also configured in "
+                          f"{files}; remove it from the Codex configuration"))
+        elif _ADDRESSABLE.fullmatch(name) is None:
+            found.append((f"tool-server-name:{name}",
+                          f"Tool server {name!r} in {files} has a name no Codex override can address, "
+                          "so it cannot be withheld; rename or remove it"))
+    return found
 
 
 def _declines_turn(message: str) -> bool:
@@ -175,20 +211,22 @@ class CodexAppServerRuntime:
                 env={**environment, "CODEX_HOME": str(home)}, timeout_seconds=timeout_seconds,
                 storage_paths=(home,))
         except RuntimeExecutionError as error:
-            raise RuntimeUnavailable(f"Codex could not list the tool servers of {where}: {error}") from error
+            raise RuntimeMisconfigured(
+                f"Codex could not list the tool servers of {where}: {error}",
+                cause="tool-server-listing") from error
         try:
             servers = json.loads(listed.stdout) if listed.returncode == 0 else None
         except ValueError:
             servers = None
         if not isinstance(servers, list) or any(
                 not isinstance(server, dict) or not isinstance(server.get("name"), str) for server in servers):
-            raise RuntimeUnavailable(
+            raise RuntimeMisconfigured(
                 f"Codex could not list the tool servers of {where}: "
-                + (listed.stderr.strip()[-300:] or "unreadable listing"))
+                + (listed.stderr.strip()[-300:] or "unreadable listing"), cause="tool-server-listing")
         return servers
 
-    def _configured_servers(self, home: Path, request: RuntimeRequest,
-                            environment: Mapping[str, str]) -> tuple[str, ...]:
+    def _configured_servers(self, home: Path, request: RuntimeRequest, environment: Mapping[str, str],
+                            ) -> tuple[tuple[str, dict[str, object]], ...]:
         """Enabled servers Codex's own configuration adds to this run, to switch off.
 
         A run that cannot be given exactly its declared servers is not started
@@ -197,28 +235,22 @@ class CodexAppServerRuntime:
         servers = self._resolved_servers(home, request.cwd, environment,
                                          min(30, request.timeout_seconds or 30))
         files = f"{home / 'config.toml'} or {request.cwd / '.codex' / 'config.toml'}"
-        declared = {server.name for server in request.tool_servers}
-        for server in servers:
-            name = server["name"]
-            if name in declared:
-                # Codex would merge the two key by key: a `url` or `env` of the
-                # file's entry would reach, or break, the declared command.
-                raise RuntimeUnavailable(
-                    f"Tool server {name!r} is declared by the instance and also configured in "
-                    f"{files}; remove it from the Codex configuration")
-            if _ADDRESSABLE.fullmatch(name) is None:
-                raise RuntimeUnavailable(
-                    f"Tool server {name!r} in {files} has a name no Codex override can address, "
-                    "so it cannot be withheld; rename or remove it")
-        return tuple(sorted(server["name"] for server in servers
+        for cause, message in _misconfigured(servers, {server.name for server in request.tool_servers}, files):
+            raise RuntimeMisconfigured(message, cause=cause)
+        return tuple(sorted((server["name"], _transport(server)) for server in servers
                             if server.get("enabled", True) and server["name"] != "steward_tasks"))
 
-    def withheld(self, declared: frozenset[str]) -> list[str]:
-        """What this provider's home and account would add that no execution is offered."""
+    def inventory(self, declared: frozenset[str]) -> tuple[list[str], list[tuple[str, str]]]:
+        """What this home and account hold that no execution is offered, and what blocks Codex.
+
+        Read for the seed home alone: a workspace's own configuration is seen
+        when a run starts there.
+        """
         servers = self._resolved_servers(self.native_home, self.native_home, self.environment(), 30)
-        return [*(f"tool server {server['name']} (Codex configuration)" for server in servers
-                  if server["name"] not in declared and server.get("enabled", True)),
-                *(f"account feature {name}" for name in _ACCOUNT_FEATURES)]
+        return ([*(f"tool server {server['name']} (Codex configuration)" for server in servers
+                   if server["name"] not in declared and server.get("enabled", True)),
+                 *(f"account feature {name}" for name in _ACCOUNT_FEATURES)],
+                _misconfigured(servers, declared, str(self.native_home / "config.toml")))
 
     def execute(self, request: RuntimeRequest) -> RuntimeResult:
         if request.text_only:
