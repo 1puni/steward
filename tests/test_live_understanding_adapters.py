@@ -24,6 +24,7 @@ CHILD_THREAD = "33333333-3333-4333-8333-333333333333"
 ACCOUNT = "The consumer is src/feed.py; delegated work is still running."
 _PARENT = r'''
 import json, pathlib, re, subprocess, sys, threading, time
+if sys.argv[1:3] == ['mcp', 'list']: print('[]'); sys.exit(0)
 out_lock = threading.Lock()
 started = threading.Event()
 state = {}

@@ -721,7 +721,7 @@ class ClaudeRuntime:
     def _execute(self, request, session_id, environment, *, resume=None):
         command = self._command(request, resume or session_id,
                                 native_tmp=environment.get("CLAUDE_CODE_TMPDIR"))
-        if request.sandbox_mode == "workspace-write":
+        if _native_memory(request):
             environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         # Any configured router token must never survive into recorded events.
         stream = self._stream(request, session_id, environment.get("ANTHROPIC_AUTH_TOKEN"))
@@ -778,6 +778,23 @@ class ClaudeRuntime:
             provider_session_id=confirmed_session_id,
         )
 
+    def inventory(self, declared: frozenset[str]) -> tuple[list[str], list[tuple[str, str]]]:
+        """What this provider's home and account would add that no execution is offered.
+
+        Nothing registered there can keep a launch from its declared servers,
+        so the second part, what blocks the provider, is always empty.
+        """
+        broker = self._controller.broker
+        result = broker.run([broker.python_executable, "-I", "-c", _WITHHELD, str(self.native_home)],
+                            cwd="/", timeout=30)
+        if result.returncode:
+            raise RuntimeExecutionError(f"{self.display_name} home could not be inspected")
+        found = json.loads(result.stdout)
+        return ([*(f"tool server {name} ({self.display_name} home)" for name in found["servers"]
+                   if name not in declared),
+                 *(f"account connector {name}" for name in found["connectors"]),
+                 *(f"account skill {name}" for name in found["skills"])], [])
+
     def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
         environment = dict(os.environ if inherited is None else inherited)
         for name in ("OPENAI_API_KEY", "ZAI_AUTH_TOKEN", "CODEX_HOME", "CLAUDE_CODE_PROJECT_DIR_NAME"):
@@ -799,6 +816,8 @@ class ClaudeRuntime:
             environment["ANTHROPIC_BASE_URL"] = self.base_url
             environment["ANTHROPIC_AUTH_TOKEN"] = token
         environment["IS_SANDBOX"] = "1"
+        # Connectors of the logged-in account are not this steward's tools.
+        environment["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         # Only a writable request with explicit native configuration enables
         # memory; its command maps the files into that request's Git worktree.
         environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
@@ -820,7 +839,7 @@ class ClaudeRuntime:
             # other aged home files; managed policy can override it. Inspected
             # retirement is still pending, so these retained homes can grow.
             cleanupPeriodDays=NATIVE_RETENTION_DAYS,
-            autoMemoryEnabled=request.sandbox_mode == "workspace-write",
+            autoMemoryEnabled=_native_memory(request),
             autoMemoryDirectory=str((request.record_checkout or request.cwd).resolve() / "memories" / self.family),
         )
         command = [
@@ -836,6 +855,8 @@ class ClaudeRuntime:
             *([] if unrestricted else ["--allowed-tools",
                 *(_WORKSPACE_TOOLS if request.sandbox_mode == "workspace-write" else _READ_ONLY_TOOLS),
                 *(["mcp__steward_tasks__task"] if request.task_call_socket else []),
+                # Declaring a server for this run is what permits its tools.
+                *("mcp__" + server.name for server in request.tool_servers),
                 *(["Agent"] if request.sandbox_mode == "workspace-write" else [])]),
             "--model",
             request.resolved.model,
@@ -861,9 +882,16 @@ class ClaudeRuntime:
                 "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence",
                 "--no-chrome", "--permission-mode", "dontAsk", "--model", request.resolved.model,
                 *(["--effort", request.resolved.reasoning_effort] if request.resolved.reasoning_effort else [])]
-        if request.task_call_socket:
-            command.extend(("--mcp-config", json.dumps({"mcpServers": {
-                "steward_tasks": server_config(request.task_call_socket, request.task_call_operations)}})))
+        else:
+            # The run's tool servers are exactly the harness's and the ones the
+            # instance declared for it. Without this the CLI also loads what the
+            # native home, the working repository and plugins configure.
+            servers = {server.name: server.launch() for server in request.tool_servers}
+            if request.task_call_socket:
+                servers["steward_tasks"] = server_config(request.task_call_socket, request.task_call_operations)
+            command.extend(("--strict-mcp-config", "--mcp-config",
+                            json.dumps({"mcpServers": servers}, separators=(",", ":"),
+                                       ensure_ascii=False)))
         for root in request.writable_roots:
             command.extend(("--add-dir", str(root)))
         if session_id is not None:
@@ -880,6 +908,34 @@ class ClaudeRuntime:
         if not token:
             raise ValueError(f"configured credential is empty at {path}")
         return token
+
+
+def _native_memory(request: RuntimeRequest) -> bool:
+    """Whether this run receives and may write the provider's memory directory.
+
+    Only a run that writes its workspace can keep the notes, and a run whose
+    work is set by a procedure neither needs another run's nor leaves its own.
+    """
+    return request.sandbox_mode == "workspace-write" and request.native_memory
+
+
+# The seed home's registrations and account traces, read as the execution user.
+_WITHHELD = r'''
+import json, pathlib, sys
+home = pathlib.Path(sys.argv[1])
+try:
+    state = json.loads((home / '.claude.json').read_text())
+except (OSError, ValueError):
+    state = {}
+servers = state.get('mcpServers')
+connectors = state.get('claudeAiMcpEverConnected')
+bucket = home / 'skills' / 'synced'
+print(json.dumps({
+    'servers': sorted(servers) if isinstance(servers, dict) else [],
+    'connectors': sorted(str(name) for name in connectors) if isinstance(connectors, list) else [],
+    'skills': sorted({path.parent.name for path in bucket.glob('*/*/SKILL.md')}) if bucket.is_dir() else [],
+}))
+'''
 
 
 def _missing_saved_conversation(stderr: str, requested_session_id: str) -> bool:

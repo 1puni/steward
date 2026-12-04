@@ -783,6 +783,7 @@ class Procedures:
                 episode_input=f"Scheduled {name} rhythm ({key}).",
                 allow_empty_output=True, procedure=procedure, notify_owner=rhythm.owner,
                 drive_tasks=rhythm.drive_tasks,
+                tool_servers=self.config.tool_servers_for(procedure=rhythm.procedure),
                 reserved_rhythm=bool(prior and prior.rhythm_continuation),
             )
         except (Busy, ConversationBusy, WorldContentConflict, WorldUpdatePending) as error:

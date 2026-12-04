@@ -426,6 +426,7 @@ def test_provider_adapter_does_not_hide_session_persistence_defects(tmp_path, pr
     if provider == "codex":
         script = (
             "import json,sys\n"
+            "if sys.argv[1:3]==['mcp','list']: print('[]'); sys.exit(0)\n"
             "for line in sys.stdin:\n"
             " event=json.loads(line)\n"
             " if event.get('method')=='initialize': result={}\n"
@@ -464,6 +465,7 @@ def test_codex_native_interrupt_reaches_process_and_bounds_cleanup(tmp_path, mon
     executable = tmp_path / "codex"
     executable.write_text(f"#!{sys.executable}\n" + dedent(f'''
         import json, pathlib, signal, sys
+        if sys.argv[1:3] == ['mcp', 'list']: print('[]'); sys.exit(0)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         for line in sys.stdin:
             event = json.loads(line)

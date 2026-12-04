@@ -136,6 +136,20 @@ world:
   # branch: main
   # Canonical durable knowledge belongs in docs/ at its lowest owning Git world.
 
+# Tool servers offered to native executions besides the harness's own. No tool
+# server from a provider account, a provider home or a repository loads
+# undeclared, and an account connector cannot be declared at all: give that
+# work a CLI or a stdio server the instance owns. Add this key only once the
+# running build knows it, and remove it before reverting to one that does not.
+# See docs/native-provider-runtime.md#tool-servers.
+# tool_servers:
+#   browser:
+#     command: /usr/local/bin/browser-mcp
+#     args: [--profile, /var/lib/steward/browser]
+#     conversations: true           # Telegram and desk turns
+#     tasks: true                   # repository tasks that run no procedure
+#     procedures: [security-glm]    # rhythms and tasks running these procedures
+
 # Install instruction files and drivers as controller-owned files.
 procedures:
   security-glm:

@@ -61,8 +61,7 @@ def record_mappings(family: str) -> dict[str, str]:
         return {'sessions': 'artefacts/deepseek/sessions'}
     if family == 'codex':
         return {'sessions': 'artefacts/codex/sessions',
-                'archived_sessions': 'artefacts/codex/archived_sessions',
-                'memories': 'memories/codex'}
+                'archived_sessions': 'artefacts/codex/archived_sessions'}
     return {'projects': f'artefacts/{family}/projects'}
 
 

@@ -26,5 +26,9 @@ jobs:
         with:
           # The floor of `requires-python` in pyproject.toml.
           python-version: "3.11"
+      # One test holds the harness to the real Codex CLI's configuration
+      # loading. It needs no credential and makes no model call.
+      - name: Install the Codex CLI
+        run: npm install --global @openai/codex@0.172.0
       - name: Run the test suite
         run: uv run --extra dev python -m pytest -q -p no:cacheprovider

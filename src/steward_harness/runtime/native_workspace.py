@@ -19,7 +19,7 @@ from steward_harness.runtime.native_evidence import CAPTURED_ROOT
 _PREPARE = r'''
 import json, os, pathlib, shutil, stat, subprocess, sys, tempfile, uuid
 
-source, mappings, session, pattern, bundled_skills, owner, owned, records = json.load(sys.stdin)
+source, mappings, session, pattern, bundled_skills, owner, owned, records, skill_sources = json.load(sys.stdin)
 source = pathlib.Path(source)
 world = pathlib.Path.cwd()
 # Where this run's records are committed, when that is not where it works.
@@ -111,6 +111,11 @@ try:
         if pathlib.Path(os.readlink(system_skills)) != source / 'skills' / '.system':
             raise ValueError('native home link changed: ' + str(system_skills))
         system_skills.unlink()
+    # An earlier launch's workspace links go first: its checkout may be gone,
+    # and an instance or bundled skill may since have taken one of their names.
+    for entry in skills.iterdir():
+        if entry.is_symlink() and pathlib.Path(os.readlink(entry)).parent.parts[-2:] == ('.agents', 'skills'):
+            entry.unlink()
     if (source / 'skills').is_dir():
         for entry in (source / 'skills').iterdir():
             # Codex installs and replaces its bundled system skills itself.
@@ -118,6 +123,12 @@ try:
             if entry.name == '.system':
                 continue
             destination = skills / entry.name
+            if entry.name in skill_sources['account']:
+                # What the provider account synchronised into the seed home is
+                # not this steward's; a home that linked it before lets go.
+                if destination.is_symlink() and pathlib.Path(os.readlink(destination)) == entry:
+                    destination.unlink()
+                continue
             if entry.name in bundled_skills and destination.is_dir() and not destination.is_symlink():
                 # Preserve a previously installed default before an instance
                 # override. Never erase provider edits or partially written files.
@@ -149,6 +160,17 @@ try:
             except FileNotFoundError:
                 pass
             os.close(directory)
+    # A workspace's own skills belong to every session that works in it. Each
+    # launch links the ones of the checkout it runs in, where the provider does
+    # not find them itself; the harness's and the instance's keep their names.
+    offered = world / '.agents' / 'skills'
+    if skill_sources['workspace'] and offered.is_dir() and not offered.is_symlink() \
+            and not (world / '.agents').is_symlink():
+        for entry in sorted(offered.iterdir()):
+            if (entry.name.startswith('.') or entry.is_symlink() or not (entry / 'SKILL.md').is_file()
+                    or os.path.lexists(skills / entry.name)):
+                continue
+            (skills / entry.name).symlink_to(entry, target_is_directory=True)
     private = persistent and not owner['writable']
     # The home owns these records as real files; after each run they are
     # staged into the record checkout's index, so no checkout has to
@@ -319,6 +341,20 @@ def _owner_prefix(owner: str) -> str:
     return ".steward-owner-" + hashlib.sha256(owner.encode()).hexdigest()[:32] + "-"
 
 
+def _skill_sources(provider: str) -> dict:
+    """Where a launch home's skills come from besides the harness and the instance.
+
+    The skills a session can load belong to the harness, the instance and the
+    workspace, whichever provider runs it. Codex finds a workspace's
+    `.agents/skills` itself; the others are given links. Claude Code keeps what
+    the logged-in account synchronised in a `synced` bucket of the seed home.
+    """
+    return {
+        "workspace": provider != "codex",
+        "account": ["synced"] if provider in {"claude", "glm"} else [],
+    }
+
+
 _PRIVATE_TEMP = r'''
 import os, stat, sys
 home = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -422,6 +458,10 @@ def native_workspace(
     evidence("check", home, {"workspace": str(request.cwd)})
     # Only a read-only, ownerless run with nowhere to commit uses the seed home
     # directly; given a record checkout it gets a launch home and is captured.
+    # It is the one launch that is not equipped like the others: nothing is ever
+    # written into the seed home, so it receives no bundled or workspace skill
+    # links and still sees what the seed's skills directory holds. Every
+    # conversation, rhythm and task the harness starts has an owner or writes.
     if (request.sandbox_mode != "workspace-write" and request.native_owner is None
             and checkout is None and request.resolved.provider != "deepseek"):
         prepare_temporary(home)
@@ -466,6 +506,7 @@ def native_workspace(
                 },
                 sorted(owned),
                 str(checkout) if checkout else None,
+                _skill_sources(request.resolved.provider),
             ]),
         )
     except (OSError, subprocess.TimeoutExpired) as error:

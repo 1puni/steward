@@ -85,6 +85,9 @@ if '--version' in sys.argv:
 patch = json.loads(pathlib.Path(sys.argv[sys.argv.index('--patch')+1]).read_text())
 by_id = {row['id']: row for row in patch if 'id' in row}
 assert by_id['approval']['config']['policy'] == 'never'
+if any(row.get('insert') for row in patch):
+    inserted = [client['config']['serverName'] for row in patch for client in row.get('insert', [])]
+    pathlib.Path(os.environ['DSH_HOME'], 'offered-servers').write_text(json.dumps(inserted))
 home = pathlib.Path(os.environ['DSH_HOME'])
 assert not (home/'storages/private').exists()
 assert not (home/'.credentials.yaml').exists()
@@ -229,6 +232,15 @@ def test_native_error_flushes_original_before_failure_is_returned(native):
         cognition.run(replace(req, prompt='native error', allow_empty_output=True))
     record, = seed.glob('.steward-owner-*/sessions/*/*/session.v4.jsonl.zstd')
     assert record.read_text() == 'failure flushed'
+
+
+def test_declared_tool_servers_reach_the_native_launch_patch(native):
+    from steward_harness.runtime.contracts import ToolServer
+    cognition, req, seed = native
+    declared = ToolServer('browser', '/usr/local/bin/browser-mcp', ('--profile', '/srv/browser'))
+    assert cognition.run(replace(req, tool_servers=(declared,))).output == 'fresh'
+    offered, = seed.glob('.steward-owner-*/offered-servers')
+    assert json.loads(offered.read_text()) == ['browser']
 
 
 def test_anonymous_bounded_calls_have_distinct_private_configuration(native):

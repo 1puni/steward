@@ -56,6 +56,18 @@ class RuntimeUnavailable(RuntimeError):
     """Raised when the specifically requested provider cannot run."""
 
 
+class RuntimeMisconfigured(RuntimeUnavailable):
+    """The provider declines this run, and every one like it, until its configuration changes.
+
+    A usage limit passes by itself. This does not, so besides letting the next
+    provider take the run it is told to the operator, once per `cause`.
+    """
+
+    def __init__(self, message: str, *, cause: str) -> None:
+        super().__init__(message)
+        self.cause = cause
+
+
 class NativeStorageDeferred(Busy):
     """Storage refused admission before any provider started.
 
@@ -212,6 +224,27 @@ class RuntimeInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolServer:
+    """One tool server an instance declared for this execution.
+
+    A native run's tool servers are the harness's own plus these. Whatever a
+    provider account, a provider home or a working repository would add on its
+    own is not part of the execution.
+    """
+
+    name: str
+    command: str
+    args: tuple[str, ...] = ()
+    # Honoured where the native CLI has the setting; otherwise its default applies.
+    startup_timeout_seconds: int | None = None
+    tool_timeout_seconds: int | None = None
+
+    def launch(self) -> dict:
+        """The stdio launch every native CLI's server configuration shares."""
+        return {"command": self.command, "args": list(self.args)}
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeInputResult:
     """Native delivery evidence; acceptance does not assert work completion."""
 
@@ -241,6 +274,11 @@ class RuntimeRequest:
     writable_roots: tuple[Path, ...] = ()
     task_call_socket: str | None = None
     task_call_operations: tuple[str, ...] = ()
+    # Declared by the instance for this execution; nothing else is loaded.
+    tool_servers: tuple[ToolServer, ...] = ()
+    # Whether the provider's own automatic memory takes part: its index is
+    # given to the session and the session may write notes to it.
+    native_memory: bool = True
     on_process_started: Callable[[int, str | None], None] = lambda _pid, _unit: None
     on_session_started: Callable[[str], None] = lambda _session_id: None
     on_started: Callable[[Callable[[], None]], None] | None = None
@@ -264,8 +302,11 @@ class RuntimeRequest:
             or self.record_checkout is not None or self.task_call_socket is not None
             or self.images or self.sandbox_mode != "read-only"
             or self.on_input_ready is not None or self.allow_empty_output
+            or self.tool_servers
         ):
             raise ValueError("text-only requests require fresh, tool-free, unrecorded state")
+        if len({server.name for server in self.tool_servers}) != len(self.tool_servers):
+            raise ValueError("Tool servers must be declared once each")
         if self.native_owner is not None and (not self.native_owner.strip() or len(self.native_owner) > 512):
             raise ValueError("Native owner must be nonblank and bounded")
         if type(self.native_generation) is not int or self.native_generation < 1:

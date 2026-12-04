@@ -25,7 +25,7 @@ from steward_harness.prompts import RHYTHM_SUBMIT, build_task_prompt, build_proc
 from steward_harness.provider_types import ProviderFamily
 from steward_harness.runtime.contracts import (
     NativeInputClosed, RuntimeExecutionError, RuntimeInput, RuntimeInputResult, RuntimeUnavailable,
-    PROMPT_LIMIT,
+    PROMPT_LIMIT, ToolServer,
 )
 from steward_harness.runtime.execution import ExecutionBoundaryUnavailable, UntrustedExecutionBroker
 from steward_harness.runtime.process import ProcessTimeout
@@ -159,7 +159,11 @@ class TaskRunner:
         telegram_admin=None,
         driving_rhythms: frozenset[str] = frozenset(),
         references=None,
+        tool_servers: Callable[[str | None], tuple[ToolServer, ...]] = lambda _procedure: (),
     ) -> None:
+        # The instance's declared tool servers for a task: by the procedure it
+        # runs, or for a task that runs none.
+        self.tool_servers = tool_servers
         self.telegram_admin = telegram_admin
         self.references = references
         self.driving_rhythms = driving_rhythms
@@ -545,6 +549,8 @@ class TaskRunner:
         request = CognitionRequest(
             execution_id=execution_id,
             native_owner=str(task.session_id),
+            # A procedure run starts from no provider notes and leaves none.
+            native_memory=not procedure,
             native_generation=lambda provider: execution_generation + (provider != execution_provider),
             # A read-only review, or one reading the organisation root, still
             # commits its own record: on the task branch, with its evidence.
@@ -601,6 +607,7 @@ class TaskRunner:
                 calls.start_writer(baseline=task.revision)
                 task_calls.bind(pid, unit)
             request = replace(request, task_call_socket=task_calls.path, task_call_operations=task_calls.operations,
+                              tool_servers=self.tool_servers(procedure.name if procedure else None),
                               on_process_started=writer_started)
             result = self.cognition.run(prepared, execution_id=execution_id)
         finally:

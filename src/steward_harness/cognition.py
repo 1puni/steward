@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
+import logging
 import math
 import time
 
@@ -23,10 +24,14 @@ from steward_harness.runtime.contracts import (
     RuntimeResult,
     RuntimeInput,
     RuntimeInputResult,
+    RuntimeMisconfigured,
     RuntimeUnavailable,
     SandboxMode,
+    ToolServer,
     resolve_model,
 )
+
+log = logging.getLogger(__name__)
 
 
 def _CANCELLED() -> None:
@@ -65,6 +70,10 @@ class CognitionRequest:
     text_only: bool = False
     task_call_socket: str | None = None
     task_call_operations: tuple[str, ...] = ()
+    # The instance's declared tool servers for this operation; see RuntimeRequest.
+    tool_servers: tuple[ToolServer, ...] = ()
+    # Provider automatic memory takes part; see RuntimeRequest.
+    native_memory: bool = True
     on_process_started: Callable[[int, str | None], None] = lambda _pid, _unit: None
     on_session_started: Callable[[ProviderFamily, str], None] = (
         lambda _provider, _session_id: None
@@ -82,6 +91,7 @@ class CognitionRequest:
             or self.record_checkout is not None or self.task_call_socket is not None
             or self.images or self.sandbox_mode != "read-only"
             or self.on_input_ready is not None or self.allow_empty_output
+            or self.tool_servers
         ):
             raise ValueError("text-only requests require fresh, tool-free, unrecorded state")
         if not self.execution_id:
@@ -122,10 +132,14 @@ class Cognition:
         *,
         writable_roots: tuple[Path, ...] = (),
         on_storage_deferred: Callable[[str], None] = lambda _reason: None,
+        on_misconfigured: Callable[[str, str, str], None] = lambda _provider, _cause, _reason: None,
     ) -> None:
         # Every run passes here, so this is the one place a storage refusal
         # is seen whatever started it: a message, a rhythm or a task.
         self._on_storage_deferred = on_storage_deferred
+        # A provider that declines every such run until its configuration
+        # changes: (provider, cause, reason), for whoever tells the operator.
+        self._on_misconfigured = on_misconfigured
         self._adapters = dict(adapters)
         for provider, adapter in self._adapters.items():
             if not provider.strip() or not adapter.family.strip():
@@ -255,6 +269,8 @@ class Cognition:
                         if request.sandbox_mode == "workspace-write" else (),
                         task_call_socket=request.task_call_socket,
                         task_call_operations=request.task_call_operations,
+                        tool_servers=request.tool_servers,
+                        native_memory=request.native_memory,
                         on_process_started=request.on_process_started,
                         on_session_started=session_started,
                         on_started=lambda stop: self._register(
@@ -305,6 +321,14 @@ class Cognition:
                     # limit then cost 989 turns in nine hours, because every
                     # caller retried the one provider that had already said no.
                     unavailable.append(f"{provider}: unavailable: {error}")
+                    # A fallback that then succeeds would otherwise hide that
+                    # the configured provider never ran.
+                    log.warning("%s declined %s: %s", provider, request.execution_id, error)
+                    if isinstance(error, RuntimeMisconfigured):
+                        try:
+                            self._on_misconfigured(provider, error.cause, str(error))
+                        except Exception:
+                            log.exception("could not report that %s is misconfigured", provider)
                     continue
 
                 self._validate_result(runtime_request, result)

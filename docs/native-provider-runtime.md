@@ -337,11 +337,119 @@ launch owns the overlay, so it never mutates shared configuration or adds skill
 links to a candidate Git tree. Restricted
 non-native launches retain their existing customization limits.
 
+The skills a session can load belong to the harness, the instance and the
+workspace, whichever provider runs it. Codex finds the working repository's
+`.agents/skills/` itself. Every other provider's launch home is given a link to
+each of those skills, renewed at every launch for the checkout it runs in; a
+workspace skill never takes the name of a bundled or instance skill. What a
+provider account adds is withheld: Claude Code's `skills/synced` bucket is not
+linked into launch homes, and Codex launches switch off account plugins. To offer
+such a skill anyway, install it as an instance skill in the provider's seed home.
+
 Both providers' own discovery (`skills/list` on Codex, SDK initialization on
 Claude Code) reports the linked skills. The wheel includes both skills; discovery
 and cleanup are regression tested.
 See [Codex skills](https://learn.chatgpt.com/docs/build-skills) and
 [Claude skills](https://code.claude.com/docs/en/skills).
+
+## Tool servers
+
+A native execution's tool servers are the harness's own `steward_tasks` server
+plus the servers the instance declares for it. Tool servers from anywhere else
+do not load: not the connectors of the logged-in provider account, not servers
+registered in a provider's seed home, not a working repository's own server
+configuration, not plugins. An unattended run is therefore never offered a tool
+server nobody chose for it.
+
+This is about tool servers, not every native tool. Each CLI's built-in tools
+stay as the vendor ships them. On Codex that includes the `browser_use`,
+`computer_use`, `image_generation` and `in_app_browser` features, which the
+harness leaves on; only the account's `apps`, `plugins`, `remote_plugin`,
+`tool_suggest` and `skill_mcp_dependency_install` features are switched off.
+
+```yaml
+tool_servers:
+  browser:
+    command: /usr/local/bin/browser-mcp
+    args: [--profile, /var/lib/steward/browser]
+    tool_timeout_seconds: 60
+    conversations: true          # operator conversations: Telegram and desk turns
+    tasks: true                  # repository tasks that run no procedure
+  broker:
+    command: /usr/local/bin/broker-mcp
+    startup_timeout_seconds: 60
+    procedures: [finance]        # rhythms and tasks running these procedures
+```
+
+Each server is a stdio command. `conversations`, `tasks` and `procedures` say who
+is offered it, and each defaults to nobody. A procedure's run receives only the
+servers that name its procedure. The two timeouts apply where the native CLI has
+the setting (Codex) and are ignored elsewhere.
+
+An account connector has no declared equivalent. A connector is hosted by the
+provider and authorised by the account, not launched as a command, so it cannot
+be named here and no execution is offered one. Work that used a connector needs
+a route the instance owns: a CLI on the execution's `PATH`, or a stdio server
+declared above.
+
+Claude Code and GLM launch with `--strict-mcp-config` and one `--mcp-config`
+holding exactly those servers, with account connectors switched off in the
+environment; a declared server's tools are allowed in restricted permission
+modes.
+
+Codex merges command-line overrides into its configuration, so nothing can empty
+its server table at once. Before each launch the adapter asks Codex itself,
+with `codex mcp list --json` under the launch home and working directory, which
+servers it resolves, and disables each enabled one by name; declared servers
+are passed complete. Only Codex is asked, because it alone knows which
+workspace files it trusts and what its configuration syntax accepts. Each
+disabling override repeats the listed `command` or `url`, so it remains a valid
+entry when Codex reloads configuration somewhere that does not see the file the
+server came from.
+
+The listing is not free of side effects for an HTTP server. For each `url`
+server registered in the home or a trusted workspace, Codex checks its
+authentication state while listing: it contacts that server, including one that
+is about to be withheld, and waits up to about five seconds for it. Register
+only stdio servers in a provider home, or none, to keep launches off the network.
+
+Codex declines the run, and the next configured provider takes it, when
+
+- the listing fails;
+- a configured server's name cannot be addressed by an override (a dotted
+  name), so it cannot be withheld; or
+- a declared server's name is also configured in the Codex home or workspace.
+  Codex would merge the two entries key by key, so the file's `url` or `env`
+  would reach or break the declared command. Remove the entry from the Codex
+  configuration when declaring a server of that name.
+
+Every decline is logged with the provider and the reason. These three last until
+configuration changes, so the operator is also told through the controller's
+report route, once a day per cause, that the provider is declining runs while
+another takes them.
+
+DeepSeek's launch home carries only the instance's patch file; the harness adds
+its own server and one client per declared server to the launch patch. Its
+client has a per-call timeout, which receives `tool_timeout_seconds`, and no
+startup timeout.
+
+After startup the controller logs once, per provider, what its home and account
+hold that no execution is offered: servers registered in the home that are not
+declared, account connectors, account skills and the account features switched
+off. That line is where an operator sees what an upgrade removed. A declared
+name the Codex home also configures, or a name no override can address, is
+reported to the operator then too, before any run meets it. The inventory runs
+beside the controller once health is bound, so a provider slow to answer delays
+neither startup nor a rollback.
+
+### Rolling it out and back
+
+Deploy the harness build first, then add `tool_servers` to the configuration: a
+build without the key refuses a configuration that contains it. On the first
+start of the new build every undeclared tool server stops loading, so read the
+startup line, declare the ones the instance relies on, and take the same names
+out of the Codex configuration. To go back, remove `tool_servers` from the
+configuration before reverting the build, for the same reason.
 
 ## Native workflows and storage boundary
 
@@ -352,17 +460,17 @@ the discovery surfaces; there is no separate harness capability registry.
 
 
 The Codex App Server uses the configured native home without blanket suppression
-of native goals, skills, plugins, or agents. Configure that steward's integrations
-there. The disposable probe disables account-backed apps to exclude personal
-integrations; that fixture flag is not a product policy.
-
-With a native home, Claude/GLM do not run in safe mode and do not suppress settings
-or MCP loading. Writable turns allow the native Agent tool alongside search, file,
-and shell tools. The native sandbox and request-specific permission mode remain
+of native goals, skills or agents. With a native home, Claude/GLM do not run in
+safe mode and do not suppress settings. Writable turns allow the native Agent
+tool alongside search, file, and shell tools. The native sandbox and request-specific permission mode remain
 enforced. Read-only turns retain their limited tool grants.
 
-For writable Claude/GLM native turns, `autoMemoryDirectory` points to
-`<current-worktree>/memories/<provider>` and automatic memory is enabled.
+For writable Claude/GLM conversation turns and ordinary tasks,
+`autoMemoryDirectory` points to `<current-worktree>/memories/<provider>` and
+automatic memory is enabled. A rhythm turn or a procedure run takes no provider
+memory: its work is set by its procedure, so it neither receives the notes of
+unrelated sessions nor leaves its own. Codex's memory feature is off by default
+and is given no directory; the harness also switches it off for those runs.
 These ordinary files follow the same checkpoint and acceptance as other edits.
 An isolated conversation/rhythm turn cannot change the accepted world's memory
 before acceptance; a later checkout inherits the accepted files. Concurrent
@@ -403,9 +511,10 @@ available without modifying the configured skill links. Writable owners map
 native records in their home and capture them into their retained candidate:
 
 - Codex `sessions/` and `archived_sessions/` hold native rollouts, captured beneath
-  `artefacts/codex/`; `memories/` links to `memories/codex/` in the candidate.
+  `artefacts/codex/`.
 - Claude/GLM `projects/` holds native project/session files, captured beneath
-  `artefacts/<provider>/projects/`; the memory setting points to `memories/<provider>/`.
+  `artefacts/<provider>/projects/`; for conversations and ordinary tasks the memory
+  setting points to `memories/<provider>/`.
 
 The provider writes original files directly; the harness writes no
 `thread/read` snapshots of its own. Capture stages the home's files into the

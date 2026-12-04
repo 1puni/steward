@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from steward_harness.git import validate_git_branch, validate_git_remote_url
+from steward_harness.runtime.contracts import ToolServer
 from steward_harness.provider_types import (
     ModelChoice,
     ModelEntry,
@@ -638,6 +639,35 @@ class ProcedureConfig(BaseModel):
         )
 
 
+class ToolServerConfig(BaseModel):
+    """One stdio tool server, and the executions that are offered it.
+
+    A native execution's tool servers are the harness's own plus the servers
+    declared here for it. Servers a provider account, a provider home or a
+    working repository would otherwise add are not loaded, so an undeclared
+    server is offered to no run.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    command: str
+    args: tuple[str, ...] = ()
+    # Applied where the native CLI has the setting; elsewhere its default holds.
+    startup_timeout_seconds: int | None = Field(default=None, ge=1, le=600)
+    tool_timeout_seconds: int | None = Field(default=None, ge=1, le=7200)
+    # Who is offered it. Each defaults to nobody.
+    conversations: bool = False  # operator conversations: Telegram and desk turns
+    tasks: bool = False  # repository tasks that run no procedure
+    procedures: tuple[str, ...] = ()  # rhythms and tasks running these procedures
+
+    @model_validator(mode="after")
+    def validates_launch(self) -> "ToolServerConfig":
+        _require_bounded_absolute("tool server command", self.command)
+        if len(set(self.procedures)) != len(self.procedures):
+            raise ValueError("tool server procedures must be unique")
+        return self
+
+
 class QuietSchedule(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     quiet: int = Field(gt=0, description="Seconds the rhythm's new input must stay unchanged")
@@ -751,9 +781,30 @@ class StewardConfig(BaseModel):
     desk: DeskConfig | None = None
     repositories: dict[str, RepositoryConfig] = Field(default_factory=dict)
     pipelines: dict[str, PipelineConfig] = Field(default_factory=dict)
+    tool_servers: dict[str, ToolServerConfig] = Field(default_factory=dict)
+
+    def tool_servers_for(
+        self, *, procedure: str | None = None,
+        kind: Literal["conversations", "tasks"] | None = None,
+    ) -> tuple[ToolServer, ...]:
+        """The declared servers of one execution: its procedure's, or its kind's."""
+        return tuple(
+            ToolServer(name, server.command, server.args,
+                       server.startup_timeout_seconds, server.tool_timeout_seconds)
+            for name, server in self.tool_servers.items()
+            if (procedure in server.procedures if procedure is not None
+                else kind is not None and getattr(server, kind))
+        )
 
     @model_validator(mode="after")
     def validates_cross_references(self) -> "StewardConfig":
+        for name, server in self.tool_servers.items():
+            # The name is a native tool namespace and a native configuration key.
+            if re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name) is None or name == "steward_tasks":
+                raise ValueError(f"invalid tool server name: {name!r}")
+            for procedure in server.procedures:
+                if procedure not in self.procedures:
+                    raise ValueError(f"tool server {name} names an unknown procedure {procedure!r}")
         if self.world and self.world.remote_url is not None:
             if WORLD_TRANSPORT in self.repositories:
                 raise ValueError(f"repository name {WORLD_TRANSPORT!r} is reserved for the world remote")
