@@ -83,6 +83,10 @@ class ConversationService:
             raise ValueError("conversation timeout must be positive")
         self._input_lock = RLock()
         self._native_inputs: dict[ConversationId, tuple[TurnId, Callable[[RuntimeInput], None]]] = {}
+        # Turns this process is executing, from before the claim until their
+        # outcome is recorded. A claimed turn absent from here has no one to
+        # finish it; recovery acts only on turns absent from here.
+        self._executing: set[str] = set()
         self._state = state
         self._cognition = cognition
         self._provider_order = provider_order
@@ -369,6 +373,7 @@ class ConversationService:
                     )
                 ),
             )
+        self._executing.add(event_id)
         try:
             try:
                 result = self._cognition.run(prepare_request, execution_id=event_id)
@@ -397,8 +402,8 @@ class ConversationService:
         except BaseException as error:
             if result is None and isinstance(error, Exception):
                 # A returned provider failure retains ordinary partial native
-                # work. A process crash or unretained completed reply remains
-                # uncertain and requires its original evidence to be inspected.
+                # work. A process crash or an unretained completed reply keeps
+                # its claim; recovery ends that turn once nothing executes it.
                 self._state.release_claim(turn.turn_id)
             if isinstance(error, NativeStorageDeferred) and not withdrawn:
                 # Storage refused before any provider started: the turn never
@@ -416,7 +421,38 @@ class ConversationService:
                 )
             raise
         finally:
+            self._executing.discard(event_id)
             release_input()
+
+    def executing(self, event_id: str) -> bool:
+        """Whether this process is still running or recording this turn."""
+        return event_id in self._executing
+
+    def unowned_claim(self, event_id: str) -> sqlite3.Row | None:
+        """This turn's row while it is running, claimed, without output and executed by no one.
+
+        Asked in that order: a claimed row that is not executing can never
+        start executing, so a row read after the question still answers it.
+        """
+        if self.executing(event_id):
+            return None
+        row = self._claimed(event_id)
+        return row if row is not None and row["state"] == "running" and row["output"] is None else None
+
+    def end_unowned_turn(self, event_id: str) -> bool:
+        """Interrupt a claimed turn that nothing executes and that retained no reply.
+
+        Its provider is gone or its reply was lost before it could be kept, so
+        no later pass can complete it, and while it stands `running` its owner
+        admits nothing else. Whatever it wrote stays in the owner's checkout
+        for the next source, which reads it before acting. A turn that is not
+        executing can never start executing again, so the check cannot race.
+        """
+        if self.unowned_claim(event_id) is None:
+            return False
+        return self._state.end_unowned_claim(
+            TurnId(event_id),
+            "no execution remained and no reply was retained; the checkout keeps its work")
 
     def _claimed(self, event_id: str) -> sqlite3.Row | None:
         return next((row for row in self._state.claimed_turns() if row["turn_id"] == event_id), None)

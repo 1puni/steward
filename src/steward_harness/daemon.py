@@ -1251,7 +1251,12 @@ class StewardDaemon:
 
     @staticmethod
     def _recover_turns(state: StateDatabase, conversations: ConversationService) -> Iterator[Owner]:
-        """Replay retained output as ordinary work. The candidate guards its own resolver."""
+        """Finish every turn no execution owns: accept it, capture it, or end it.
+
+        Retained output is replayed as ordinary work, and its candidate guards
+        its own resolver. A claimed turn with no output has nothing to replay
+        and no one to produce it, so it is interrupted and said.
+        """
         def accept(event_id):
             try:
                 conversations.accept_prepared(event_id)
@@ -1262,14 +1267,43 @@ class StewardDaemon:
                 # the recovery worker itself.
                 if state.attempts.last(f"apply:{event_id}") is None:
                     raise
+        def end(event_id):
+            # The pass read its rows before asking who executes them, and a
+            # turn can end by itself in between. Only the row as it stands
+            # now says whether there is anything to end or to report.
+            row = conversations.unowned_claim(event_id)
+            if row is None:
+                return
+            # Said before it is done: a report that cannot be written leaves
+            # the turn for the next pass, so its ending is never unsaid.
+            owner = ConversationId(row["conversation_id"])
+            state.attempts.report(
+                str(owner),
+                f"⚠️ {owner}: {row['turn_id']}, started {row['started_at'][:16]}Z, was still "
+                "running with nothing executing it and no reply retained. It is ended as "
+                "interrupted. Its checkout keeps whatever it wrote, for this owner's next turn "
+                "to read before acting."
+                + (f" `/rhythm run {owner.reference}` continues it; a rhythm with a repair owner "
+                   "continues by itself." if owner.kind == "rhythm" else ""),
+                row["turn_id"])
+            conversations.end_unowned_turn(row["turn_id"])
+        # A turn this process is still executing finishes itself. Recovery
+        # beside it would only contend for its own lease and record that as
+        # an attempt nobody answered, under an owner no later pass settles.
         for row in state.pending_turns():
             event_id = row["turn_id"]
-            yield Attempt(f"recover:{event_id}"), attempted(lambda key=event_id: accept(key))
+            if not conversations.executing(event_id):
+                yield Attempt(f"recover:{event_id}"), attempted(lambda key=event_id: accept(key))
         for row in state.claimed_turns():
+            if conversations.executing(row["turn_id"]):
+                continue
             if row["output"] is not None:
                 owner = ConversationId(row["conversation_id"])
                 yield (Attempt(f"capture:{row['turn_id']}"),
                        attempted(lambda owner=owner: conversations.recover_completion(owner)))
+            elif row["state"] == "running":
+                yield (Attempt(f"interrupt:{row['turn_id']}"),
+                       attempted(lambda key=row["turn_id"]: end(key)))
 
     def _desk(self, conversations: ConversationService) -> Source | None:
         """The filesystem desk: clients queue messages in its inbox and read replies from its log."""

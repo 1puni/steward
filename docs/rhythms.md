@@ -449,8 +449,11 @@ text through the notification tool; that returns the existing receipt without
 queuing another send. Changed text is a different intent and cannot overwrite
 that receipt.
 
-An uncertain crash that retained no provider completion remains fenced for
-inspection of native evidence. `/rhythm run` cannot override that custody.
+An uncertain crash that retained no provider completion is ended as
+interrupted by the next recovery pass and said to the operator once. The
+obligation is then `held` like any other interrupted one: its continuation
+runs in the same checkout and is told to inspect the retained work and native
+records before acting.
 Retained completion and accepted turns recover through the existing acceptance
 boundary without another provider call, including when the result receipt was
 not saved. Accepted obligations cannot be run again. Clock intervals never
@@ -616,7 +619,7 @@ is running, and `receipt_pending` means acceptance needs its receipt completed.
 `acceptance_pending` names retained completion awaiting world acceptance.
 `held` and `predecessor_held` expose interrupted obligations awaiting intervention.
 `recovery_held` means a source still owns uncertain work but no rhythm writer
-holds the execution lease; inspect its retained evidence before proceeding.
+holds the execution lease; the next recovery pass ends it, and it reads `held`.
 Offline observations cannot establish that liveness distinction. Meanwhile,
 `awaiting_input` and `awaiting_predecessor` explain why admission owes no run.
 `due`/`overdue` means eligible now with no current turn. `due_at` is the interval

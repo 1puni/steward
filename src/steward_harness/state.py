@@ -651,6 +651,31 @@ class StateDatabase:
                 "base_sha=NULL WHERE turn_id=? AND output IS NULL", (str(turn_id),),
             )
 
+    def end_unowned_claim(self, turn_id: TurnId, reason: str) -> bool:
+        """Interrupt a claimed turn that retained no output, and release its checkout.
+
+        For a turn nothing is executing any more. One update, so no failure
+        between the two halves leaves it released yet running, or interrupted
+        yet fencing its owner. The checkout keeps its files for the owner's
+        next source, as after a returned provider failure.
+        """
+        if not reason.strip():
+            raise ValueError("interrupted turn requires a reason")
+        with self.connect(write=True) as connection:
+            row = connection.execute(
+                "SELECT conversation_id FROM turns WHERE turn_id=? AND state='running' "
+                "AND episode_input IS NOT NULL AND output IS NULL", (str(turn_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            connection.execute(
+                "UPDATE turns SET state='interrupted', status_reason=?, completed_at=?, "
+                "episode_input=NULL, world_root=NULL, base_sha=NULL WHERE turn_id=?",
+                (reason, _now(), str(turn_id)),
+            )
+            self._discard_unproven_lineage_in(connection, row["conversation_id"])
+            return True
+
     def record_candidate(self, event_id: str, candidate_sha: str) -> None:
         """Record the captured world candidate of a turn whose output is retained."""
         if re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha) is None:

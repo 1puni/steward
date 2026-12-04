@@ -1048,6 +1048,34 @@ def test_uncertain_provider_crash_holds_without_replay_or_starving_other_rhythms
     assert len(state.claimed_turns()) == 1
 
 
+def test_crashed_claimed_rhythm_turn_is_ended_by_the_next_pass_and_continues_in_its_checkout(tmp_path):
+    def crash(request):
+        (request.cwd / "unfinished.md").write_text("written before the crash")
+        raise Crash()
+
+    config, state, checkpoint, service, cognition, procedures = _chain(
+        tmp_path, EditingCognition(crash), rhythms={"sleep": CHAIN["sleep"]})
+    with pytest.raises(Crash):
+        procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    state, checkpoint, service, _ = runtime(tmp_path, cognition)
+    state.interrupt_abandoned_turns()
+    procedures = Procedures(config, state, {}, world=checkpoint.world)
+    observe = lambda: procedures.world_rhythm_observations(now=NOW + DAY, writer_active=False)["sleep"]
+    assert observe()["progress"] == "recovery_held"
+    crashed = observe()["turn_id"]
+    for attempt, work in StewardDaemon._recover_turns(state, service):
+        assert attempt.owner == f"interrupt:{crashed}" and work() is None
+    assert observe()["progress"] == "held"
+    assert "/rhythm run sleep" in state.result_receipt(f"hold:rhythm:sleep:{crashed}")["result_text"]
+    assert list(StewardDaemon._recover_turns(state, service)) == []
+    cognition.before_return = lambda request: (request.cwd / "unfinished.md").read_text()
+    assert "continuation queued" in procedures.continue_world_rhythm("sleep", now=NOW + DAY)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.result_receipt("rhythm:sleep:20")
+    assert (checkpoint.world.root / "unfinished.md").read_text() == "written before the crash"
+    assert cognition.calls == 2
+
+
 def test_continuation_acceptance_crash_recovers_old_receipt_without_provider_replay(tmp_path, monkeypatch):
     def fail(request):
         raise RuntimeExecutionError("stopped after edits")
