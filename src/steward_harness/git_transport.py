@@ -85,6 +85,9 @@ class ControllerGitTransport:
         self._landed: tuple[str, dict[str, str | None]] | None = None
         #: Told when the checkout's default branch holds commits the remote lacks.
         self.on_unpublished: Callable[[str], None] | None = None
+        #: False for a conversation repository: its checkout moves only under
+        #: its conversation lease, by the acceptance that owns it.
+        self.moves_checkout = True
         self._open_store(create=create)
 
     @property
@@ -312,7 +315,7 @@ class ControllerGitTransport:
             if result.returncode:
                 raise GitTransportError(f"could not update agent origin/HEAD: {redact_command_output(result.stderr)}")
             head = run_agent_git(broker, "symbolic-ref", "-q", "HEAD", cwd=repo)
-            if head.stdout.strip() == f"refs/heads/{self.branch}":
+            if self.moves_checkout and head.stdout.strip() == f"refs/heads/{self.branch}":
                 run_agent_git(broker, "merge", "--ff-only", "--no-autostash", "--no-squash", "--quiet",
                               f"refs/remotes/origin/{self.branch}", cwd=repo)
                 # Behind fast-forwards quietly; ahead or diverged keeps local commits.
@@ -562,6 +565,8 @@ def controller_transport(
     so no two callers can disagree about it.
     """
     managed = config.repositories[repository]
+    if managed.remote_url is None:
+        raise ValueError(f"repository {repository!r} has no remote")
     return ControllerGitTransport(
         Path(config.provider.state_db).resolve(),
         repository,
@@ -570,20 +575,4 @@ def controller_transport(
         allow_local=config.execution.user is None,
         create=create,
         upstream=managed.upstream,
-    )
-
-
-def world_transport(config: StewardConfig) -> ControllerGitTransport | None:
-    """The world's remote transport, under the same rules as a repository's."""
-    from steward_harness.config.schema import WORLD_TRANSPORT
-
-    world = config.world
-    if world is None or world.remote_url is None:
-        return None
-    return ControllerGitTransport(
-        Path(config.provider.state_db).resolve(),
-        WORLD_TRANSPORT,
-        world.remote_url,
-        world.branch,
-        allow_local=config.execution.user is None,
     )

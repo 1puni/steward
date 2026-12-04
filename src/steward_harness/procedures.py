@@ -1,6 +1,6 @@
 """Configured procedures create ordinary accepted tasks over exact Git inputs.
 
-A rhythm over `input: world` is the one exception: it is an ordinary world turn
+A `mode: conversation` rhythm is the one exception: it is an ordinary world turn
 in its own conversation, accepted like an operator's, not a task.
 """
 from __future__ import annotations
@@ -181,10 +181,13 @@ def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,
 
 
 class Procedures:
-    def __init__(self, config, state, transports, *, world=None, alert=None):
+    def __init__(self, config, state, transports, *, world=None, alert=None, worlds=None):
         self.config, self.state, self.transports = config, state, transports
         self.alert = alert or (lambda key, text: state.attempts.report(key, text))
+        # The conversation repository's world, and any other repository a
+        # conversation rhythm is bound to, by name.
         self.world = world
+        self.worlds = dict(worlds or {})
         # Per quiet rhythm: the commits seen so far, and when the newest arrived.
         self._quiet = {}
         # Per procedure rhythm: the bucket whose fetch it has already made.
@@ -332,7 +335,7 @@ class Procedures:
         heads, fetched = {}, set()
         refreshed = {target.ref.split("/", 2)[1] for target in self.config.targets.values()}
         for name, rhythm in self.config.rhythms.items():
-            if rhythm.input == "world":
+            if rhythm.mode == "conversation":
                 continue  # A world turn, not a task: see `due_world_rhythms`.
             if self.state.rhythm_paused(name):
                 continue  # A pause stops admission only; an open run finishes.
@@ -451,7 +454,7 @@ class Procedures:
         if writer_active is None:
             writer_active = self._world_rhythm_lease().held()
         histories = {name: rhythm_attempts(self.state.rhythm_turns(ConversationId(f"rhythm:{name}")))
-                     for name, rhythm in self.config.rhythms.items() if rhythm.input == "world"}
+                     for name, rhythm in self.config.rhythms.items() if rhythm.mode == "conversation"}
         claims = {row["turn_id"]: row for row in self.state.claimed_turns()}
         # Retained output is accepted without new cognition, whether or not its
         # candidate was captured before acceptance last deferred.
@@ -609,7 +612,11 @@ class Procedures:
         while anything another turn wrote since its base still counts.
         """
         last = self.state.last_world_candidate(ConversationId(f"rhythm:{name}"))
-        return last is None or self.world.changed(last, paths, sources)
+        return last is None or self._world_of(name).changed(last, paths, sources)
+
+    def _world_of(self, name):
+        """The repository a conversation rhythm is bound to."""
+        return self.worlds.get(self.config.rhythms[name].input.split("/", 2)[1], self.world)
 
     def _watch(self, name, command, index):
         """Ask the rhythm's watch, once per interval, whether anything happened.
@@ -625,7 +632,8 @@ class Procedures:
         if cached is not None and cached[0] == index:
             return cached[1]
         try:
-            done = self.world.execution_broker.run([command], cwd=self.world.root, timeout=30)
+            world = self._world_of(name)
+            done = world.execution_broker.run([command], cwd=world.root, timeout=30)
             woke = done.stdout.strip() if done.returncode == 0 else (False if done.returncode == 1 else None)
             detail = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -687,7 +695,7 @@ class Procedures:
         # Most passes hold nothing: look before asking for the lease, which a
         # running world rhythm keeps for as long as it runs.
         if not any(attempts[-1].state == "interrupted" and never_reached_provider(attempts[-1])
-                   for name, rhythm in self.config.rhythms.items() if rhythm.input == "world"
+                   for name, rhythm in self.config.rhythms.items() if rhythm.mode == "conversation"
                    for attempts in rhythm_attempts(
                        self.state.rhythm_turns(ConversationId(f"rhythm:{name}"))).values()):
             return []

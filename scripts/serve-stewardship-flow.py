@@ -81,9 +81,9 @@ def render_prompt(stage: str) -> dict:
     elif stage in {"world-repair", "world-repair-configured"}:
         prompt = prompts.build_conflict_prompt(("<conflicted file>",), "<base ref>", "<world branch>", 1, 20)
         source = [prompts.build_conflict_prompt]
-        read_text = "Read the native git-reconciler skill and conflicted files. A configured world.reconcile procedure appends its instructions at runtime; none is configured for this rendering."
+        read_text = "Read the native git-reconciler skill and conflicted files. A configured repository reconcile procedure appends its instructions at runtime; none is configured for this rendering."
         if stage == "world-repair-configured":
-            prompt += "\n\n<configured world.reconcile procedure instructions>"
+            prompt += "\n\n<configured repository reconcile procedure instructions>"
             source.append("src/steward_harness/daemon.py · resolve: appends procedure instructions")
             source_files.add(ROOT / "src/steward_harness/daemon.py")
             read_text = "Read the native git-reconciler skill and conflicted files. The final placeholder represents the contents of the configured procedure.instructions file, appended to the prompt by the runtime. No instance configuration is loaded."

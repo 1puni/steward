@@ -110,7 +110,7 @@ controller configuration; there is no second persisted override.
 An interval rhythm already admits at most once per bucket, and only on new
 input; it still fires every bucket that holds new input, however small. An
 optional `guard` adds debounce and spacing on top of that admission check for
-a repository or organisation rhythm (an integer `schedule`, not `input: world`):
+a repository or organisation rhythm (an integer `schedule`, not `mode: conversation`):
 
 ```yaml
 rhythms:
@@ -162,7 +162,7 @@ as above. With `guard` set:
   no second scheduler and no approval step, and the admitted run itself is
   exactly the run an unguarded rhythm would admit.
 - A quiet schedule (`schedule: {quiet: ...}`) and a world rhythm
-  (`input: world`) already debounce their own way — a quiet period, or
+  (`mode: conversation`) already debounce their own way — a quiet period, or
   `paths`/`sources`/`watch` — and refuse a configured `guard`.
 
 For Light-style reflection, use `schedule: {quiet: 300}`: the rhythm waits until
@@ -353,7 +353,8 @@ longer than the conversational deadline. Without either, a procedure keeps
 
 ## World rhythms
 
-A rhythm over `input: world` consolidates the world itself, such as a nightly
+A rhythm with `mode: conversation` over the conversation repository's default
+branch consolidates the world itself, such as a nightly
 sleep over accumulated episodes. It is not a task. Each captured interval is one obligation, with ordinary
 world-turn attempts in the rhythm's own conversation, `rhythm:<name>`, taking the same
 lease, checkpoint and acceptance as an operator's message. Its text is the
@@ -380,13 +381,16 @@ rhythms:
   sleep:
     schedule: 86400
     procedure: sleep
-    input: world
+    mode: conversation
+    input: repositories/world/main
     owner: telegram:3
 ```
 
-A world rhythm needs a configured `world`, a `workspace-write` procedure and an
-integer interval or an `after` (below); configuration refuses anything else,
-including a `workdir`.
+A world rhythm needs its input to be the default branch of the configured
+[conversation repository](repository-bindings.md), a `workspace-write`
+procedure and an integer interval or an `after` (below); configuration refuses
+anything else, including a `workdir`. An existing `input: world` rhythm still
+loads as exactly this.
 The key `rhythm:<name>:<interval index>` identifies one logical obligation and
 its result receipt. Its first attempt uses that source key; an explicit
 continuation uses `<key>:continue:<previous turn id>`. Every attempt retains its
@@ -475,7 +479,8 @@ rhythms:
   staging:
     schedule: 3600
     procedure: staging
-    input: world
+    mode: conversation
+    input: repositories/world/main
     paths: [episodes/]
     sources: [tg_]
     owner: null
@@ -514,7 +519,8 @@ rhythms:
   inbox:
     schedule: 300
     procedure: inbox
-    input: world
+    mode: conversation
+    input: repositories/world/main
     watch: /etc/steward/watch/inbox-new-mail
     owner: telegram:5
 ```
@@ -559,9 +565,12 @@ A world rhythm can follow another instead of keeping a clock:
 
 ```yaml
 rhythms:
-  sleep: {schedule: 86400, offset: 3600, procedure: sleep, input: world, owner: telegram:3}
-  rem: {after: sleep, procedure: rem, input: world, owner: telegram:3}
-  dream-away: {after: rem, procedure: dream-away, input: world, owner: telegram:3}
+  sleep: {schedule: 86400, offset: 3600, procedure: sleep, mode: conversation,
+          input: repositories/world/main, owner: telegram:3}
+  rem: {after: sleep, procedure: rem, mode: conversation,
+        input: repositories/world/main, owner: telegram:3}
+  dream-away: {after: rem, procedure: dream-away, mode: conversation,
+               input: repositories/world/main, owner: telegram:3}
 ```
 
 `after` takes the place of `schedule`. The dependent shares its predecessor's
