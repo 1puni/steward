@@ -376,6 +376,26 @@ def test_a_held_interval_from_another_schedule_is_not_the_obligation(tmp_path):
     after = rescaled.world_rhythm_observations(now=NOW + DAY)["sleep"]
     assert after["event"] == "rhythm:sleep:1" and after["progress"] == "overdue"
     assert list(rescaled.due_world_rhythms(now=NOW + DAY)) == [("sleep", "rhythm:sleep:1")]
+    # The held interval is older work though its index, 20, is the larger:
+    # it is said to be over, and the run that replaces it does not meet or
+    # commit what it left in the rhythm's checkout.
+    assert after["superseding"] == ["rhythm:sleep:20"]
+    workspace = checkpoint.workspace(ConversationId("rhythm:sleep").workspace)
+    (workspace / "left-by-the-dead-run.md").write_text("partial\n")
+    seen = []
+    state, checkpoint, service, success = runtime(tmp_path, EditingCognition(
+        before_return=lambda request: seen.append(sorted(path.name for path in request.cwd.iterdir()))))
+    alerts = []
+    rescaled = Procedures(reconfigured, state, {}, world=checkpoint.world,
+                          alert=lambda key, text: alerts.append(key))
+    rescaled.run_world_rhythm(service, "sleep", "rhythm:sleep:1")
+    assert state.result_receipt("rhythm:sleep:1") and alerts == ["superseded:sleep"]
+    assert seen == [[name for name in seen[0] if name != "left-by-the-dead-run.md"]]
+    tracked = subprocess.run(["git", "-C", str(checkpoint.world.root), "ls-files"],
+                             capture_output=True, text=True, check=True).stdout
+    assert "left-by-the-dead-run.md" not in tracked
+    assert state.rhythm_turns(ConversationId("rhythm:sleep"))[0].status_reason.startswith(
+        "superseded by rhythm:sleep:1: provider failed")
 
 
 def _replying(output, *, write=None, notify=None):

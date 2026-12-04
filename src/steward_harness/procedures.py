@@ -122,13 +122,16 @@ def world_rhythm_interval(rhythms, name, now, runs, predecessors, receipt, queue
 
 
 def stale_intervals(runs, name, index, receipt, queued=frozenset()):
-    """Unfinished intervals older than `index` that nothing has yet said are over.
+    """Unfinished intervals other than `index` that nothing has yet said are over.
 
-    Only those newer than the rhythm's latest accepted run: what came before
-    it was settled by that run long ago and is nobody's news now.
+    Ordered by when they were attempted, never by their index: an index means
+    what the schedule configured now says, so after a schedule change an old
+    interval can carry a larger index than the current one and still be the
+    older work. Only those attempted since the rhythm's latest accepted run
+    count: what came before it was settled by that run and is nobody's news.
     """
-    accepted = max((i for i, attempts in runs.items() if attempts[-1].state == "completed"
-                    and receipt(f"rhythm:{name}:{i}")), default=-1)
+    accepted = max((attempts[-1].started_at for i, attempts in runs.items()
+                    if attempts[-1].state == "completed" and receipt(f"rhythm:{name}:{i}")), default="")
 
     def over(attempts):
         last = attempts[-1]
@@ -136,7 +139,8 @@ def stale_intervals(runs, name, index, receipt, queued=frozenset()):
             return str(last.turn_id) in queued
         return (last.state == "interrupted"
                 and not (last.status_reason or "").startswith(SUPERSEDED_PREFIX))
-    return sorted(i for i, attempts in runs.items() if accepted < i < index and over(attempts))
+    return [i for _, i in sorted((attempts[0].started_at, i) for i, attempts in runs.items()
+                                 if i != index and over(attempts) and attempts[0].started_at > accepted)]
 
 
 def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,
