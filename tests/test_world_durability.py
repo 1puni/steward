@@ -232,6 +232,11 @@ def test_unretained_output_ends_interrupted_and_said_keeping_its_work(tmp_path, 
     if restart:
         state, checkpoint, service, _ = runtime(tmp_path, cognition)
         assert state.interrupt_abandoned_turns() == 0
+    # One uncertain owner does not stop the controller serving another.
+    other = service.run_turn(transport="telegram", transport_key="other",
+        source_event_key="other", operator_id="operator", text="Independent request.")
+    assert _task_id(other) is not None
+    assert cognition.calls == 2
     owner = service.conversation_for("telegram", "topic").conversation_id
     assert _recover(state, service) == {f"interrupt:{first}": None}
     ended = state.get_turn(TurnId(first))
@@ -244,8 +249,30 @@ def test_unretained_output_ends_interrupted_and_said_keeping_its_work(tmp_path, 
     cognition.before_return = lambda request: (request.cwd / "unfinished.md").read_text()
     second = run(service, "second")
     assert second.turn_id != ended.turn_id
-    assert cognition.calls == 2
+    assert cognition.calls == 3
     assert (checkpoint.world.root / "unfinished.md").read_text() == "kept\n"
+
+
+def test_a_turn_that_ended_itself_after_the_pass_read_it_is_neither_ended_nor_reported(tmp_path, monkeypatch):
+    from steward_harness.daemon import StewardDaemon
+
+    state, checkpoint, service, cognition = runtime(tmp_path)
+    monkeypatch.setattr(StateDatabase, "retain_output",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        run(service, "first")
+    with state.connect() as connection:
+        first, = (row[0] for row in connection.execute("SELECT turn_id FROM turns"))
+    owner = service.conversation_for("telegram", "topic").conversation_id
+    (attempt, work), = StewardDaemon._recover_turns(state, service)
+    assert attempt.owner == f"interrupt:{first}"
+    # Between the pass reading the row and its work running, the turn ends as
+    # a returned provider failure ends it: claim released, then interrupted.
+    state.release_claim(TurnId(first))
+    state.interrupt_turn(TurnId(first), "provider failed")
+    assert work() is None
+    assert state.get_turn(TurnId(first)).status_reason == "provider failed"
+    assert state.result_receipt(f"hold:{owner}:{first}") == {}
 
 
 def test_recovery_leaves_a_turn_to_the_execution_that_still_owns_it(tmp_path, monkeypatch):
@@ -260,8 +287,13 @@ def test_recovery_leaves_a_turn_to_the_execution_that_still_owns_it(tmp_path, mo
         return apply(event_id, finalize)
 
     def claimed(request):
-        assert [row["output"] for row in state.claimed_turns()] == [None]
+        claim, = state.claimed_turns()
+        assert claim["output"] is None
         seen["claimed"] = _recover(state, service)
+        # Asked directly, the service still refuses to end what it executes.
+        assert service.unowned_claim(claim["turn_id"]) is None
+        assert service.end_unowned_turn(claim["turn_id"]) is False
+        assert state.get_turn(TurnId(claim["turn_id"])).state == "running"
 
     cognition.before_return = claimed
     monkeypatch.setattr(checkpoint, "apply", applying)

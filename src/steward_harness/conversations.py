@@ -417,6 +417,17 @@ class ConversationService:
         """Whether this process is still running or recording this turn."""
         return event_id in self._executing
 
+    def unowned_claim(self, event_id: str) -> sqlite3.Row | None:
+        """This turn's row while it is running, claimed, without output and executed by no one.
+
+        Asked in that order: a claimed row that is not executing can never
+        start executing, so a row read after the question still answers it.
+        """
+        if self.executing(event_id):
+            return None
+        row = self._claimed(event_id)
+        return row if row is not None and row["state"] == "running" and row["output"] is None else None
+
     def end_unowned_turn(self, event_id: str) -> bool:
         """Interrupt a claimed turn that nothing executes and that retained no reply.
 
@@ -426,7 +437,7 @@ class ConversationService:
         for the next source, which reads it before acting. A turn that is not
         executing can never start executing again, so the check cannot race.
         """
-        if self.executing(event_id):
+        if self.unowned_claim(event_id) is None:
             return False
         return self._state.end_unowned_claim(
             TurnId(event_id),

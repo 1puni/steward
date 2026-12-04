@@ -90,6 +90,9 @@ nothing said so: one daily rhythm admitted nothing for three days.
 
 Recovery acts only on turns this process is not executing. A turn that is
 still applying its own candidate finishes by itself.
+The controller knows only its own executions. Where providers do not run as
+a dedicated execution user whose processes end with the controller, an
+orphaned provider could still be writing in a checkout this pass has released.
 
 The checkout keeps its files for the owner's next source. Other owners can continue. A
 returned provider failure releases the claim and leaves ordinary partial work

@@ -1253,7 +1253,13 @@ class StewardDaemon:
                 # the recovery worker itself.
                 if state.attempts.last(f"apply:{event_id}") is None:
                     raise
-        def end(row):
+        def end(event_id):
+            # The pass read its rows before asking who executes them, and a
+            # turn can end by itself in between. Only the row as it stands
+            # now says whether there is anything to end or to report.
+            row = conversations.unowned_claim(event_id)
+            if row is None:
+                return
             # Said before it is done: a report that cannot be written leaves
             # the turn for the next pass, so its ending is never unsaid.
             owner = ConversationId(row["conversation_id"])
@@ -1282,7 +1288,8 @@ class StewardDaemon:
                 yield (Attempt(f"capture:{row['turn_id']}"),
                        attempted(lambda owner=owner: conversations.recover_completion(owner)))
             elif row["state"] == "running":
-                yield Attempt(f"interrupt:{row['turn_id']}"), attempted(lambda row=row: end(row))
+                yield (Attempt(f"interrupt:{row['turn_id']}"),
+                       attempted(lambda key=row["turn_id"]: end(key)))
 
     def _desk(self, conversations: ConversationService) -> Source | None:
         """The filesystem desk: clients queue messages in its inbox and read replies from its log."""

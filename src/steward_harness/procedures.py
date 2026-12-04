@@ -663,8 +663,8 @@ class Procedures:
                 if observed["progress"] in {"continuation_queued", "receipt_pending", "acceptance_pending"}:
                     return f"{key}: {observed['progress']}; awaiting the rhythm worker."
                 if observed["progress"] == "recovery_held":
-                    return (f"{key}: recovery held; inspect retained native evidence. "
-                            "No provider completion is available to resume safely.")
+                    return (f"{key}: recovery held; its turn retained no provider completion. "
+                            "The next controller pass ends it as interrupted; ask again then.")
                 if observed["progress"] != "held":
                     return f"{key}: {observed['progress']}; no interrupted obligation to continue."
                 self._queue_continuation(name, key)
