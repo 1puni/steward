@@ -79,20 +79,17 @@ Recovery captures and accepts the original turn before admitting another
 source; it does not call the working model again. A cleared or switched native
 session cannot be restored by delayed completion from its previous generation.
 
-A claimed row with no output keeps that owner fenced: startup does not
-interrupt it, because its checkout may hold finished work whose reply was never
-retained. Inspect its original native records and checkout before resolving
-it; neither a fresh message nor a restart authorizes guessing a reply or
-accepting those files under a different source. Once inspected, an operator
-releases it with the controller stopped, by the same two updates a provider
-failure makes:
+A claimed row with no output fences its owner only while its execution lives.
+Startup does not interrupt it with the unclaimed turns, because its checkout
+may hold finished work whose reply was never retained. Once nothing executes
+it (the controller stopped, or the reply could not be kept), no later pass can
+complete it, so the recovery pass ends it: one update interrupts the row and
+releases its claim, and the operator is told once which turn it was. Until
+2026-12 such a row stayed `running` for an operator to release by hand, and
+nothing said so: one daily rhythm admitted nothing for three days.
 
-```sql
-UPDATE turns SET episode_input=NULL, world_root=NULL, base_sha=NULL
-  WHERE turn_id=? AND output IS NULL;
-UPDATE turns SET state='interrupted', status_reason='released by operator',
-  completed_at=datetime('now') WHERE turn_id=?;
-```
+Recovery acts only on turns this process is not executing. A turn that is
+still applying its own candidate finishes by itself.
 
 The checkout keeps its files for the owner's next source. Other owners can continue. A
 returned provider failure releases the claim and leaves ordinary partial work
@@ -137,7 +134,8 @@ Startup classifies prepared updates before abandoning unfinished conversations
 or starting new world writers. An already-applied revision is recognized from
 retained evidence and ancestry. Prepared work resumes acceptance, not cognition.
 Unprepared work requires its actual checkout and native records; old output
-alone cannot reconstruct missing edits. A turn that could not take its owner's
+alone cannot reconstruct missing edits, so such a turn is interrupted and its
+checkout left to its owner's next source. A turn that could not take its owner's
 checkout never reached a provider, so it is withdrawn: its replay starts it
 afresh from the same source.
 

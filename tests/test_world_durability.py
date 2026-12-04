@@ -16,7 +16,7 @@ from steward_harness.config.schema import UntrustedExecutionConfig
 from steward_harness.conversations import ConversationService
 from steward_harness.runtime.contracts import ResolvedModel, RuntimeExecutionError, RuntimeResult, RuntimeInputResult
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.state import ConversationBusy, StateDatabase, TaskId
+from steward_harness.state import ConversationBusy, StateDatabase, TaskId, TurnId
 from test_conversations import _task_reply
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Busy, Lease
@@ -207,32 +207,69 @@ def test_captured_completion_does_not_restore_a_cleared_native_session(tmp_path,
     assert cognition.calls == 1
 
 
-def test_unretained_output_keeps_owner_fenced_across_restart(tmp_path, monkeypatch):
+def _recover(state, service):
     from steward_harness.daemon import StewardDaemon
 
+    return {attempt.owner: work() for attempt, work in StewardDaemon._recover_turns(state, service)}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_unretained_output_ends_interrupted_and_said_keeping_its_work(tmp_path, monkeypatch, restart):
     state, checkpoint, service, cognition = runtime(tmp_path)
+    cognition.before_return = lambda request: (request.cwd / "unfinished.md").write_text("kept\n")
     retain = StateDatabase.retain_output
     def fail_output(*args, **kwargs):
         raise OSError("disk full retaining completed output")
     monkeypatch.setattr(StateDatabase, "retain_output", fail_output)
     with pytest.raises(OSError, match="disk full"):
         run(service, "first")
+    with state.connect() as connection:
+        first, = (row[0] for row in connection.execute("SELECT turn_id FROM turns"))
+    # Until a pass looks, the claim fences its owner and nothing else.
     with pytest.raises(ConversationBusy, match="inspect its native records"):
         run(service, "second")
-    reopened, restored, replay, _ = runtime(tmp_path, cognition)
-    # One uncertain owner must not stop the controller serving others.
-    for attempt, work in StewardDaemon._recover_turns(reopened, replay):
-        assert work() is None
-    reopened.interrupt_abandoned_turns()
-    with pytest.raises(ConversationBusy, match="inspect its native records"):
-        run(replay, "second")
-    assert cognition.calls == 1
-    assert len(reopened.tasks.all()) == 1
     monkeypatch.setattr(StateDatabase, "retain_output", retain)
-    other = replay.run_turn(transport="telegram", transport_key="other",
-        source_event_key="other", operator_id="operator", text="Independent request.")
-    assert _task_id(other) is not None
+    if restart:
+        state, checkpoint, service, _ = runtime(tmp_path, cognition)
+        assert state.interrupt_abandoned_turns() == 0
+    owner = service.conversation_for("telegram", "topic").conversation_id
+    assert _recover(state, service) == {f"interrupt:{first}": None}
+    ended = state.get_turn(TurnId(first))
+    assert ended.state == "interrupted" and "no reply was retained" in ended.status_reason
+    assert state.claimed_turns() == [] and state.active_turn(owner) is None
+    report = state.result_receipt(f"hold:{owner}:{first}")["result_text"]
+    assert first in report and "interrupted" in report
+    # Its files are still the owner's, and the next source works among them.
+    assert _recover(state, service) == {}
+    cognition.before_return = lambda request: (request.cwd / "unfinished.md").read_text()
+    second = run(service, "second")
+    assert second.turn_id != ended.turn_id
     assert cognition.calls == 2
+    assert (checkpoint.world.root / "unfinished.md").read_text() == "kept\n"
+
+
+def test_recovery_leaves_a_turn_to_the_execution_that_still_owns_it(tmp_path, monkeypatch):
+    state, checkpoint, service, cognition = runtime(tmp_path)
+    seen = {}
+    apply = checkpoint.apply
+
+    def applying(event_id, finalize):
+        # Prepared and not yet accepted: what a pass sees while the turn applies.
+        assert state.pending_turns()
+        seen["during"] = _recover(state, service)
+        return apply(event_id, finalize)
+
+    def claimed(request):
+        assert [row["output"] for row in state.claimed_turns()] == [None]
+        seen["claimed"] = _recover(state, service)
+
+    cognition.before_return = claimed
+    monkeypatch.setattr(checkpoint, "apply", applying)
+    run(service)
+    assert seen == {"claimed": {}, "during": {}}
+    assert state.get_turn(TurnId(next(iter(_events(state))))).state == "completed"
+    with state.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
 
 
 def test_empty_completion_still_accepts_world_and_replays(tmp_path, monkeypatch):
