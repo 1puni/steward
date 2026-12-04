@@ -57,6 +57,7 @@ from steward_harness.telegram.service import (
     TelegramReceiptsUnadopted,
     TelegramService,
 )
+from steward_harness.references import References
 from steward_harness.telegram.tasks import app_link, discussion_link, markdown_text, task_card
 from steward_harness.web.health import HealthServer, release_sha
 from steward_harness.web.tasks import TaskBoard, TaskWeb
@@ -683,6 +684,17 @@ class StewardDaemon:
                 raise ValueError("Telegram is not available")
             return self._telegram.admin(scope, request)
 
+        def task_link(task) -> str | None:
+            telegram = self.config.telegram
+            if telegram is None:
+                return None
+            return (app_link(telegram.task_app_url, task.task_id.short)
+                    or discussion_link(task.definition.owner, telegram.chat_id))
+
+        # One reader for every run: the stores are the controller's, so a run
+        # reaches titles and published destinations only by asking.
+        references = References(world=checkpoint.transport if checkpoint else None,
+                                repositories=transports, task_link=task_link)
         conversations = ConversationService(
             state,
             cognition,
@@ -690,6 +702,7 @@ class StewardDaemon:
             profile=self.config.provider.default_profile,
             workspace=checkpoint or Path(self.config.provider.workdir).resolve(),
             telegram_admin=telegram_admin,
+            references=references,
             timeout_seconds=self.config.provider.timeout_seconds,
 
             desk_provider=self.config.desk.provider if self.config.desk else None,
@@ -731,6 +744,7 @@ class StewardDaemon:
             timeout_seconds=self.config.provider.timeout_seconds,
             actor_name=self.config.identity.name,
             telegram_admin=telegram_admin,
+            references=references,
             driving_rhythms=frozenset(name for name, rhythm in self.config.rhythms.items() if rhythm.drive_tasks),
         )
         incidents = IncidentProbeLoop(

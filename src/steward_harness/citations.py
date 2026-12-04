@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import textwrap
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property
@@ -30,6 +31,16 @@ def readable_subject(text: str, fallback: str = "Recorded conversation") -> str:
     return fallback
 
 
+class NoWebDestination(ValueError):
+    """The repository has no web address a link could point at."""
+
+
+def markdown_label(text: str) -> str:
+    """One line of link text that cannot close its own link or start markup."""
+    label = html.escape(" ".join(text.split()), quote=False)
+    return re.sub(r"([\\`*_{\[\]}])", r"\\\1", label)
+
+
 @dataclass(frozen=True)
 class Citation:
     reference: str
@@ -46,20 +57,18 @@ class Citation:
         return f"{self.title} · {date:%Y-%m-%d %H:%M %z}"
 
     def markdown(self, label: str | None = None) -> str:
-        if label is None:
-            label = self.label
-        label = html.escape(" ".join(label.split()), quote=False)
-        label = re.sub(r"([\\`*_{\[\]}])", r"\\\1", label)
-        return f"[{label}]({self.url})"
+        return f"[{markdown_label(self.label if label is None else label)}]({self.url})"
 
 
 class GitCitations:
     """Resolve within one explicitly chosen repository and history boundary."""
 
     def __init__(self, repo: str | Path = ".", *, web_url: str | None = None,
-                 revision: str = "HEAD") -> None:
+                 revision: str = "HEAD", deadline: float | None = None) -> None:
         self.repo = Path(repo)
         self.revision = revision
+        # A `time.monotonic()` instant after which no further Git read starts.
+        self.deadline = deadline
         remote = web_url or self._git("remote", "get-url", "origin").strip()
         if remote.startswith("git@github.com:"):
             remote = "https://github.com/" + remote.removeprefix("git@github.com:")
@@ -71,14 +80,22 @@ class GitCitations:
                 or parsed.username or parsed.password or parsed.port
                 or parsed.query or parsed.fragment
                 or not re.fullmatch(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", parsed.path)):
-            raise ValueError("citations need a GitHub repository URL; pass --web-url https://github.com/owner/repo")
+            raise NoWebDestination("citations need a GitHub repository URL")
         self.web_url = remote
 
     def _git(self, *args: str) -> str:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env["GIT_NO_LAZY_FETCH"] = "1"
-        result = subprocess.run(hardened_git_argv("-C", str(self.repo), *args),
-                                capture_output=True, text=True, timeout=60, env=env)
+        timeout = 60.0 if self.deadline is None else min(60.0, self.deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError(f"cannot resolve Git evidence ({args[0]}): out of time")
+        try:
+            result = subprocess.run(hardened_git_argv("-C", str(self.repo), *args),
+                                    capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            if self.deadline is None:
+                raise
+            raise ValueError(f"cannot resolve Git evidence ({args[0]}): out of time") from None
         if result.returncode:
             raise ValueError(f"cannot resolve Git evidence ({args[0]}): {result.stderr.strip()}")
         return result.stdout
@@ -108,23 +125,32 @@ class GitCitations:
     def _revision(self) -> str:
         return self._git("rev-parse", "--verify", "--end-of-options", self.revision + "^{commit}").strip()
 
-    @cached_property
-    def _turns(self) -> dict[str, list[Citation]]:
-        turns: dict[str, list[Citation]] = {}
-        for item in self._log(self._revision):
-            if item.reference != item.commit:
-                turns.setdefault(item.reference, []).append(item)
-        return turns
+    def _turn(self, reference: str) -> list[Citation]:
+        """The commits whose turn is exactly this one, without reading the whole history.
+
+        Git narrows to the few commits whose message contains the id at all;
+        the trailer, or a legacy subject, then has to name it exactly, so a
+        body that merely mentions a turn is still not its provenance.
+        """
+        mentioned = self._log("--fixed-strings", f"--grep={reference}", self._revision)
+        return [item for item in mentioned if item.reference == reference]
 
     def resolve(self, reference: str) -> Citation:
         if re.fullmatch(r"[0-9a-f]{7,40}", reference):
+            # By object identity, so a branch that happens to carry this name
+            # cannot answer for it; and among commits only, so a blob or tree
+            # sharing the prefix does not make a commit's prefix ambiguous.
             objects = self._git("rev-parse", "--disambiguate=" + reference).splitlines()
-            if len(objects) != 1:
-                raise ValueError(f"missing or ambiguous commit hash: {reference}")
-            commit = objects[0]
-            if self._git("cat-file", "-t", commit).strip() != "commit":
+            if not objects:
+                raise ValueError(f"missing commit hash: {reference}")
+            if len(objects) > 64:
+                raise ValueError(f"ambiguous commit hash: {reference}")
+            commits = [name for name in objects if self._git("cat-file", "-t", name).strip() == "commit"]
+            if not commits:
                 raise ValueError(f"not a commit: {reference}")
-            return replace(self._log(commit, limit=1)[0], reference=reference)
+            if len(commits) > 1:
+                raise ValueError(f"ambiguous commit hash: {reference}")
+            return replace(self._log(commits[0], limit=1)[0], reference=reference)
         if reference.startswith("task-"):
             validate_turn_id(reference)
             commit = self._git("rev-parse", "--verify", "--end-of-options",
@@ -138,7 +164,7 @@ class GitCitations:
             return replace(self._log(commit, limit=1)[0], reference=reference,
                            title=header["title"].strip(), url=f"{self.web_url}/blob/{commit}/task.md")
         validate_turn_id(reference)
-        matches = self._turns.get(reference, [])
+        matches = self._turn(reference)
         if not matches:
             raise ValueError(f"no Steward-Turn trailer for {reference} in this history")
         if len(matches) != 1:

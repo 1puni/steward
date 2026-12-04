@@ -184,7 +184,7 @@ class DeepSeekRuntime:
             if request.task_call_socket:
                 patch.append({'insert': [{'id': 'steward-tasks', 'name': '@deepseek-ai/dsh-mcp-client',
                     'config': {'serverName': 'steward_tasks', 'transport': 'stdio',
-                        **server_config(request.task_call_socket),
+                        **server_config(request.task_call_socket, request.task_call_operations),
                         'failOnStartupError': True, 'reconnect': {'enabled': False}}}]})
             prepared = self._controller.broker.run(
                 [self._controller.broker.python_executable, '-I', '-c', _PREPARE_PATCH],

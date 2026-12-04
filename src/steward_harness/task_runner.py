@@ -158,8 +158,10 @@ class TaskRunner:
         actor_email: str = "steward@localhost",
         telegram_admin=None,
         driving_rhythms: frozenset[str] = frozenset(),
+        references=None,
     ) -> None:
         self.telegram_admin = telegram_admin
+        self.references = references
         self.driving_rhythms = driving_rhythms
         # Task -> monotonic time before which a `continue` that moved nothing is
         # not dispatched again; in memory, since a restart owes one look anyway.
@@ -536,6 +538,10 @@ class TaskRunner:
             procedure_prompt = f"{procedure_prompt}\n\n{notify_directive(task.owner)}".strip()
             if drives:
                 procedure_prompt += f"\n\n{RHYTHM_SUBMIT}"
+        calls = TaskExecutionCalls(self.state, task.task_id, self.repositories,
+                                   telegram_admin=None if procedure else self.telegram_admin,
+                                   drive_tasks=drives, references=self.references)
+        calls.baseline = task.revision
         request = CognitionRequest(
             execution_id=execution_id,
             native_owner=str(task.session_id),
@@ -553,7 +559,8 @@ class TaskRunner:
                 operator_context=operator_context,
                 read_only=bool(procedure and procedure.access == "read-only"),
                 understanding=None if procedure else task.revision,
-                reported=not procedure,
+                operations=calls.operations,
+                recorded=bool(procedure and procedure.event.startswith("rhythm:")),
             ),
             cwd=execution_cwd,
             # Task cognition may work for days. A procedure run is a
@@ -586,10 +593,6 @@ class TaskRunner:
             return request
 
         task_calls = None
-        calls = TaskExecutionCalls(self.state, task.task_id, self.repositories,
-                                   telegram_admin=None if procedure else self.telegram_admin,
-                                   drive_tasks=drives)
-        calls.baseline = task.revision
         with self._input_lock:
             self._executions.add(execution_id)
         try:

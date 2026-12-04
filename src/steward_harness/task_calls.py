@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from threading import Thread
 
+from steward_harness.references import References
 from steward_harness.state import ConversationId, TaskAction, TaskId, TaskSpec, TaskOriginKind, TaskStatus
 from steward_harness.task_store import OfferRejected
 
@@ -105,11 +107,10 @@ class TaskCalls:
     """Authority is captured by the controller, never supplied by the caller."""
 
     def __init__(self, state, turn_id, *, cancel=lambda _execution: False, notify_owner=None,
-                 telegram_admin=None, drive_tasks=False, reply_delivered=False):
+                 telegram_admin=None, drive_tasks=False, reply_delivered=False, references=None):
         self.state = state
-        # One voice per run: a run whose final reply is delivered has no second
-        # channel to its owner. Only a run whose reply is recorded may notify.
-        self.notifies = not reply_delivered
+        # Offered only when something can resolve for this run.
+        self.references = references if references is not None and references.resolves else None
         self.telegram_admin = telegram_admin
         self.cancel = cancel
         self.turn_id = str(turn_id)
@@ -120,6 +121,11 @@ class TaskCalls:
             raise ValueError("task calls require a running conversation")
         self.owner = ConversationId(row["conversation_id"])
         self.notify_owner = notify_owner if self.owner.kind == "rhythm" else str(self.owner)
+        # One voice per run: a run whose final reply is delivered has no second
+        # channel to its owner. Only a run whose reply is recorded may notify,
+        # and only an owner it has: a rhythm configured with none is not
+        # offered a call that could only be refused.
+        self.notifies = not reply_delivered and bool(self.notify_owner)
         self.drive_tasks = drive_tasks and self.owner.kind == "rhythm" and bool(self.notify_owner)
         self.task_owner = ConversationId(self.notify_owner) if self.owner.kind == "rhythm" and self.notify_owner else self.owner
         self.operator_id = row["operator_id"]
@@ -155,6 +161,7 @@ class TaskCalls:
         inspect = not rhythm or bool(self.notify_owner)
         offered = {"telegram": self.owner.kind == "telegram" and self.telegram_admin is not None,
                    "notify": self.notifies, "submit": steer, "list": inspect, "show": inspect,
+                   "cite": self.references is not None,
                    "answer": steer, "retry": steer, "note": steer, "cancel": not rhythm}
         return tuple(operation for operation, offered in offered.items() if offered)
 
@@ -165,6 +172,14 @@ class TaskCalls:
                     reason=task.reason)
 
     def __call__(self, request):
+        result = self._accepted(request)
+        # A published-history lookup reads the controller's Git mirrors, which
+        # can be slow. It runs here, after the task-store lease is released:
+        # every other task-store user waits at most five seconds for that lease.
+        return result() if callable(result) else result
+
+    def _accepted(self, request):
+        """The operation's result, or a read to make once the lease is released."""
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
         operation = request.get("operation")
@@ -173,16 +188,21 @@ class TaskCalls:
             "notify": {"operation", "key", "text"},
             "submit": {"operation", "key", "repository", "title", "brief"},
             "list": {"operation"}, "show": {"operation", "task_id"},
+            "cite": {"operation", "reference"},
             **{kind: {"operation", "key", "task_id", "text"}
                for kind in ("answer", "retry", "note", "cancel")},
         }
         if not self.notifies:
             fields.pop("notify")
-        if not isinstance(operation, str) or operation not in fields or set(request) - {"source_id"} != fields[operation]:
+        if self.references is None:
+            fields.pop("cite")
+        # A commit may name the configured repository that owns it.
+        optional = {"source_id", "repository"} if operation == "cite" else {"source_id"}
+        if not isinstance(operation, str) or operation not in fields or set(request) - optional != fields[operation]:
             raise ValueError("unknown operation or incorrect fields")
         if not all(isinstance(value, str) for value in request.values()):
             raise ValueError("fields must be strings")
-        if self.owner.kind == "rhythm" and operation not in {"notify", "list", "show"}:
+        if self.owner.kind == "rhythm" and operation not in {"notify", "list", "show", "cite"}:
             if not self.drive_tasks or operation not in {"submit", "answer", "retry", "note"}:
                 raise ValueError("rhythms may only notify or inspect their owner's tasks unless drive_tasks enables submit/answer/retry/note")
         if self.owner.kind == "rhythm" and operation in {"list", "show"} and not self.notify_owner:
@@ -190,7 +210,7 @@ class TaskCalls:
         tasks = self.state.tasks
         # Observations validate against a SQLite snapshot; slow Git reads must
         # not reserve the writer needed by unrelated provider session binds.
-        with self.state.connect(write=operation not in {"list", "show"}) as connection, tasks.lease:
+        with self.state.connect(write=operation not in {"list", "show", "cite"}) as connection, tasks.lease:
             context_id = request.get("source_id", self.turn_id)
             context = connection.execute("SELECT * FROM turns WHERE turn_id=? AND conversation_id=?",
                                          (context_id, str(self.owner))).fetchone()
@@ -224,8 +244,23 @@ class TaskCalls:
                 return queue_notification(self.state, owner=self.notify_owner,
                                           source=context_id, key=request["key"], text=request["text"],
                                           require_current=require_current_source)
-            if operation in {"list", "show"}:
+            if operation in {"list", "show", "cite"}:
                 require_current_source()
+            if operation == "cite":
+                reference = request["reference"]
+                if References.names_evidence(reference):
+                    # Authorized above; the read itself needs no task-store state.
+                    return functools.partial(self.references.evidence, reference, request.get("repository"))
+                if "repository" in request:
+                    raise ValueError("repository names where a commit is; a task needs none")
+                if self.owner.kind == "rhythm" and not self.notify_owner:
+                    raise ValueError("this rhythm has no task inspection owner")
+                try:
+                    task_id = tasks.resolve(reference)
+                except (LookupError, ValueError):
+                    # Unknown, malformed and another owner's are one refusal.
+                    raise ValueError("this conversation does not own that task") from None
+                return self.references.task(self._owned(str(task_id), operator_id))
             if operation == "list":
                 # One snapshot: reading each task alone listed every ref and
                 # probed every task lock once per task, a minute for 700 tasks
@@ -449,7 +484,8 @@ class TaskCallServer:
 class TaskExecutionCalls:
     """Task-scoped calls; the native invocation supplies no owner or authority."""
 
-    def __init__(self, state, task_id, repositories, *, telegram_admin=None, drive_tasks=False):
+    def __init__(self, state, task_id, repositories, *, telegram_admin=None, drive_tasks=False,
+                 references=None):
         from steward_harness.task_query import OwnershipCalls
         self.state = state
         self.task_id = task_id
@@ -459,11 +495,20 @@ class TaskExecutionCalls:
         self.understanding = not task.procedure
         self.baseline = task.revision
         # A task's result is its report. Only a rhythm's task, whose finished
-        # result is recorded rather than sent, speaks to its owner by notify.
-        self.notifies = bool(task.procedure and task.procedure.event.startswith("rhythm:"))
+        # result is recorded rather than sent, speaks to its owner by notify,
+        # when its rhythm has one.
+        recorded = bool(task.procedure and task.procedure.event.startswith("rhythm:"))
+        self.notifies = recorded and bool(self.owner)
         # The controller's config decides; the rhythm, not this run, owns the keys.
-        self.rhythm = task.procedure.event.split(":")[1] if self.notifies else None
+        self.rhythm = task.procedure.event.split(":")[1] if recorded else None
         self.drive_tasks = bool(drive_tasks and self.rhythm and self.owner)
+        # A person reads an ordinary task's findings, and what a rhythm's run
+        # notifies its owner or publishes from its worktree. A review's
+        # findings are read by its gate, and a read-only rhythm run with no
+        # owner writes nothing anyone reads.
+        read = not task.procedure or (recorded and (bool(self.owner) or not task.read_only))
+        self.references = references if read and references is not None and references.resolves else None
+        self.repository = task.repository
         self.repositories = set(repositories)
         # Only a repository review has a verdict for anything to read.
         self.judges = task.read_only and task.procedure.workdir is None
@@ -475,6 +520,7 @@ class TaskExecutionCalls:
         """Exactly the operations `__call__` accepts for this execution."""
         offered = {"query": True, "close": True, "understanding": self.understanding,
                    "notify": self.notifies, "submit": self.drive_tasks, "verdict": self.judges,
+                   "cite": self.references is not None,
                    "telegram": self.telegram_admin is not None and bool(self.owner)
                    and ConversationId(self.owner).kind == "telegram"}
         return tuple(operation for operation, offered in offered.items() if offered)
@@ -615,7 +661,42 @@ class TaskExecutionCalls:
         return dict(operation="submit", key=request["key"], task_id=str(task_id),
                     revision=tasks.read(task_id)[0], accepted=True, replayed=not admission.created)
 
+    def _cite(self, request):
+        """Tasks and published commits of this execution's configured repositories.
+
+        A task resolves whatever its owner or status, finished and cancelled
+        ones included. That is wider than `query`, which lists unfinished tasks
+        only; the repository boundary is the same. A turn belongs to the
+        world, which a task execution does not otherwise read, so it is refused.
+        """
+        if (self.references is None or not {"operation", "reference"} <= set(request)
+                or set(request) - {"operation", "reference", "repository"}
+                or not all(isinstance(value, str) for value in request.values())):
+            raise ValueError("cite requires reference, and may name a commit's repository")
+        reference = request["reference"]
+        if References.names_turn(reference):
+            raise ValueError("a task execution cites tasks and commits of its configured "
+                             "repositories, not world turns; keep the exact turn id")
+        if References.names_evidence(reference):
+            repository = request.get("repository", self.repository)
+            if repository not in self.repositories:
+                raise ValueError("Repository is outside configured read authority.")
+            return self.references.evidence(reference, repository)
+        if "repository" in request:
+            raise ValueError("repository names where a commit is; a task needs none")
+        try:
+            task = self.state.tasks.get(self.state.tasks.resolve(reference))
+            visible = task.repository in self.repositories
+        except (LookupError, PermissionError, ValueError):
+            visible = False
+        if not visible:
+            # Unknown, malformed, unreadable and out of scope are one refusal.
+            raise ValueError("no task in this execution's configured repositories has that id")
+        return self.references.task(task)
+
     def __call__(self, request):
+        if isinstance(request, dict) and request.get("operation") == "cite":
+            return self._cite(request)
         if isinstance(request, dict) and request.get("operation") == "submit":
             return self._submit(request)
         if isinstance(request, dict) and request.get("operation") == "understanding":
@@ -647,7 +728,8 @@ class TaskExecutionCalls:
         if not isinstance(request, dict) or request.get("operation") != "notify":
             return self.query(request)
         if not self.notifies:
-            raise ValueError("this task's result is its report to its owner; it cannot notify")
+            raise ValueError("this rhythm's run has no notification owner" if self.rhythm else
+                             "this task's result is its report to its owner; it cannot notify")
         if set(request) != {"operation", "key", "text"}:
             raise ValueError("notify requires operation, key, text")
         with self.state.connect(write=True), self.state.tasks.lease:

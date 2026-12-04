@@ -70,6 +70,7 @@ class ConversationService:
         telegram_actions: tuple[str, ...] = (),
         delivery_roots: tuple[str, ...] = (),
         telegram_admin=None,
+        references=None,
     ) -> None:
         if not provider_order or len(set(provider_order)) != len(provider_order):
             raise ValueError("conversation provider order must be nonempty and unique")
@@ -94,6 +95,7 @@ class ConversationService:
         self._timeout_seconds = timeout_seconds
 
         self._telegram_admin = telegram_admin
+        self._references = references
         self._telegram_actions = telegram_actions
         self._delivery_roots = delivery_roots
 
@@ -201,7 +203,7 @@ class ConversationService:
                 f"turn {turn.turn_id} has no durable acceptance receipt; "
                 "inspect its recorded history before retrying"
             )
-        def build_prompt() -> str:
+        def build_prompt(operations: tuple[str, ...]) -> str:
             """Prepare discovery inside the guarded turn, so failures release it."""
             checkpoint = self._workspace if isinstance(self._workspace, WorldTurnCheckpoint) else None
             # A worldless turn reads the checkout it runs in, read-only.
@@ -218,6 +220,7 @@ class ConversationService:
                 delivery_roots=self._delivery_roots,
                 world_checkout=checkpoint is not None,
                 notify_owner=notify_owner,
+                operations=operations,
             )
 
         return self._execute_turn(
@@ -238,7 +241,7 @@ class ConversationService:
         conversation: Conversation,
         turn: Turn,
         *,
-        build_prompt: Callable[[], str],
+        build_prompt: Callable[[tuple[str, ...]], str],
         episode_input: str,
         images: tuple[Path, ...],
         allow_empty_output: bool = True,
@@ -300,7 +303,17 @@ class ConversationService:
         task_calls = None
         def prepare_request() -> CognitionRequest:
             nonlocal worktree, withdrawn, task_calls
-            prompt = build_prompt()
+            # The prompt describes the operations this run is offered, so
+            # what it may call is decided first.
+            # A conversation's reply is read. A rhythm's is recorded only: a
+            # person reads what it notifies its owner or writes into the world.
+            read = (conversation.conversation_id.kind != "rhythm" or bool(notify_owner)
+                    or checkpoint is not None)
+            calls = TaskCalls(self._state, turn.turn_id, cancel=self.cancel,
+                              notify_owner=notify_owner, telegram_admin=self._telegram_admin,
+                              drive_tasks=drive_tasks, references=self._references if read else None,
+                              reply_delivered=conversation.conversation_id.kind != "rhythm")
+            prompt = build_prompt(calls.operations)
             if checkpoint is not None:
                 try:
                     worktree = checkpoint.checkout(workspace_id=conversation.conversation_id.workspace)
@@ -318,19 +331,17 @@ class ConversationService:
                 world_root=str(checkpoint.world.root) if checkpoint else None,
                 base_sha=worktree.base_sha if worktree else None,
             )
-            task_calls = TaskCallServer(TaskCalls(self._state, turn.turn_id, cancel=self.cancel,
-                                                 notify_owner=notify_owner, telegram_admin=self._telegram_admin,
-                                                 drive_tasks=drive_tasks,
-                                                 reply_delivered=conversation.conversation_id.kind != "rhythm"))
-            if conversation.conversation_id.kind != "rhythm" or drive_tasks:
+            # A run offered nothing gets no tool, not one it can call nothing on.
+            task_calls = TaskCallServer(calls) if calls.operations else None
+            # A rhythm drives tasks only for an owner it has (`calls.drive_tasks`).
+            if conversation.conversation_id.kind != "rhythm" or calls.drive_tasks:
                 prompt += "\n\n" + task_calls.prompt
-                if drive_tasks:
+                if calls.drive_tasks:
                     prompt += "\nThis rhythm may submit, answer, retry or note tasks for its configured owner. It cannot cancel tasks or resume cancelled work. Results are delivered to the owner."
             return CognitionRequest(
                 execution_id=event_id,
-                task_call_socket=task_calls.path,
-                task_call_operations=task_calls.operations,
-                on_process_started=task_calls.bind,
+                **(dict(task_call_socket=task_calls.path, task_call_operations=task_calls.operations,
+                        on_process_started=task_calls.bind) if task_calls else {}),
                 native_owner=str(conversation.conversation_id),
                 native_generation=lambda provider: lineage_generation + (provider != lineage_provider),
                 profile=cast(ProviderProfile, conversation.profile),

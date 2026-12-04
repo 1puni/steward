@@ -14,7 +14,7 @@ class Handler(urllib.request.HTTPHandler):
     def http_open(self, request):
         return self.do_open(Connection, request)
 url = 'http://localhost/task'
-OPERATIONS = ['submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel', 'query', 'notify', 'close', 'verdict', 'telegram', 'understanding']
+OPERATIONS = ['submit', 'list', 'show', 'cite', 'answer', 'retry', 'note', 'cancel', 'query', 'notify', 'close', 'verdict', 'telegram', 'understanding']
 # One sentence per operation, joined for the operations this run was offered:
 # a run reads nothing about an operation it cannot call. What an action sends,
 # and where, belongs to the prompt of the run that may send it.
@@ -24,6 +24,7 @@ DESCRIBED = {
     'submit': 'submit (key, repository, title, brief) admits a task in a configured repository.',
     'list': 'list returns the owner\'s tasks.',
     'show': 'show (task_id) returns one task with its brief and findings.',
+    'cite': 'cite (reference; repository only for a commit in another configured repository) returns how to write a task id, turn id or commit hash for a person: its title or subject as Markdown, linked where a published destination is known.',
     'answer': 'answer (key, task_id, text) resumes waiting work.',
     'retry': 'retry (key, task_id, text) resumes blocked or cancelled work.',
     'note': 'note (key, task_id, text) adds context to a task.',
@@ -55,7 +56,7 @@ for line in sys.stdin:
                     'Mutations require a stable, distinct key per intent; retry an identical request with the same key. Accepted receipts survive parent failure.']),
                 'inputSchema': {'type': 'object', 'required': ['operation'],
                     'properties': {'operation': {'type': 'string', 'enum': [op for op in OPERATIONS if op in offered]},
-                        **{k: {'type': 'string'} for k in ['action', 'source_id', 'key', 'repository', 'title', 'brief', 'task_id', 'text', 'subject', 'question', 'body', 'base']},
+                        **{k: {'type': 'string'} for k in ['action', 'source_id', 'key', 'repository', 'title', 'brief', 'task_id', 'text', 'subject', 'question', 'body', 'base', 'reference']},
                         'disposition': {'type': 'string', 'enum': ['continue', 'idle', 'ask']},
                         'verdict': {'type': 'string', 'enum': ['pass', 'fail']}},
                     'additionalProperties': False}}]}

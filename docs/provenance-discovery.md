@@ -27,21 +27,43 @@ decision that gets reused.
 
 ## Human-readable citations
 
-Shared conversation and task prompts make readable evidence links the default
-writing convention for replies, notifications and documents. This includes
-Telegram, desk, world rhythms, repository tasks and read-only procedures; no
-instance-specific opt-in is needed. Labels use the task title, subject or original
-date. Exact identifiers remain in commands, code, quoted evidence and provenance
-fields. Current task status can use an existing task-card link; a Git task citation
-instead names an immutable snapshot.
+A run whose text a person reads is told, in one short paragraph of its prompt,
+to use `cite` on its `steward_tasks` tool: a conversation turn, an ordinary
+task, and a rhythm run that notifies an owner or writes world documents. The
+paragraph is given only with the operation it names, and the operation is
+offered only to those runs, and only when the instance has a published world or
+a configured repository for a reference to resolve in. A review whose findings
+only a gate reads is offered neither, nor is a rhythm run that has no owner and
+writes nothing. The run calls `operation="cite"` with `reference` set to a task id (full or `#short`),
+a native turn id or a commit hash, and writes the returned `markdown` in place of
+the bare identifier. Exact identifiers remain in commands, code and quoted
+evidence. No instance-specific opt-in is needed.
 
-This writing convention is model-facing guidance, not a guarantee that every
-response contains a citation. The author resolves references in the owning
-repository and checks publication before linking. Unresolved or unpublished
-references stay explicit, including a current turn that has no accepted commit
-yet. If the utility is unavailable in an execution environment, ordinary
-`git log`, `git show` and the owning remote remain the discovery path. The harness
-does not fetch or alter evidence merely to format a response.
+The controller answers, because the titles and destinations are in stores it
+owns and an execution cannot read: the accepted task store and the mirror of
+each configured remote. The `steward` CLI is likewise not on an execution's
+PATH; it is installed for the controller's identity.
+
+- A task resolves to its title, linked to its task card, or to its discussion
+  topic where no task app is configured. Without either, the title is followed
+  by the exact id. A conversation or rhythm resolves only its owner's tasks. A
+  task execution resolves any task of its configured repositories, whatever
+  its owner or status: the repository boundary of its ownership query, but
+  including the finished and cancelled tasks that query leaves out. A task the
+  caller may not cite is refused in the same words as one that does not exist.
+- A turn resolves in the world's history, labeled with its subject and original
+  author date, for a conversation or a rhythm. A task execution is refused: it
+  does not otherwise read the world.
+- A commit resolves in the world, or in the configured repository named by
+  `repository`, for a conversation or a rhythm; a task execution resolves
+  commits of its configured repositories only, its own by default. The commit
+  must be contained in the remote tip the controller last observed: local Git
+  does not prove publication.
+
+A reference that is missing, ambiguous, unpublished or outside the run's
+authority is refused with the reason, and the run keeps the exact identifier.
+The harness never rewrites what a run wrote, and does not fetch or alter
+evidence to answer.
 
 Telegram also resolves bare native turn IDs (`turn_` followed by 32 lowercase
 hex digits) at its existing reference-rendering boundary. Replies and retained
@@ -66,10 +88,10 @@ Without a configured published GitHub world, automatic turn links are unavailabl
 The last observed tip can lag a newly published turn; that turn stays literal until
 a later message can resolve it. Existing retained messages are not retroactively
 reformatted. Bare commit hashes, non-native turn IDs, other repositories, desk
-output and document files remain the author's responsibility through the shared
-guidance and utility; Telegram does not guess their owning repository.
+output and document files remain the author's responsibility through the `cite`
+operation; Telegram does not guess their owning repository.
 
-`steward cite` turns a turn ID, task ID or commit hash into an ordinary Markdown
+For an operator at a shell, `steward cite` turns a turn ID, task ID or commit hash into an ordinary Markdown
 link. It reads the owning repository locally and never writes, fetches or calls a
 model. Choose the repository explicitly when crossing worlds:
 

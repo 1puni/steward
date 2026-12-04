@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from steward_harness.conversations import ConversationService
+from steward_harness.runtime.providers import BUILTIN_RUNTIMES
 from steward_harness.attempts import Attempt
 from steward_harness.state import ConversationId, StateDatabase, TaskId, TaskSpec
 from steward_harness.task_calls import TaskCalls
@@ -107,9 +108,15 @@ def test_ownership_and_receipt_after_lost_reply(tmp_path, monkeypatch):
     assert len(calls(dict(operation='list'))['tasks']) == 1
 
 
-@pytest.mark.parametrize('family,cancel_parent', [('codex', False), ('claude', False), ('glm', False), ('codex', True)])
+@pytest.mark.parametrize('family,cancel_parent', [
+    *((family, False) for family in sorted(BUILTIN_RUNTIMES)), ('codex', True)])
 def test_native_provider_launch_to_mcp_to_controller(tmp_path, family, cancel_parent):
-    """Real native adapters/pipes and MCP child; only provider reasoning is scripted."""
+    """Real native adapters/pipes and MCP child; only provider reasoning is scripted.
+
+    Every built-in family launches the bridge from the configuration its own
+    adapter wrote, so an adapter that builds that configuration wrongly, or a
+    new family this fixture cannot yet script, fails here.
+    """
     import sys
     from steward_harness.cognition import Cognition
     from steward_harness.runtime.providers.claude import ClaudeRuntime
@@ -117,13 +124,20 @@ def test_native_provider_launch_to_mcp_to_controller(tmp_path, family, cancel_pa
     from test_runtime_lifecycle import _controller
     executable = tmp_path / 'provider'
     script = r'''
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 family = FAMILY
 session = '11111111-1111-4111-8111-111111111111'
 def emit(value):
     print(json.dumps(value), flush=True)
-if family == 'codex':
+if family == 'deepseek':
+    if '--version' in sys.argv:
+        print('0.2.0-rc.2')
+        sys.exit()
+    patch = json.loads(Path(sys.argv[sys.argv.index('--patch') + 1]).read_text())
+    [plugin] = [row for item in patch for row in item.get('insert', ())]
+    config = plugin['config']
+elif family == 'codex':
     config = {}
     for index, arg in enumerate(sys.argv):
         if arg == '-c' and sys.argv[index + 1].startswith('mcp_servers.steward_tasks.'):
@@ -152,6 +166,14 @@ def work():
     child.stdin.close()
     assert child.wait(timeout=5) == 0
     return json.dumps(receipts)
+if family == 'deepseek':
+    emit({'type': 'session', 'sessionId': 'session-' + session, 'cwd': os.getcwd()})
+    emit({'type': 'status', 'phase': 'turn_start', 'turn': 0})
+    sys.stdin.read()
+    output = work()
+    emit({'type': 'status', 'phase': 'turn_end', 'turn': 0, 'reason': {'kind': 'completed'}})
+    emit({'type': 'final', 'text': output})
+    sys.exit()
 for line in sys.stdin:
     event = json.loads(line)
     if family == 'codex':
@@ -191,6 +213,11 @@ for line in sys.stdin:
     home.mkdir()
     if family == 'codex':
         adapter = CodexAppServerRuntime(executable, controller=_controller(), native_home=home)
+    elif family == 'deepseek':
+        from steward_harness.runtime.providers.deepseek import DeepSeekRuntime
+        (home / '.credentials.yaml').write_text('DEEPSEEK_API_KEY: private-fixture')
+        (home / '.credentials.yaml').chmod(0o600)
+        adapter = DeepSeekRuntime(executable, controller=_controller(), native_home=home)
     else:
         adapter = ClaudeRuntime(executable, controller=_controller(), native_home=home, family=family)
     state = StateDatabase(tmp_path / 'state.db')
@@ -375,7 +402,11 @@ def test_offered_operations_are_exactly_what_the_run_may_call(tmp_path):
     assert TaskCalls(state, turn.turn_id).operations[0] == 'notify'
     rhythm = state.open_conversation(ConversationId('rhythm:nightly'), provider='codex', profile='balanced')
     turn, _ = state.start_turn(rhythm.conversation_id, 'event', 'harness:rhythm', 'Run')
-    assert TaskCalls(state, turn.turn_id).operations == ('notify',)
+    # No owner, no one to notify: nothing is offered, described or accepted.
+    alone = TaskCalls(state, turn.turn_id)
+    assert alone.operations == ()
+    with pytest.raises(ValueError, match='unknown operation'):
+        alone(dict(operation='notify', key='notice', text='Anyone?'))
     assert TaskCalls(state, turn.turn_id, notify_owner='telegram:5').operations == ('notify', 'list', 'show')
     assert TaskCalls(state, turn.turn_id, notify_owner='telegram:5', drive_tasks=True).operations == (
         'notify', 'submit', 'list', 'show', 'answer', 'retry', 'note')
@@ -576,6 +607,35 @@ def test_rhythm_can_inspect_only_its_notification_owners_tasks(tmp_path):
         calls(dict(operation='answer', key='no', task_id=str(mine), text='Continue'))
 
 
+def test_an_ownerless_rhythm_is_given_no_tool_and_told_nothing_is_sent(tmp_path):
+    """Its prompt said nothing it writes is sent while its tool still described notify."""
+    seen, receipts = [], []
+
+    def during(request):
+        seen.append(request)
+        if request.task_call_socket:
+            receipts.append(call(request.task_call_socket, operation='notify', key='k', text='Hello'))
+    from steward_harness.git_transport import ControllerGitTransport
+    from steward_harness.references import References
+    service = _service(tmp_path, CallingCognition(during))
+    # The daemon hands every service a reference reader; this instance has a
+    # configured repository, so the reader can resolve something.
+    service._references = References(repositories={'app': ControllerGitTransport(
+        tmp_path / 'controller.db', 'app', 'https://github.com/example/app.git', 'main')})
+    # Configured to drive tasks, it still has no owner to drive them for.
+    service.run_turn(transport='rhythm', transport_key='quiet', source_event_key='tick',
+                     operator_id='harness:rhythm', text='Run', drive_tasks=True)
+    service.run_turn(transport='rhythm', transport_key='owned', source_event_key='tick',
+                     operator_id='harness:rhythm', text='Run', notify_owner='telegram:5')
+    alone, owned = seen
+    assert alone.task_call_socket is None and alone.task_call_operations == ()
+    assert 'no configured\nowner' in alone.prompt and 'steward_tasks' not in alone.prompt
+    assert owned.task_call_operations == ('notify', 'list', 'show', 'cite')
+    assert 'operation="cite"' in owned.prompt
+    assert 'notify (key, text)' in _tool_description(owned.task_call_operations)
+    assert [receipt['owner'] for receipt in receipts] == ['telegram:5']
+
+
 def test_ownerless_rhythm_cannot_read_unowned_tasks(tmp_path):
     state = StateDatabase(tmp_path / 'state.db')
     owner = state.open_conversation(ConversationId('rhythm:quiet'), provider='codex', profile='balanced')
@@ -678,7 +738,7 @@ def _tool_description(operations):
         text=True, capture_output=True, check=True)
     [tool] = json.loads(listing.stdout)['result']['tools']
     assert tool['inputSchema']['properties']['operation']['enum'] == [
-        name for name in ('submit', 'list', 'show', 'answer', 'retry', 'note', 'cancel', 'query',
+        name for name in ('submit', 'list', 'show', 'cite', 'answer', 'retry', 'note', 'cancel', 'query',
                           'notify', 'close', 'verdict', 'telegram', 'understanding') if name in operations]
     return tool['description']
 
