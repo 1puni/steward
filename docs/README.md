@@ -38,8 +38,9 @@ one of them is wrong, and that is worth fixing.
 | [Git-native tasks](git-native-tasks.md) | The task document, admission, procedures and targets, privacy, integration and recurrence |
 | [Execution lifecycle](execution-lifecycle.md) | Task files, status, closure operations, continuation and cancellation |
 | [Durable world turns](world-turn-durability.md) | Candidate custody, world application, dependent effects and replay |
+| [Repository bindings](repository-bindings.md) | Which repository conversations write, its exchange with its remote, and how a `world:` block loads |
 | [Live task understanding](live-task-understanding.md) | How a running agent's account becomes durable without ending its turn |
-| [Rhythms](rhythms.md) | Procedures on a schedule or after quiet periods, world rhythms (`input: world`), due calculation, result owners and operator controls |
+| [Rhythms](rhythms.md) | Procedures on a schedule or after quiet periods, world rhythms (`mode: conversation`), due calculation, result owners and operator controls |
 | [Failure boundaries](failure-boundaries.md) | Operational errors versus harness defects, and shutdown |
 | [Native provider substrate](native-provider-substrate.md) | Which provider-native surfaces the harness talks to directly, and what is still unbuilt |
 | [Working environments](working-environments.md) | Where a checkout comes from and when the controller may discard it |

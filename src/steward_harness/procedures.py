@@ -1,6 +1,6 @@
 """Configured procedures create ordinary accepted tasks over exact Git inputs.
 
-A rhythm over `input: world` is the one exception: it is an ordinary world turn
+A `mode: conversation` rhythm is the one exception: it is an ordinary world turn
 in its own conversation, accepted like an operator's, not a task.
 """
 from __future__ import annotations
@@ -332,7 +332,7 @@ class Procedures:
         heads, fetched = {}, set()
         refreshed = {target.ref.split("/", 2)[1] for target in self.config.targets.values()}
         for name, rhythm in self.config.rhythms.items():
-            if rhythm.input == "world":
+            if rhythm.mode == "conversation":
                 continue  # A world turn, not a task: see `due_world_rhythms`.
             if self.state.rhythm_paused(name):
                 continue  # A pause stops admission only; an open run finishes.
@@ -451,7 +451,7 @@ class Procedures:
         if writer_active is None:
             writer_active = self._world_rhythm_lease().held()
         histories = {name: rhythm_attempts(self.state.rhythm_turns(ConversationId(f"rhythm:{name}")))
-                     for name, rhythm in self.config.rhythms.items() if rhythm.input == "world"}
+                     for name, rhythm in self.config.rhythms.items() if rhythm.mode == "conversation"}
         claims = {row["turn_id"]: row for row in self.state.claimed_turns()}
         # Retained output is accepted without new cognition, whether or not its
         # candidate was captured before acceptance last deferred.
@@ -687,7 +687,7 @@ class Procedures:
         # Most passes hold nothing: look before asking for the lease, which a
         # running world rhythm keeps for as long as it runs.
         if not any(attempts[-1].state == "interrupted" and never_reached_provider(attempts[-1])
-                   for name, rhythm in self.config.rhythms.items() if rhythm.input == "world"
+                   for name, rhythm in self.config.rhythms.items() if rhythm.mode == "conversation"
                    for attempts in rhythm_attempts(
                        self.state.rhythm_turns(ConversationId(f"rhythm:{name}"))).values()):
             return []
