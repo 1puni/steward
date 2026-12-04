@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import uuid
@@ -35,9 +36,15 @@ from steward_harness.lease import Lease
 if TYPE_CHECKING:
     from steward_harness.git_transport import ControllerGitTransport
 
+log = logging.getLogger(__name__)
+
 _WORKSPACE_PREFIX = "session-"
 # Writing every file of a multi-gigabyte world takes longer than any other Git step here.
 MATERIALIZE_SECONDS = 900
+# Git never expires `index.lock`: one left by a killed command refuses every
+# later command in that checkout. A lock older than two of the longest
+# deadline any Git step here is given outlived the command that took it.
+STALE_INDEX_LOCK_MINUTES = 2 * MATERIALIZE_SECONDS // 60
 
 _NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py").read_text()
 
@@ -132,11 +139,63 @@ class WorldTurnCheckpoint:
             sha = self.world.input_cursor()
             path = self.workspace(workspace_id)
             if self.broker.path_exists(path):
+                self._clear_stale_index_lock(path)
                 self._refresh_workspace(path, sha)
                 sha = self._git(path, "rev-parse", "HEAD").stdout.strip()
             else:
                 self._add_worktree(path, sha)
         return WorldTurnWorktree(path, sha)
+
+    def discard(self, *, workspace_id: str) -> bool:
+        """Remove an owner's checkout unless it is a clean copy of accepted work.
+
+        For an owner whose unfinished work is over: its next checkout is then
+        built from the accepted world, with none of the files or local commits
+        that work left. A clean, accepted checkout stays, since rebuilding it
+        would only cost time. A pending-evidence marker does not keep the
+        checkout here: the records it waits for are files in the owner's
+        native home, not in this tree, and capture stages them from there.
+        """
+        with self.lease:
+            path = self.workspace(workspace_id)
+            if not self.broker.path_exists(path):
+                return False
+            if not self.broker.path_exists(path / EVIDENCE_PENDING):
+                try:
+                    if (not self._git(path, "status", "--porcelain", "--untracked-files=all").stdout.strip()
+                            and not self.unaccepted(path, self.world.input_cursor())):
+                        return False
+                except RuntimeError:
+                    pass  # A checkout Git cannot read is not one to resume either.
+            self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
+            self.broker.run([self.broker.python_executable, "-I", "-c",
+                "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(path)],
+                cwd=self.world.root, timeout=MATERIALIZE_SECONDS)
+            self._git(self.world.root, "worktree", "prune", check=False)
+            if self.broker.path_exists(path):
+                raise WorldUpdatePending(f"world checkout {path.name} could not be removed")
+        return True
+
+    def _clear_stale_index_lock(self, path: Path) -> None:
+        """Remove an index lock no live command can hold from an owner's checkout.
+
+        Git's lock is a bare file with no holder to ask, so staleness is
+        argued, not read. Only two writers touch this index: the owner's
+        execution, which is not running (this call is that owner's next turn
+        starting, and a turn's processes end with it), and the harness's own
+        Git, which runs one command at a time under the world lease held
+        here and is killed at its deadline. The age bound is the margin for
+        anything that argument missed. Agent-owned: removed as the execution
+        identity, never as root.
+        """
+        git_dir = self._git(path, "rev-parse", "--absolute-git-dir").stdout.strip()
+        removed = self.broker.run(
+            ["find", git_dir, "-maxdepth", "1", "-name", "index.lock", "-type", "f",
+             "-mmin", f"+{STALE_INDEX_LOCK_MINUTES}", "-print", "-delete"],
+            cwd=path, timeout=60,
+        ).stdout.strip()
+        if removed:
+            log.warning("removed stale Git index lock %s", removed)
 
     def _add_worktree(self, path: Path, sha: str) -> None:
         """Check out `sha` without the records and `steward-held` paths Git already holds.

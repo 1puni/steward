@@ -81,41 +81,62 @@ def never_reached_provider(attempt):
     return (attempt.status_reason or "").startswith(NO_PROVIDER_PREFIX)
 
 
-def superseded(runs, name, receipt):
-    """Interrupted intervals that a later accepted interval has settled.
-
-    A rhythm procedure reads from its own cursor, so a later accepted run has
-    already covered what an older interrupted one missed. Clocks still never
-    supersede unfinished work: only an accepted completion does.
-    """
-    latest = next((index for index in sorted(runs, reverse=True)
-                   if runs[index][-1].state == "completed" and receipt(f"rhythm:{name}:{index}")),
-                  None)
-    return {index for index, attempts in runs.items()
-            if latest is not None and index < latest and attempts[-1].state == "interrupted"}
+#: How a superseded attempt's reason begins: its interval is over, not held.
+SUPERSEDED_PREFIX = "superseded by "
 
 
-def world_rhythm_interval(rhythms, name, now, runs, predecessors, receipt):
-    """Oldest captured obligation first; clocks never supersede unfinished work.
+def world_rhythm_interval(rhythms, name, now, runs, predecessors, receipt, queued=frozenset()):
+    """The one interval a rhythm owes now; an older unfinished one is over.
 
-    A predecessor's captured interval binds its dependent's obligation even
-    if no poll ran before rollover. Unobserved clock intervals are not backfilled.
+    A run that did not succeed is not restarted once the rhythm's next
+    interval is due: the next run reads from the rhythm's own cursor, and a
+    digest, a consolidation or a post resumed days late is the wrong day's
+    work under today's name. So the obligation is the current interval, and
+    an interrupted older one no longer stands in front of it. A root rhythm's
+    current interval is the clock's. A dependent's is the newest interval its
+    predecessor completed and it has not, since that is when its own next run
+    is due; older ones are not backfilled.
+
+    Only work still in hand outlives its interval: an attempt that is running
+    or holds retained output, and a completed one whose receipt is not yet
+    written. A continuation queued for an older interval is not in hand
+    (`queued` names those), because no provider has received it.
     Offline readers pass a receipt lookup returning None (unknown).
     """
-    current = interval(rhythms, name, now)
-    settled = superseded(runs, name, receipt)
-    pending = {index for index, attempts in runs.items() if index not in settled
-               and (attempts[-1].state != "completed"
-                    or receipt(f"rhythm:{name}:{index}") is False)}
-    after = rhythms[name].after
-    skipped = superseded(predecessors, after, receipt) if after else set()
-    # A dependent owes its predecessor's intervals since its own newest run.
-    # A dependent added later starts at the predecessor's newest interval
-    # rather than replaying every one accepted before it existed.
-    floor = max(runs) if runs else max(predecessors, default=0)
-    pending.update(index for index in predecessors
-                   if index >= floor and index not in runs and index not in skipped)
-    return min(pending) if pending else current
+    due = interval(rhythms, name, now)
+    if rhythms[name].after is not None:
+        done = [index for index, attempts in predecessors.items()
+                if index <= due and attempts[-1].state == "completed"]
+        mine = max((index for index, attempts in runs.items()
+                    if attempts[-1].state == "completed"), default=None)
+        if done and (mine is None or mine < max(done)):
+            due = max(done)
+
+    def in_hand(index, attempts):
+        last = attempts[-1]
+        if last.state == "running":
+            return str(last.turn_id) not in queued
+        return last.state == "completed" and receipt(f"rhythm:{name}:{index}") is False
+    older = [index for index, attempts in runs.items() if index < due and in_hand(index, attempts)]
+    return min(older) if older else due
+
+
+def stale_intervals(runs, name, index, receipt, queued=frozenset()):
+    """Unfinished intervals older than `index` that nothing has yet said are over.
+
+    Only those newer than the rhythm's latest accepted run: what came before
+    it was settled by that run long ago and is nobody's news now.
+    """
+    accepted = max((i for i, attempts in runs.items() if attempts[-1].state == "completed"
+                    and receipt(f"rhythm:{name}:{i}")), default=-1)
+
+    def over(attempts):
+        last = attempts[-1]
+        if last.state == "running":
+            return str(last.turn_id) in queued
+        return (last.state == "interrupted"
+                and not (last.status_reason or "").startswith(SUPERSEDED_PREFIX))
+    return sorted(i for i, attempts in runs.items() if accepted < i < index and over(attempts))
 
 
 def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,
@@ -457,11 +478,14 @@ class Procedures:
         # candidate was captured before acceptance last deferred.
         retained = {row["turn_id"] for row in [*claims.values(), *self.state.pending_turns()]
                     if row["output"] is not None}
+        in_hand = set(claims) | retained
+        receipted = lambda key: bool(self.state.result_receipt(key))
         for name, runs in histories.items():
             rhythm = self.config.rhythms[name]
             predecessors = histories.get(rhythm.after, {})
+            queued = self._queued(runs, in_hand)
             index = world_rhythm_interval(self.config.rhythms, name, now, runs, predecessors,
-                                         lambda key: bool(self.state.result_receipt(key)))
+                                         receipted, queued)
             key = f"rhythm:{name}:{index}"
             attempts = runs.get(index, [])
             prior = attempts[-1] if attempts else None
@@ -484,7 +508,17 @@ class Procedures:
                 recoverable=bool(prior and str(prior.turn_id) in retained),
                 queued=bool(prior and prior.state == "running" and prior.rhythm_continuation
                             and claim is None), writer_active=writer_active)
+            # Older intervals that are over and not yet said to be.
+            observations[name]["superseding"] = [
+                f"rhythm:{name}:{stale}" for stale in stale_intervals(runs, name, index, receipted, queued)]
         return observations
+
+    @staticmethod
+    def _queued(runs, in_hand):
+        """Continuations no provider has received: reserved, never claimed."""
+        return frozenset(str(attempts[-1].turn_id) for attempts in runs.values()
+                         if attempts[-1].state == "running" and attempts[-1].rhythm_continuation
+                         and str(attempts[-1].turn_id) not in in_hand)
 
     # Missed intervals in a row before an unconditional world rhythm's quiet
     # counts as a stall rather than ordinary backpressure.
@@ -519,11 +553,15 @@ class Procedures:
         # edit, held Sleep, News and Finance for five days.
         if self.state.paused():
             return
+        self.supersede_world_rhythms(conversations)
         self.continue_held_world_rhythms()
         for name, key in self.due_world_rhythms():
-            # A deferred interval is asked again after a growing wait, not on
-            # every pass, and the operator hears once if it does not clear.
-            if not self.state.attempts.due(Attempt(f"rhythm:{name}", key, model=True)):
+            # A rhythm that deferred or failed is asked again after a growing
+            # wait, not on every pass or every interval, and the operator
+            # hears if it does not clear. The wait is the rhythm's, whatever
+            # interval it has reached: a five-minute rhythm that fails every
+            # run would otherwise start a model every five minutes.
+            if not self.state.attempts.due(Attempt(f"rhythm:{name}", model=True)):
                 continue
             if self.run_world_rhythm(conversations, name, key) in {"ran", "busy"}:
                 return
@@ -561,8 +599,67 @@ class Procedures:
         index = int(observed["event"].split(":")[2])
         attempts = rhythm_attempts(self.state.rhythm_turns(ConversationId(f"rhythm:{name}")))[index]
         # Past its own bounds, only a landed repair earns one more attempt;
-        # that attempt's outcome resolves or escalates the incident.
+        # that attempt's outcome resolves or escalates the incident. Either
+        # way a continuation belongs to this interval: once the next is due,
+        # the held one is over (see `supersede_world_rhythms`).
         return len(attempts) <= self._HELD_CONTINUATIONS or self._repair_landed(name)
+
+    def supersede_world_rhythms(self, conversations):
+        """End every interval a newer one has made stale, under the rhythm lease."""
+        try:
+            with self._world_rhythm_lease():
+                for name, observed in self.world_rhythm_observations(writer_active=False).items():
+                    if observed["superseding"]:
+                        self._supersede(conversations, name, int(observed["event"].split(":")[2]))
+        except Busy as error:
+            log.debug("world rhythm supersession deferred: %s", error)
+
+    def _supersede(self, conversations, name, index):
+        """End `name`'s unfinished intervals older than `index`; False if one could not be yet.
+
+        The dead run's checkout goes first, so the run that replaces it starts
+        from the accepted world and can neither read nor commit what the dead
+        one left. Provider records are not in that checkout: they live in the
+        owner's native home, are staged from there by this owner's next run,
+        and the home is retired only once an accepted commit holds them byte
+        for byte. Then the operator is told, and the attempt is marked, which
+        is what makes all of this happen once.
+        """
+        owner = ConversationId(f"rhythm:{name}")
+        runs = rhythm_attempts(self.state.rhythm_turns(owner))
+        in_hand = ({row["turn_id"] for row in self.state.claimed_turns()}
+                   | {row["turn_id"] for row in self.state.pending_turns()})
+        stale = stale_intervals(runs, name, index, lambda key: bool(self.state.result_receipt(key)),
+                                self._queued(runs, in_hand))
+        if not stale:
+            return True
+        by = f"rhythm:{name}:{index}"
+        try:
+            conversations.discard_workspace(owner)
+        except (Busy, ConversationBusy, WorldUpdatePending, RuntimeError, OSError,
+                subprocess.SubprocessError) as error:
+            log.info("world rhythm %s cannot yet replace %s: %s", by, stale, error)
+            return False
+        said = []
+        for old in stale:
+            attempts = runs[old]
+            last = attempts[-1]
+            reason = (last.status_reason or "its queued continuation never ran").strip()
+            said.append(f"rhythm:{name}:{old}, started {attempts[0].started_at[:16]}Z, "
+                        f"{len(attempts)} attempt{'s' if len(attempts) != 1 else ''}, last: {reason[-400:]}")
+            log.warning("world rhythm rhythm:%s:%s is over, superseded by %s: %s", name, old, by, reason)
+        # Said before it is marked: a report that cannot be written leaves the
+        # interval stale for the next pass, so its ending is never unsaid.
+        self.alert(f"superseded:{name}",
+                   f"⚠️ The {name} rhythm did not complete "
+                   + ("an interval" if len(said) == 1 else f"{len(said)} intervals")
+                   + f", and {by} is now due, so nothing continues the old work: a run is not "
+                   "restarted once its next interval has come.\n" + "\n".join(said)
+                   + "\nIts checkout was cleared of what that work left; provider records stay "
+                   "in the owner's home for its next accepted run to commit.")
+        for old in stale:
+            self.state.supersede_turn(runs[old][-1].turn_id, f"{SUPERSEDED_PREFIX}{by}")
+        return True
 
     def _repair_landed(self, name):
         incident = self.state.get_incident(f"rhythm-{name}")
@@ -760,13 +857,14 @@ class Procedures:
         prior = attempts[-1] if attempts else None
         if self.state.result_receipt(key):
             return
-        # Even a stale dispatched/manual request cannot skip an older hold.
-        settled = superseded(runs, name, lambda key: bool(self.state.result_receipt(key)))
-        if any(i < index and i not in settled and rows[-1].state != "completed"
-               for i, rows in runs.items()):
-            return
         if prior and prior.state == "interrupted":
             return
+        # What older intervals left unfinished ends here, before this one can
+        # meet their checkout.
+        if not self._supersede(conversations, name, index):
+            self.state.attempts.settle(Attempt(f"rhythm:{name}", model=True), "unreachable",
+                                       f"{key} waits for an older interval's checkout to be retired")
+            return None
         source = prior.source_event_key if prior else key
         self.state.open_conversation(owner, provider=procedure.lead_provider,
                                      profile=self.state.tasks.default_profile)
@@ -786,37 +884,53 @@ class Procedures:
                 tool_servers=self.config.tool_servers_for(procedure=rhythm.procedure),
                 reserved_rhythm=bool(prior and prior.rhythm_continuation),
             )
-        except (Busy, ConversationBusy, WorldContentConflict, WorldUpdatePending) as error:
-            log.info("world rhythm %s deferred: %s", key, error)
+        except (Busy, ConversationBusy, WorldContentConflict, WorldUpdatePending,
+                RuntimeExecutionError, RuntimeUnavailable, OSError, ValueError) as error:
             # A held lease stops every rhythm alike; anything else is this one's own.
             if isinstance(error, Busy):
+                log.info("world rhythm %s deferred: %s", key, error)
                 return "busy"
-            self.state.attempts.settle(Attempt(f"rhythm:{name}", key, model=True), "unreachable", str(error))
-            return None
-        except (RuntimeExecutionError, RuntimeUnavailable, OSError, ValueError) as error:
+            # What the attempt left decides, not which error ended it. A
+            # deferral that consumed nothing is asked again by the attempt
+            # ledger, which paces it and says a lasting one. One that ended
+            # the attempt is a hold like any other: read as a deferral it was
+            # counted against the obligation's continuations while its health
+            # went unobserved and nobody was told.
+            left = self.state.turn_for_source(owner, source)
+            if (isinstance(error, (ConversationBusy, WorldContentConflict, WorldUpdatePending))
+                    and not (left is not None and left.state == "interrupted")):
+                log.info("world rhythm %s deferred: %s", key, error)
+                self.state.attempts.settle(Attempt(f"rhythm:{name}", model=True), "unreachable", str(error))
+                return None
             # Keep a visible hold even when preparation failed before a source
             # could be created. Other rhythms can still use the world owner.
-            if self.state.turn_for_source(owner, source) is None:
+            if left is None:
                 failed, _ = self.state.start_turn(
                     owner, source, "harness:rhythm", f"Scheduled {name} rhythm ({key}).")
                 self.state.interrupt_turn(failed.turn_id, str(error))
             log.error("world rhythm %s held: %s", key, error)
+            # A failed run paces the rhythm's next attempt, in this interval
+            # or the next, exactly as a deferral does.
+            self.state.attempts.settle(Attempt(f"rhythm:{name}", model=True), "unreachable",
+                                       f"{key} held: {str(error)[-600:]}")
             self._observe_rhythm_health(name, False, f"{key} held: {str(error)[-600:]}")
             attempts = rhythm_attempts(self.state.rhythm_turns(owner)).get(index, [])
             if rhythm.repair is not None and len(attempts) <= self._HELD_CONTINUATIONS:
                 return "ran"  # It continues by itself; a lasting hold reaches incident policy.
             # A refusal by every provider is retried by itself and said once a
-            # day per rhythm. Any other hold needs the operator and keeps its
-            # own key, so an earlier "retried by itself" never silences it.
+            # day per rhythm. Any other hold is the operator's to hear and
+            # keeps its own key, so an earlier "retried by itself" never
+            # silences it.
             held = self.state.turn_for_source(owner, source)
             retried = held is not None and never_reached_provider(held)
             self.alert(f"held-retrying:{name}" if retried else f"held:{key}",
                        f"⚠️ The {name} rhythm is held ({key}): {str(error)[-600:]}\n"
                        + ("No provider ran it, so it is retried every thirty minutes until one does; "
                           if retried else "Once the cause is fixed, ")
-                       + f"`/rhythm run {name}` continues it.")
+                       + f"`/rhythm run {name}` continues it. Its next interval replaces it "
+                       "with a fresh run.")
             return "ran"
-        self.state.attempts.settle(Attempt(f"rhythm:{name}", key, model=True), "moved")
+        self.state.attempts.settle(Attempt(f"rhythm:{name}", model=True), "moved")
         recorded = result.reply_text.strip()
         if recorded:
             log.info("world rhythm %s: reply recorded, not delivered", key)
