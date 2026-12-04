@@ -18,11 +18,27 @@ from steward_harness.lease import Busy
 from steward_harness.procedures import Procedures
 from steward_harness.cognition import NO_PROVIDER_PREFIX
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
-from steward_harness.state import ConversationId
+from steward_harness.state import ConversationBusy, ConversationId
+from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
 from test_world_durability import Crash, EditingCognition, runtime
 
 DAY = 86400
 NOW = DAY * 20 + 3600
+
+
+@pytest.fixture(autouse=True)
+def _the_wall_clock_is_in_interval_twenty(monkeypatch):
+    """Attempts are stamped by the wall clock, and these tests name interval 20.
+
+    An interval that is over no longer stands in front of the current one, so
+    a backoff measured from an attempt's real timestamp must not also move the
+    rhythm's clock fifty years of intervals on. Wall-clock times read as NOW;
+    a test that passes its own small `now` still moves between intervals.
+    """
+    import steward_harness.procedures as module
+    real = module.interval
+    monkeypatch.setattr(module, "interval",
+                        lambda rhythms, name, now: real(rhythms, name, NOW if now > 10 ** 9 else now))
 
 
 def _config(root, world_root):
@@ -130,7 +146,7 @@ def test_crash_after_acceptance_replays_the_turn_without_repeating_cognition(tmp
     assert state.result_receipt("rhythm:sleep:20")["result_text"].startswith("Investigation saved.")
 
 
-def test_failed_interval_stays_held_rather_than_retried(tmp_path):
+def test_a_failed_interval_is_held_until_its_next_interval_is_due_and_is_then_over(tmp_path):
     class Failing(EditingCognition):
         def run(self, request, *, execution_id=None):
             self.calls += 1
@@ -140,8 +156,12 @@ def test_failed_interval_stays_held_rather_than_retried(tmp_path):
     config, state, checkpoint, service, cognition, procedures = _rhythm(tmp_path, Failing())
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     assert list(procedures.due_world_rhythms(now=NOW)) == []
-    assert list(procedures.due_world_rhythms(now=NOW + DAY)) == []
-    assert procedures.world_rhythm_observations(now=NOW + DAY)["sleep"]["progress"] == "held"
+    assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "held"
+    # A run that did not succeed is not restarted on a later day: the next
+    # interval is the obligation, and the old one is named as over.
+    assert list(procedures.due_world_rhythms(now=NOW + DAY)) == [("sleep", "rhythm:sleep:21")]
+    tomorrow = procedures.world_rhythm_observations(now=NOW + DAY)["sleep"]
+    assert tomorrow["progress"] == "overdue" and tomorrow["superseding"] == ["rhythm:sleep:20"]
     assert not (checkpoint.world.root / "decision.md").exists()
 
 
@@ -330,16 +350,14 @@ def test_an_attempt_that_ran_native_work_keeps_its_hold_for_explicit_continuatio
     assert len(state.rhythm_turns(ConversationId("rhythm:sleep"))) == 1
 
 
-def test_a_held_intervals_due_at_scales_with_a_later_schedule_change_but_stays_ineligible(tmp_path):
-    """A held index is reinterpreted under whatever schedule is configured now.
+def test_a_held_interval_from_another_schedule_is_not_the_obligation(tmp_path):
+    """An index means what the schedule configured now says it means.
 
-    `rhythm:sleep:20` is captured once, under `schedule: DAY`, with its index
-    meaning "the 20th day-long bucket". If the rhythm's own `schedule` is
-    reconfigured afterward (as `inbox` was, 300 -> 3600, in
-    `e0cdd9c6`), nothing stores what the index meant when it was captured:
-    `world_rhythm_observation` always multiplies by the *current* schedule.
-    The result is display-only: progress stays `held` and the entry is never
-    `eligible`, so no changed `due_at` can move it in admission order.
+    `rhythm:sleep:20` is captured under `schedule: DAY`. If the rhythm's
+    `schedule` is reconfigured afterward, nothing stores what the index meant
+    when it was captured, and the held interval used to be reread, and
+    displayed, as the twentieth bucket of the new schedule. The obligation is
+    the current interval of the current schedule; the old hold is not it.
     """
     class Failing(EditingCognition):
         def run(self, request, *, execution_id=None):
@@ -349,21 +367,15 @@ def test_a_held_intervals_due_at_scales_with_a_later_schedule_change_but_stays_i
 
     config, state, checkpoint, service, cognition, procedures = _rhythm(tmp_path, Failing())
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
-    before = procedures.world_rhythm_observations(now=NOW + DAY)["sleep"]
+    before = procedures.world_rhythm_observations(now=NOW)["sleep"]
     assert before["progress"] == "held" and before["due_at"] == 20 * DAY
 
     reconfigured = config.model_copy(update={"rhythms": {
         **config.rhythms, "sleep": config.rhythms["sleep"].model_copy(update={"schedule": DAY * 12})}})
     rescaled = Procedures(reconfigured, state, {})
     after = rescaled.world_rhythm_observations(now=NOW + DAY)["sleep"]
-    # Same captured index (20), reread against the new schedule: the exact
-    # 12x artifact reported from the live controller.
-    assert after["progress"] == "held" and after["due_at"] == 20 * DAY * 12 == before["due_at"] * 12
-
-    # Cosmetic: the held entry never becomes eligible, so the corrupted
-    # due_at cannot change which rhythm admission actually picks.
-    assert after["eligible"] is False
-    assert list(rescaled.due_world_rhythms(now=NOW + DAY)) == []
+    assert after["event"] == "rhythm:sleep:1" and after["progress"] == "overdue"
+    assert list(rescaled.due_world_rhythms(now=NOW + DAY)) == [("sleep", "rhythm:sleep:1")]
 
 
 def _replying(output, *, write=None, notify=None):
@@ -599,7 +611,7 @@ def test_a_dependent_waits_for_an_accepted_predecessor(tmp_path):
     assert list(procedures.due_world_rhythms(now=NOW)) == []
 
 
-def test_a_failed_predecessor_holds_the_chain_until_explicit_continuation(tmp_path):
+def test_a_failed_predecessor_holds_the_chain_for_its_interval_only(tmp_path):
     class Failing(EditingCognition):
         def run(self, request, *, execution_id=None):
             self.calls += 1
@@ -609,20 +621,22 @@ def test_a_failed_predecessor_holds_the_chain_until_explicit_continuation(tmp_pa
     config, state, checkpoint, service, cognition, procedures = _chain(tmp_path, Failing())
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     assert list(procedures.due_world_rhythms(now=NOW)) == []
-    assert list(procedures.due_world_rhythms(now=NOW + DAY)) == []
+    assert procedures.world_rhythm_observations(now=NOW)["rem"]["progress"] == "predecessor_held"
+    # The next night is a night of its own: Sleep runs afresh, and the chain
+    # follows that run. Nothing of the failed night is resumed or backfilled.
+    assert list(procedures.due_world_rhythms(now=NOW + DAY)) == [("sleep", "rhythm:sleep:21")]
     from test_world_durability import runtime
     state, checkpoint, service, success = runtime(tmp_path)
     procedures = Procedures(config, state, {}, world=checkpoint.world)
-    procedures.continue_world_rhythm("sleep", now=NOW + DAY)
-    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
-    # The old interval's dependent wakes ahead of today's root interval.
-    assert list(procedures.due_world_rhythms(now=NOW + DAY)) == [
-        ("rem", "rhythm:rem:20"), ("sleep", "rhythm:sleep:21")]
-    procedures.run_world_rhythm(service, "rem", "rhythm:rem:20")
-    assert next(procedures.due_world_rhythms(now=NOW + DAY)) == ("dream-away", "rhythm:dream-away:20")
-    procedures.run_world_rhythm(service, "dream-away", "rhythm:dream-away:20")
-    assert success.calls == 3
-    assert cognition.calls == 1
+    assert "no interrupted obligation" in procedures.continue_world_rhythm("sleep", now=NOW + DAY)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:21")
+    assert list(procedures.due_world_rhythms(now=NOW + DAY)) == [("rem", "rhythm:rem:21")]
+    procedures.run_world_rhythm(service, "rem", "rhythm:rem:21")
+    assert next(procedures.due_world_rhythms(now=NOW + DAY)) == ("dream-away", "rhythm:dream-away:21")
+    procedures.run_world_rhythm(service, "dream-away", "rhythm:dream-away:21")
+    assert success.calls == 3 and cognition.calls == 1
+    assert state.get_turn(state.rhythm_turns(ConversationId("rhythm:sleep"))[0].turn_id).status_reason.startswith(
+        "superseded by rhythm:sleep:21: provider failed")
 
 
 def test_a_later_accepted_interval_settles_an_older_interrupted_one(tmp_path):
@@ -937,7 +951,9 @@ def test_observation_distinguishes_offset_active_failure_and_blocked_chain(tmp_p
     assert observed['rem']['progress'] == 'predecessor_held'
     assert not observed['sleep']['eligible']
     assert list(procedures.due_world_rhythms(now=NOW + 3600)) == []
-    assert not procedures.world_rhythm_observations(now=NOW + DAY)['sleep']['eligible']
+    # The hold is its interval's. The next interval is due in its own right.
+    tomorrow = procedures.world_rhythm_observations(now=NOW + DAY + 3600)['sleep']
+    assert tomorrow['eligible'] and tomorrow['superseding'] == ['rhythm:sleep:20']
 
 
 def test_observation_uses_world_input_guard_and_retains_completion_timing(tmp_path):
@@ -965,10 +981,11 @@ def test_missing_policy_holds_interval_instead_of_starving_other_work(tmp_path):
     assert observed['inbox']['progress'] == 'held'
     assert list(procedures.due_world_rhythms(now=NOW)) == [('sleep', 'rhythm:sleep:20')]
     assert cognition.calls == 0
-    # The hold survives restart and rollover without starving other rhythms.
+    # The hold survives restart without starving other rhythms, and ends
+    # with its interval: the next one is asked afresh.
     restarted = Procedures(config, state, {}, world=checkpoint.world)
     assert 'inbox' not in dict(restarted.due_world_rhythms(now=NOW))
-    assert 'inbox' not in dict(restarted.due_world_rhythms(now=NOW + 300))
+    assert dict(restarted.due_world_rhythms(now=NOW + 300))['inbox'] == f'rhythm:inbox:{NOW // 300 + 1}'
 
 
 @pytest.mark.parametrize("failure", ["timeout", "cancelled", "unavailable"])
@@ -995,12 +1012,11 @@ def test_explicit_continuation_preserves_attempt_evidence_and_captured_intent(tm
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     failed = state.turn_for_source(ConversationId("rhythm:sleep"), "rhythm:sleep:20")
     assert failed.state == "interrupted"
-    # Polls, restart and rollover never mean permission to repeat the provider.
+    # Polls and restart never mean permission to repeat the provider.
     state, checkpoint, service, _ = runtime(tmp_path, cognition)
     procedures = Procedures(config, state, {}, world=checkpoint.world)
-    assert list(procedures.due_world_rhythms(now=NOW + 10 * DAY)) == []
+    assert list(procedures.due_world_rhythms(now=NOW + 3600)) == []
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
-    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:30")
     assert cognition.calls == 1
     Path(config.procedures["sleep"].instructions).write_text("CHANGED POLICY MUST NOT REPLACE INTENT")
 
@@ -1017,7 +1033,7 @@ def test_explicit_continuation_preserves_attempt_evidence_and_captured_intent(tm
     success = EditingCognition(inspect)
     state, checkpoint, service, _ = runtime(tmp_path, success)
     procedures = Procedures(config, state, {}, world=checkpoint.world)
-    procedures.continue_world_rhythm("sleep", now=NOW + DAY)
+    procedures.continue_world_rhythm("sleep", now=NOW)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     attempts = state.rhythm_turns(ConversationId("rhythm:sleep"))
     assert len(attempts) == 2
@@ -1060,7 +1076,7 @@ def test_crashed_claimed_rhythm_turn_is_ended_by_the_next_pass_and_continues_in_
     state, checkpoint, service, _ = runtime(tmp_path, cognition)
     state.interrupt_abandoned_turns()
     procedures = Procedures(config, state, {}, world=checkpoint.world)
-    observe = lambda: procedures.world_rhythm_observations(now=NOW + DAY, writer_active=False)["sleep"]
+    observe = lambda: procedures.world_rhythm_observations(now=NOW + 3600, writer_active=False)["sleep"]
     assert observe()["progress"] == "recovery_held"
     crashed = observe()["turn_id"]
     for attempt, work in StewardDaemon._recover_turns(state, service):
@@ -1069,7 +1085,7 @@ def test_crashed_claimed_rhythm_turn_is_ended_by_the_next_pass_and_continues_in_
     assert "/rhythm run sleep" in state.result_receipt(f"hold:rhythm:sleep:{crashed}")["result_text"]
     assert list(StewardDaemon._recover_turns(state, service)) == []
     cognition.before_return = lambda request: (request.cwd / "unfinished.md").read_text()
-    assert "continuation queued" in procedures.continue_world_rhythm("sleep", now=NOW + DAY)
+    assert "continuation queued" in procedures.continue_world_rhythm("sleep", now=NOW + 3600)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     assert state.result_receipt("rhythm:sleep:20")
     assert (checkpoint.world.root / "unfinished.md").read_text() == "written before the crash"
@@ -1141,7 +1157,7 @@ def test_rhythm_command_continues_held_obligation_under_original_key(tmp_path, m
     cognition.before_return = lambda request: None
     commands = KernelCommands(config, state, service, SimpleNamespace(), {},
                               UntrustedExecutionBroker(UntrustedExecutionConfig()), procedures=procedures)
-    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + DAY)
+    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + 60)
     listing = commands("rhythm", "list", 1, 3, 7)
     assert "obligation=rhythm:sleep:20, held" in listing
     assert "rhythm:sleep:20: continuation queued" in commands("rhythm", "run sleep", 1, 3, 7)
@@ -1151,7 +1167,8 @@ def test_rhythm_command_continues_held_obligation_under_original_key(tmp_path, m
     state.interrupt_abandoned_turns()
     procedures = Procedures(config, state, {}, world=checkpoint.world)
     assert len(state.rhythm_turns(ConversationId("rhythm:sleep"))) == 2
-    assert procedures.world_rhythm_observations(now=NOW + DAY)["sleep"]["progress"] == "continuation_queued"
+    assert procedures.world_rhythm_observations(now=NOW + 60)["sleep"]["progress"] == "continuation_queued"
+    state.attempts.release("rhythm:sleep")  # The wait after the failed run is over.
     procedures.advance_world_rhythm(service)
     assert state.result_receipt("rhythm:sleep:20")
     assert cognition.calls == 2
@@ -1311,12 +1328,13 @@ def test_pause_keeps_a_continuation_queued_and_prevents_new_authorization(tmp_pa
     state.set_paused(False)
     procedures.continue_world_rhythm("sleep", now=NOW)
     state.set_paused(True)
-    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + DAY)
+    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + 60)
     procedures.advance_world_rhythm(service)
     assert cognition.calls == 1
     assert procedures.world_rhythm_observations()["sleep"]["progress"] == "continuation_queued"
     state.set_paused(False)
     cognition.before_return = lambda request: None
+    state.attempts.release("rhythm:sleep")  # The wait after the failed run is over.
     procedures.advance_world_rhythm(service)
     assert cognition.calls == 2
     assert state.result_receipt("rhythm:sleep:20")
@@ -1347,7 +1365,7 @@ def test_continuation_replays_prior_notification_receipt_through_native_tool(tmp
     # The hold itself is one more receipt, for the operator route.
     assert len(reports(state)) == 1
     assert not notices[0]["replayed"]
-    procedures.continue_world_rhythm("sleep", now=NOW + DAY)
+    procedures.continue_world_rhythm("sleep", now=NOW)
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     assert sources[0] != sources[1]
     assert notices[1]["replayed"]
@@ -1368,8 +1386,10 @@ def test_a_dependent_added_later_starts_at_its_predecessors_newest_interval():
     receipt = lambda _key: True
     # New: only the newest accepted predecessor interval, not its history.
     assert world_rhythm_interval(rhythms, "chaos", 23 * 300 + 1, {}, staging, receipt) == 22
-    # Established: every predecessor interval since its own newest run.
-    assert world_rhythm_interval(rhythms, "chaos", 23 * 300 + 1, {20: accepted}, staging, receipt) == 21
+    # Established: the same. Intervals its predecessor completed meanwhile
+    # are not backfilled one by one; the newest is the one it owes.
+    assert world_rhythm_interval(rhythms, "chaos", 23 * 300 + 1, {20: accepted}, staging, receipt) == 22
+    assert world_rhythm_interval(rhythms, "chaos", 23 * 300 + 1, {22: accepted}, staging, receipt) == 23
 
 
 def test_a_held_rhythm_alerts_the_operator_without_a_model(tmp_path):
@@ -1734,6 +1754,7 @@ def test_the_daemon_pass_wakes_the_world_worker_for_a_held_obligation_alone(tmp_
     step()
     assert "rhythm:world" not in [attempt.owner for attempt, _ in queued]  # Backing off.
     procedures._HELD_CONTINUATION_BACKOFF = 0
+    state.attempts.release("rhythm:sleep")  # Its wait after the failed run is over.
     for _ in range(3):
         queued.clear()
         step()
@@ -1786,3 +1807,214 @@ def test_unconditional_world_rhythm_long_silence_is_flagged_stalled(tmp_path):
 def test_a_watched_or_sourced_rhythms_silence_is_not_a_stall(tmp_path, gate):
     procedures = Procedures(_stall_config(tmp_path, **gate), None, {})
     assert procedures.stalled_world_rhythms({"x-posting": {"evidence_age_seconds": 1800 * 50}}) == []
+
+
+@pytest.mark.parametrize("unprepared", [
+    WorldContentConflict("accepted world conflicts with retained workspace: index.lock: File exists"),
+    WorldUpdatePending("world checkout session-1 was not built"),
+])
+def test_a_checkout_that_cannot_be_prepared_consumes_no_continuation(tmp_path, monkeypatch, unprepared):
+    # A lock left in the retained checkout refused every continuation before
+    # any provider started. Each was recorded as an interrupted attempt, the
+    # three a repair owner allows were spent on it, and the rhythm then stood
+    # held for days after the lock was gone, with its watch never asked.
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, AtCapacityOnce())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    procedures.continue_held_world_rhythms(now=time.time() + 3600)
+    reserved = state.rhythm_turns(ConversationId("rhythm:sleep"))[-1]
+    checkpoint = service._workspace
+
+    def refuse(**_):
+        raise unprepared
+    monkeypatch.setattr(checkpoint, "checkout", refuse)
+    for _ in range(6):
+        procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    # No provider received the source: it is still the one queued continuation.
+    assert state.get_turn(reserved.turn_id) == reserved
+    assert len(state.rhythm_turns(ConversationId("rhythm:sleep"))) == 2
+    assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "continuation_queued"
+    # The attempt ledger paces the asking and says a wait that lasts.
+    waiting = state.attempts.last("rhythm:sleep")
+    assert (waiting.outcome, waiting.count) == ("unreachable", 7)  # The failed run, then six refusals.
+    monkeypatch.undo()
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.result_receipt("rhythm:sleep:20")
+    assert state.attempts.last("rhythm:sleep") is None and alerts == []
+
+
+def test_a_first_run_whose_checkout_cannot_be_prepared_stays_due(tmp_path, monkeypatch):
+    config, state, checkpoint, service, cognition, procedures = _rhythm(tmp_path)
+
+    def refuse(**_):
+        raise WorldContentConflict("accepted world conflicts with retained workspace")
+    monkeypatch.setattr(checkpoint, "checkout", refuse)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.rhythm_turns(ConversationId("rhythm:sleep")) == []
+    assert list(procedures.due_world_rhythms(now=NOW)) == [("sleep", "rhythm:sleep:20")]
+    monkeypatch.undo()
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert state.result_receipt("rhythm:sleep:20") and cognition.calls == 1
+
+
+def test_an_attempt_a_deferral_ended_is_a_hold_like_any_other(tmp_path):
+    # Which error ended the attempt does not decide what it is: an interrupted
+    # attempt is a hold, so its health is observed and the operator hears it.
+    class LineageMoved(EditingCognition):
+        def run(self, request, *, execution_id=None):
+            self.calls += 1
+            request()
+            raise ConversationBusy("conversation lineage changed before native session start")
+
+    state, service, cognition, procedures, alerts = _repaired(tmp_path, LineageMoved())
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "held"
+    assert state.get_incident("rhythm-sleep").consecutive_failures == 1
+    for _ in range(5):
+        procedures.continue_held_world_rhythms(now=time.time() + 3600)
+        procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    assert cognition.calls == 4
+    [repair] = state.tasks.all()
+    assert "rhythm-sleep" in repair.title
+    opened, held = alerts
+    assert opened[0].startswith("incident:rhythm-sleep:") and held[0] == "held:rhythm:sleep:20"
+    assert "/rhythm run sleep" in held[1]
+
+
+class _LeavesFilesThenFails(EditingCognition):
+    """One run that writes product files and dies; every later run succeeds."""
+
+    def run(self, request, *, execution_id=None):
+        if self.calls == 0:
+            self.calls += 1
+            prepared = request()
+            (prepared.cwd / "today.md").write_text("the digest of a day that is over\n")
+            (prepared.cwd / "half-written.md").write_text("partial\n")
+            raise RuntimeExecutionError("provider died mid-run")
+        return super().run(request, execution_id=execution_id)
+
+
+def test_a_fresh_run_after_supersession_neither_sees_nor_commits_what_the_dead_run_left(tmp_path, monkeypatch):
+    # A digest resumed three days late in its old checkout would be committed
+    # as today's. The run that replaces a dead interval starts from the
+    # accepted world instead, and the dead run's files go with its checkout.
+    seen = []
+    cognition = _LeavesFilesThenFails(before_return=lambda request: seen.append(
+        sorted(path.name for path in request.cwd.iterdir())))
+    config, state, checkpoint, service, cognition, _ = _rhythm(tmp_path, cognition)
+    alerts = []
+    procedures = Procedures(config, state, {}, world=checkpoint.world,
+                            alert=lambda key, text: alerts.append((key, text)))
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    workspace = checkpoint.workspace(ConversationId("rhythm:sleep").workspace)
+    assert (workspace / "today.md").exists()
+    dead = state.rhythm_turns(ConversationId("rhythm:sleep"))[0]
+
+    # The next day's pass: the old interval is over before the new one runs.
+    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + DAY)
+    state.attempts.release("rhythm:sleep")
+    procedures.advance_world_rhythm(service)
+    assert state.result_receipt("rhythm:sleep:21") and not state.result_receipt("rhythm:sleep:20")
+    assert cognition.calls == 2
+    [present] = seen
+    assert "today.md" not in present and "half-written.md" not in present
+    world = checkpoint.world.root
+    assert not (world / "today.md").exists() and not (world / "half-written.md").exists()
+    tracked = subprocess.run(["git", "-C", str(world), "ls-files"], capture_output=True, text=True,
+                             check=True).stdout
+    assert "today.md" not in tracked and "half-written.md" not in tracked
+    # It ended in a state that says so, with the reason it never completed.
+    ended = state.get_turn(dead.turn_id)
+    assert ended.state == "interrupted"
+    assert ended.status_reason == "superseded by rhythm:sleep:21: provider died mid-run"
+    # The operator hears it once, however many passes follow. The first alert
+    # is the hold itself, said when it started.
+    procedures.advance_world_rhythm(service)
+    procedures.supersede_world_rhythms(service)
+    assert [key for key, _ in alerts] == ["held:rhythm:sleep:20", "superseded:sleep"]
+    text = alerts[1][1]
+    assert "rhythm:sleep:20" in text and "rhythm:sleep:21 is now due" in text and "provider died mid-run" in text
+    assert procedures.world_rhythm_observations(now=NOW + DAY)["sleep"]["superseding"] == []
+    assert state.rhythm_turns(ConversationId("rhythm:sleep"))[1].source_event_key == "rhythm:sleep:21"
+
+
+def test_a_continuation_still_queued_when_the_next_interval_is_due_never_runs(tmp_path, monkeypatch):
+    def fail(request):
+        raise RuntimeExecutionError("provider failed")
+    config, state, checkpoint, service, cognition, procedures = _rhythm(tmp_path, EditingCognition(fail))
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    procedures.continue_world_rhythm("sleep", now=NOW)
+    reserved = state.rhythm_turns(ConversationId("rhythm:sleep"))[-1]
+    assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "continuation_queued"
+    seen = []
+    cognition.before_return = lambda request: seen.append(request.prompt)
+    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + DAY)
+    state.attempts.release("rhythm:sleep")
+    procedures.advance_world_rhythm(service)
+    # Yesterday's continuation is over with its interval; today's run is a fresh one.
+    ended = state.get_turn(reserved.turn_id)
+    assert ended.state == "interrupted" and ended.status_reason.startswith("superseded by rhythm:sleep:21")
+    assert state.result_receipt("rhythm:sleep:21") and not state.result_receipt("rhythm:sleep:20")
+    [prompt] = seen
+    assert "Continue the open obligation" not in prompt
+
+
+def test_work_still_in_hand_outlives_its_interval(tmp_path, monkeypatch):
+    # Supersession ends work nobody holds. A run whose output is retained and
+    # awaits acceptance is finished, not dropped, when the next day arrives.
+    config, state, checkpoint, service, cognition, procedures = _chain(tmp_path, rhythms={"sleep": CHAIN["sleep"]})
+    monkeypatch.setattr(service, "_prepare_completion", lambda _: (_ for _ in ()).throw(Crash()))
+    with pytest.raises(Crash):
+        procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    monkeypatch.undo()
+    tomorrow = procedures.world_rhythm_observations(now=NOW + DAY, writer_active=False)["sleep"]
+    assert tomorrow["event"] == "rhythm:sleep:20" and tomorrow["superseding"] == []
+    with pytest.raises(ConversationBusy):
+        service.discard_workspace(ConversationId("rhythm:sleep"))
+
+
+def test_a_watched_rhythm_asks_its_watch_again_once_its_held_interval_is_over(tmp_path):
+    # A held interval asks its watch nothing. Held for good, an inbox rhythm
+    # went five days without reading mail, its watch never polled.
+    rhythms = {"sleep": CHAIN["sleep"] | {"schedule": 300, "watch": "/bin/true"}}
+
+    class FailingOnce(EditingCognition):
+        def run(self, request, *, execution_id=None):
+            if self.calls == 0:
+                self.calls += 1
+                request()
+                raise RuntimeExecutionError("records could not be captured: index.lock: File exists")
+            return super().run(request, execution_id=execution_id)
+
+    config, state, checkpoint, service, cognition, procedures = _chain(tmp_path, FailingOnce(), rhythms=rhythms)
+    asked = []
+    procedures._watch = lambda name, command, index: asked.append(index) or "mail arrived"
+    first = NOW // 300
+    assert list(procedures.due_world_rhythms(now=NOW)) == [("sleep", f"rhythm:sleep:{first}")]
+    procedures.run_world_rhythm(service, "sleep", f"rhythm:sleep:{first}")
+    asked.clear()
+    assert list(procedures.due_world_rhythms(now=NOW + 60)) == [] and asked == []
+    assert list(procedures.due_world_rhythms(now=NOW + 300)) == [("sleep", f"rhythm:sleep:{first + 1}")]
+    assert asked == [first + 1]
+    procedures.run_world_rhythm(service, "sleep", f"rhythm:sleep:{first + 1}")
+    assert state.result_receipt(f"rhythm:sleep:{first + 1}")
+
+
+def test_a_rhythm_that_fails_every_interval_is_paced_not_started_every_interval(tmp_path, monkeypatch):
+    # Without the old interval in front of it, a five-minute rhythm that fails
+    # every run would start a model every five minutes for as long as it does.
+    class Failing(EditingCognition):
+        def run(self, request, *, execution_id=None):
+            self.calls += 1
+            request()
+            raise RuntimeExecutionError("provider failed")
+
+    import steward_harness.attempts as ledger
+    rhythms = {"sleep": CHAIN["sleep"] | {"schedule": 300}}
+    config, state, checkpoint, service, cognition, procedures = _chain(tmp_path, Failing(), rhythms=rhythms)
+    clock = [float(NOW)]
+    monkeypatch.setattr(ledger.time, "time", lambda: clock[0])
+    for _ in range(24 * 12):  # A day of five-minute intervals.
+        procedures.advance_world_rhythm(service)
+        clock[0] += 300
+    assert 12 <= cognition.calls <= 12 + 24
+    assert any("rhythm:sleep has had no answer" in text for text in reports(state))

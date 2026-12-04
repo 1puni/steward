@@ -1503,12 +1503,18 @@ def test_a_failing_retention_step_is_retried_hourly_said_once_and_never_stops_th
     assert ran == ["reclaim"] * 3 and owners.count("storage-reclaim") == 2
     assert not daemon._storage_short.is_set()
     # Every hour tries again; a day of the same failure is said once.
-    for _hour in range(24):
+    for _hour in range(23):
         clock.now += 3600
         step()
-    assert ran == ["reclaim"] * 27 and len(maintained) == 25
+    assert ran == ["reclaim"] * 26 and len(maintained) == 24
     [told] = reports(state)
     assert "workspace-retention has had no answer" in told
+    # A second day of it is said once more, not left as the first day's news.
+    for _hour in range(20):
+        clock.now += 3600
+        step()
+    assert len(reports(state)) == 2
+    assert "workspace-retention has still had no answer" in reports(state)[-1]
 
 
 def test_a_backed_off_retention_is_asked_for_again_on_the_next_poll_not_an_hour_later(tmp_path, monkeypatch):

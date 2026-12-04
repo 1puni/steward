@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 
 import pytest
 
@@ -135,6 +136,26 @@ def test_repeated_silence_is_reported_once_when_the_wait_reaches_an_hour(tmp_pat
         assert len(reports(state)) == (1 if count >= 12 else 0)
     assert "world:remote has had no answer in 12 attempts" in reports(state)[0]
     assert state.attempts.held() == []
+
+
+def test_a_wait_nobody_answers_is_said_again_once_a_day(tmp_path, monkeypatch) -> None:
+    import steward_harness.attempts as ledger
+
+    state = StateDatabase(tmp_path / "state.db")
+    attempt = Attempt("rhythm:inbox", "rhythm:inbox:7", model=True)
+    for _ in range(14):
+        state.attempts.settle(attempt, "unreachable", "checkout could not be prepared")
+    assert len(reports(state)) == 1
+    clock = time.time()
+    for day in (1, 2):
+        monkeypatch.setattr(ledger.time, "time", lambda: clock + day * 86_400 + 60)
+        for _ in range(3):  # Still asked every hour; said once for the day.
+            state.attempts.settle(attempt, "unreachable", "checkout could not be prepared")
+        assert len(reports(state)) == 1 + day
+    assert "rhythm:inbox has still had no answer in 18 attempts" in reports(state)[-1]
+    # A restart forgets nothing: the receipt already says today's.
+    StateDatabase(tmp_path / "state.db").attempts.settle(attempt, "unreachable", "checkout could not be prepared")
+    assert len(reports(state)) == 3
 
 
 def test_a_failure_seen_while_stopping_establishes_nothing(tmp_path) -> None:

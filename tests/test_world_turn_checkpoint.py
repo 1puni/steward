@@ -957,3 +957,29 @@ def test_an_unresolved_conflict_runs_its_resolver_once_per_world_head(tmp_path):
     with pytest.raises(RuntimeError, match="world content conflict"):
         checkpoint.apply(event_id, accept)
     assert len(resolver_runs) == 2 * ran
+
+
+def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path):
+    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="rhythm-over")
+    # A clean copy of accepted work costs only time to rebuild: it stays.
+    assert not checkpoint.discard(workspace_id="rhythm-over")
+    assert turn.path.exists()
+    # What an unfinished run left goes, pending-evidence marker and all: the
+    # records that marker waits for are in the owner's home, not in this tree.
+    (turn.path / "half-written.md").write_text("partial\n")
+    (turn.path / EVIDENCE_PENDING).write_text("")
+    assert checkpoint.discard(workspace_id="rhythm-over")
+    assert not turn.path.exists()
+    fresh = checkpoint.checkout(workspace_id="rhythm-over")
+    assert fresh.base_sha == _head(world.root) and not (fresh.path / "half-written.md").exists()
+    # A local commit no acceptance took is unaccepted work too.
+    (fresh.path / "note.md").write_text("committed by the dead run\n")
+    subprocess.run(["git", "add", "note.md"], cwd=fresh.path, check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@x", "commit", "-qm", "local"],
+                   cwd=fresh.path, check=True)
+    assert checkpoint.discard(workspace_id="rhythm-over")
+    assert not checkpoint.discard(workspace_id="rhythm-over")  # Nothing left to remove.

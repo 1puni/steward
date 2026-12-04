@@ -138,6 +138,36 @@ class WorldTurnCheckpoint:
                 self._add_worktree(path, sha)
         return WorldTurnWorktree(path, sha)
 
+    def discard(self, *, workspace_id: str) -> bool:
+        """Remove an owner's checkout unless it is a clean copy of accepted work.
+
+        For an owner whose unfinished work is over: its next checkout is then
+        built from the accepted world, with none of the files or local commits
+        that work left. A clean, accepted checkout stays, since rebuilding it
+        would only cost time. A pending-evidence marker does not keep the
+        checkout here: the records it waits for are files in the owner's
+        native home, not in this tree, and capture stages them from there.
+        """
+        with self.lease:
+            path = self.workspace(workspace_id)
+            if not self.broker.path_exists(path):
+                return False
+            if not self.broker.path_exists(path / EVIDENCE_PENDING):
+                try:
+                    if (not self._git(path, "status", "--porcelain", "--untracked-files=all").stdout.strip()
+                            and not self.unaccepted(path, self.world.input_cursor())):
+                        return False
+                except RuntimeError:
+                    pass  # A checkout Git cannot read is not one to resume either.
+            self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
+            self.broker.run([self.broker.python_executable, "-I", "-c",
+                "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(path)],
+                cwd=self.world.root, timeout=MATERIALIZE_SECONDS)
+            self._git(self.world.root, "worktree", "prune", check=False)
+            if self.broker.path_exists(path):
+                raise WorldUpdatePending(f"world checkout {path.name} could not be removed")
+        return True
+
     def _add_worktree(self, path: Path, sha: str) -> None:
         """Check out `sha` without the records and `steward-held` paths Git already holds.
 

@@ -19,7 +19,9 @@ from steward_harness.runtime.contracts import (
     NativeStorageDeferred, RuntimeInput, RuntimeExecutionError, ToolServer,
 )
 from steward_harness.world.orientation import repository_orientation, world_orientation
-from steward_harness.world.turn_checkpoint import WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending
+from steward_harness.world.turn_checkpoint import (
+    WorldContentConflict, WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending,
+)
 from steward_harness.lease import Busy, Lease
 from steward_harness.state import (
     Conversation,
@@ -328,9 +330,12 @@ class ConversationService:
             if checkpoint is not None:
                 try:
                     worktree = checkpoint.checkout(workspace_id=conversation.conversation_id.workspace)
-                except Busy:
+                except (Busy, WorldContentConflict, WorldUpdatePending):
                     # No provider has received the source, so the turn never
-                    # happened: its replay after contention starts it afresh.
+                    # happened: its replay starts it afresh once the world is
+                    # free or the checkout can be prepared. Every caller reads
+                    # these as "not now"; an interrupted turn here would turn
+                    # that deferral into a hold nobody was told about.
                     if not keep_unclaimed:
                         self._state.withdraw_turn(turn.turn_id)
                     withdrawn = True
@@ -467,6 +472,20 @@ class ConversationService:
         return self._state.end_unowned_claim(
             TurnId(event_id),
             "no execution remained and no reply was retained; the checkout keeps its work")
+
+    def discard_workspace(self, owner: ConversationId) -> bool:
+        """Clear an owner's checkout of work that is over, so its next turn starts clean.
+
+        Refused while a turn of this owner holds the checkout or awaits
+        capture or acceptance there: that work is still in hand.
+        """
+        if not isinstance(self._workspace, WorldTurnCheckpoint):
+            return False
+        held = [*self._state.claimed_turns(), *self._state.pending_turns()]
+        if any(row["conversation_id"] == str(owner) for row in held):
+            raise ConversationBusy(f"{owner} still holds its checkout")
+        with self._capture_lease(owner):
+            return self._workspace.discard(workspace_id=owner.workspace)
 
     def _claimed(self, event_id: str) -> sqlite3.Row | None:
         return next((row for row in self._state.claimed_turns() if row["turn_id"] == event_id), None)
