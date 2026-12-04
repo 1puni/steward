@@ -124,6 +124,19 @@ print(str(path))
 '''
 
 
+def tool_server_patches(request: RuntimeRequest) -> list[dict]:
+    """One client per tool server the instance declared for this run.
+
+    The launch home carries only the instance's patch file, so these and the
+    harness's own are the run's servers. A declared server that fails to start
+    costs the run that server, as it does under the other providers.
+    """
+    return [{'insert': [{'id': 'tool-server-' + server.name, 'name': '@deepseek-ai/dsh-mcp-client',
+                         'config': {'serverName': server.name, 'transport': 'stdio', **server.launch(),
+                                    'failOnStartupError': False, 'reconnect': {'enabled': False}}}]}
+            for server in request.tool_servers]
+
+
 class DeepSeekRuntime:
     family = 'deepseek'
     capabilities = ProviderCapabilities()  # Headless has no live input or image transport.
@@ -186,6 +199,7 @@ class DeepSeekRuntime:
                     'config': {'serverName': 'steward_tasks', 'transport': 'stdio',
                         **server_config(request.task_call_socket, request.task_call_operations),
                         'failOnStartupError': True, 'reconnect': {'enabled': False}}}]})
+            patch.extend(tool_server_patches(request))
             prepared = self._controller.broker.run(
                 [self._controller.broker.python_executable, '-I', '-c', _PREPARE_PATCH],
                 cwd=request.cwd, timeout=min(30, workspace.remaining_request(request).timeout_seconds or 30),

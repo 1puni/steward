@@ -275,6 +275,18 @@ def test_the_native_codex_accepts_the_composed_arguments(tmp_path) -> None:
     assert "result" in json.loads(started.stdout.splitlines()[0]), started.stderr
 
 
+def test_deepseek_launch_patch_adds_one_client_per_declared_server(tmp_path) -> None:
+    from steward_harness.runtime.providers.deepseek import tool_server_patches
+    assert tool_server_patches(request(tmp_path, "deepseek")) == []
+    browser, broker = tool_server_patches(request(tmp_path, "deepseek", tool_servers=(BROWSER, BROKER)))
+    client, = browser["insert"]
+    assert client["id"] == "tool-server-browser" and client["name"] == "@deepseek-ai/dsh-mcp-client"
+    assert client["config"] == {
+        "serverName": "browser", "transport": "stdio", "command": BROWSER.command,
+        "args": list(BROWSER.args), "failOnStartupError": False, "reconnect": {"enabled": False}}
+    assert broker["insert"][0]["config"]["serverName"] == "broker"
+
+
 def test_text_only_inference_takes_no_tool_servers(tmp_path) -> None:
     with pytest.raises(ValueError, match="tool-free"):
         request(tmp_path, "claude", text_only=True, tool_servers=(BROWSER,))

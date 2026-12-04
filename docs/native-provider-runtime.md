@@ -413,8 +413,8 @@ declines the run, and the next configured provider takes it, when
   would reach or break the declared command. Remove the entry from the Codex
   configuration when declaring a server of that name.
 
-DeepSeek loads the harness's server and its instance patch file only; declared
-servers are not yet passed to it.
+DeepSeek's launch home carries only the instance's patch file; the harness adds
+its own server and one client per declared server to the launch patch.
 
 At startup the controller logs once, per provider, what its home and account
 hold that no execution is offered: servers registered in the home that are not
