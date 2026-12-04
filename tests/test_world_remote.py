@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from steward_harness.attempts import Held
-from steward_harness.config.schema import UntrustedExecutionConfig, WorldConfig
+from steward_harness.config.schema import StewardConfig, UntrustedExecutionConfig
 from steward_harness.git_reconcile import ResolverTurn
 from steward_harness.git_transport import ControllerGitTransport, GitTransportError
 from steward_harness.lease import Lease
@@ -249,6 +249,9 @@ def test_world_without_remote_does_not_converge(setup) -> None:
 
 
 def test_world_remote_config_validates_branch() -> None:
-    assert WorldConfig(root="/srv/world", remote_url="git@github.com:o/w.git").branch == "main"
+    def world(**fields):
+        return StewardConfig.model_validate(dict(identity=dict(name="t", slug="t"), world=dict(
+            root="/srv/world", remote_url="git@github.com:o/w.git", **fields)))
+    assert world().repositories["world"].default_branch == "main"
     with pytest.raises(ValidationError):
-        WorldConfig(root="/srv/world", remote_url="git@github.com:o/w.git", branch="-x")
+        world(branch="-x")

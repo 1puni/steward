@@ -20,8 +20,8 @@ provider:
 controller:
   workers: 8
   health_bind: 127.0.0.1:8420
-world:
-  root: /home/steward/world
+conversations:
+  repository: world
 telegram:
   token_path: /etc/steward/telegram-token
   chat_id: -1001234567890
@@ -29,6 +29,9 @@ telegram:
   topics: {steward: 0}
   inbound_media_dir: /var/lib/steward-inbound
 repositories:
+  world:
+    path: /home/steward/world
+    remote_url: null
   app:
     path: /home/steward/repos/app
     remote_url: ssh://git@github.com/YOUR-OWNER/app.git
