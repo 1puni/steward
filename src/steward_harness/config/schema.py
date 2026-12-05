@@ -230,8 +230,20 @@ class RepositoryConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     path: str
-    remote_url: str
+    # Explicitly null for a repository that is only ever local: conversations
+    # may still write it, but tasks, targets and publication need a remote.
+    remote_url: str | None
+    conversation_only: bool = False
     default_branch: str = "main"
+    # The workspace-write procedure that resolves a conversation merge conflict.
+    reconcile: str | None = None
+    # Optional pre-created directory whose `world.lock` the controller shares
+    # with external writers. Set it only when another process already
+    # serializes writes to this checkout.
+    lock_dir: str | None = None
+    # Where conversation turns keep their retained checkouts of this
+    # repository. Defaults to `provider.workdir/sessions/<repository>`.
+    session_workdir: str | None = None
     upstream: UpstreamConfig | None = None
     gates: tuple[CommandSpec, ...] = ()
     requires: tuple[str, ...] = ()
@@ -239,9 +251,33 @@ class RepositoryConfig(BaseModel):
     @model_validator(mode="after")
     def validates_path(self) -> "RepositoryConfig":
         _require_bounded_absolute("repository path", self.path)
-        validate_git_remote_url(self.remote_url, allow_local=True)
+        if self.remote_url is not None:
+            validate_git_remote_url(self.remote_url, allow_local=True)
+        for label in ("lock_dir", "session_workdir"):
+            if (value := getattr(self, label)) is not None:
+                _require_bounded_absolute(f"repository {label}", value)
         validate_git_branch(self.default_branch)
+        if self.remote_url is None and (self.upstream or self.gates or self.requires):
+            raise ValueError("upstream sources and publication checks require a repository remote")
         return self
+
+    def lock_path(self, name: str, state_db: str | Path) -> Path:
+        """The conversation lease file: the process takes it, the boundary protects it."""
+        if self.lock_dir is not None:
+            return Path(self.lock_dir) / "world.lock"
+        state = Path(state_db)
+        return state.parent / f".{state.name}.{name}.lock"
+
+
+class ConversationConfig(BaseModel):
+    """Which configured repository operator conversations write.
+
+    Trusted configuration: a model call cannot choose another destination.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    repository: str
 
 
 class TelegramAdapterCommandConfig(BaseModel):
@@ -463,41 +499,22 @@ class ProviderConfig(BaseModel):
         return (self.default_family, *self.fallback_families)
 
 
-#: The controller store name of the world's remote transport.
-WORLD_TRANSPORT = "world"
-
-
 class WorldConfig(BaseModel):
-    """Configured Git-world cognitive storage."""
+    """The former `world:` block, read only to normalize it into a repository.
+
+    An installation's existing configuration keeps loading: `StewardConfig`
+    turns it into `repositories.world` plus `conversations.repository: world`,
+    with the same transport name, checkout, lock and retained session
+    location, so unfinished turns recover over exactly the same Git objects.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     root: str = "/var/lib/steward/world"
     reconcile: str | None = None
-    # Optional shared controller-owned lock directory. Set this only when an
-    # external process already serializes writes to the same Git world.
     lock_dir: str | None = None
-    # Optional remote the world exchanges with every pass: other writers push
-    # there, and every accepted turn is published there.
     remote_url: str | None = None
     branch: str = "main"
-
-    @model_validator(mode="after")
-    def validates_paths(self) -> "WorldConfig":
-        _require_bounded_absolute("world root", self.root)
-        if self.lock_dir is not None:
-            _require_bounded_absolute("world lock_dir", self.lock_dir)
-        if self.remote_url is not None:
-            validate_git_remote_url(self.remote_url, allow_local=True)
-        validate_git_branch(self.branch)
-        return self
-
-    def lock_path(self, state_db: str | Path) -> Path:
-        """The world lease file: the process takes it, the boundary protects it."""
-        if self.lock_dir is not None:
-            return Path(self.lock_dir) / "world.lock"
-        state = Path(state_db)
-        return state.parent / f".{state.name}.world.lock"
 
 
 class IncidentPolicy(BaseModel):
@@ -707,6 +724,10 @@ class ProcedureRhythmConfig(BaseModel):
     offset: int = Field(default=0, ge=0)
     procedure: str
     input: str
+    # `conversation` runs the procedure as a turn in its own conversation over
+    # the input repository, accepted like an operator's; `task` (the default)
+    # admits ordinary task work over the input ref.
+    mode: Literal["task", "conversation"] = "task"
     owner: str | None  # Explicit null retains findings without delivery.
     workdir: str | None = None
     drive_tasks: bool = False
@@ -728,10 +749,10 @@ class ProcedureRhythmConfig(BaseModel):
 
     @model_validator(mode="after")
     def validates_workdir(self):
-        if self.sources and (self.input != "world" or self.workdir is not None):
+        if self.sources and (self.mode != "conversation" or self.workdir is not None):
             raise ValueError("rhythm sources apply only to world rhythms")
         if self.watch is not None:
-            if self.input != "world" or self.workdir is not None:
+            if self.mode != "conversation" or self.workdir is not None:
                 raise ValueError("rhythm watch applies only to world rhythms")
             _require_bounded_absolute("rhythm watch", self.watch)
         if any(not source.strip() or source != source.strip()
@@ -745,7 +766,7 @@ class ProcedureRhythmConfig(BaseModel):
             raise ValueError("rhythm requires exactly one of schedule or after")
         if self.offset and not (isinstance(self.schedule, int) and self.offset < self.schedule):
             raise ValueError("rhythm offset requires an interval schedule longer than it")
-        if self.guard is not None and not (isinstance(self.schedule, int) and self.input != "world"):
+        if self.guard is not None and not (isinstance(self.schedule, int) and self.mode != "conversation"):
             raise ValueError("rhythm guard applies only to an interval task rhythm")
         for path in self.paths:
             parts = PurePosixPath(path).parts
@@ -760,6 +781,14 @@ class TargetConfig(BaseModel):
     driver: str
     requires: tuple[str, ...] = ()
     timeout_seconds: int = Field(default=300, ge=1, le=3600)
+
+
+def _plain(item):
+    return item.model_dump() if isinstance(item, BaseModel) else dict(item)
+
+
+def _field(item, name):
+    return getattr(item, name, None) if isinstance(item, BaseModel) else item.get(name)
 
 
 class StewardConfig(BaseModel):
@@ -777,7 +806,7 @@ class StewardConfig(BaseModel):
     incident_policy: IncidentPolicy = IncidentPolicy()
     provider: ProviderConfig = ProviderConfig()
     telegram: TelegramConfig | None = None
-    world: WorldConfig | None = None
+    conversations: ConversationConfig | None = None
     desk: DeskConfig | None = None
     repositories: dict[str, RepositoryConfig] = Field(default_factory=dict)
     pipelines: dict[str, PipelineConfig] = Field(default_factory=dict)
@@ -796,6 +825,51 @@ class StewardConfig(BaseModel):
                 else kind is not None and getattr(server, kind))
         )
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalizes_legacy_world(cls, value):
+        """Read a `world:` block as the repository it always was.
+
+        The transport name, checkout, lock and retained session location are
+        kept exactly, so an unfinished turn recovers over the same Git objects
+        and an external writer keeps sharing the same lock. Serialized
+        configuration has no world block; `input: world` rhythms become
+        conversation rhythms over that repository's default branch.
+        """
+        if not isinstance(value, dict) or ("world" not in value and not any(
+                _field(rhythm, "input") == "world" for rhythm in (value.get("rhythms") or {}).values())):
+            return value
+        value = dict(value)
+        legacy = value.pop("world", None)
+        if legacy is not None:
+            world = WorldConfig.model_validate(legacy)
+            if value.get("conversations"):
+                raise ValueError("configure either a legacy world or conversations, not both")
+            repositories = {name: _plain(repository)
+                            for name, repository in (value.get("repositories") or {}).items()}
+            if "world" in repositories:
+                raise ValueError("a legacy world needs the repository name 'world' for itself")
+            if any(Path(repository["path"]) == Path(world.root) for repository in repositories.values()):
+                raise ValueError("a legacy world cannot also be a managed repository; "
+                                 "name that repository in conversations instead")
+            workdir = _field(value.get("provider") or {}, "workdir") or ProviderConfig().workdir
+            repositories["world"] = dict(
+                path=world.root, remote_url=world.remote_url, default_branch=world.branch, conversation_only=True,
+                reconcile=world.reconcile, lock_dir=world.lock_dir,
+                session_workdir=str(Path(workdir) / "world-turns"))
+            value.update(repositories=repositories, conversations={"repository": "world"})
+        rhythms = {}
+        for name, rhythm in (value.get("rhythms") or {}).items():
+            if _field(rhythm, "input") == "world":
+                bound = _field(value.get("conversations") or {}, "repository")
+                if bound is None:
+                    raise ValueError("world rhythm requires a configured world")
+                branch = _field((value.get("repositories") or {}).get(bound) or {}, "default_branch") or "main"
+                rhythm = _plain(rhythm) | dict(input=f"repositories/{bound}/{branch}", mode="conversation")
+            rhythms[name] = rhythm
+        value["rhythms"] = rhythms
+        return value
+
     @model_validator(mode="after")
     def validates_cross_references(self) -> "StewardConfig":
         for name, server in self.tool_servers.items():
@@ -805,12 +879,8 @@ class StewardConfig(BaseModel):
             for procedure in server.procedures:
                 if procedure not in self.procedures:
                     raise ValueError(f"tool server {name} names an unknown procedure {procedure!r}")
-        if self.world and self.world.remote_url is not None:
-            if WORLD_TRANSPORT in self.repositories:
-                raise ValueError(f"repository name {WORLD_TRANSPORT!r} is reserved for the world remote")
-            if any(Path(repository.path) == Path(self.world.root)
-                   for repository in self.repositories.values()):
-                raise ValueError("a world with a remote cannot also be a managed repository")
+        if self.conversations is not None and self.conversations.repository not in self.repositories:
+            raise ValueError(f"conversations name unknown repository {self.conversations.repository!r}")
         if (self.desk and self.desk.provider is not None
                 and self.desk.provider not in self.provider.family_order):
             raise ValueError("desk provider must be in provider.family_order")
@@ -828,17 +898,20 @@ class StewardConfig(BaseModel):
                         f"procedure {name} models list names unprovisioned provider {provider!r}")
         for binding in (*self.rhythms.values(), *self.targets.values()):
             reference = binding.input if isinstance(binding, ProcedureRhythmConfig) else binding.ref
-            if reference == "world" and isinstance(binding, ProcedureRhythmConfig):
-                continue
             parts = reference.split("/", 2)
             if len(parts) != 3 or parts[0] != "repositories" or parts[1] not in self.repositories:
                 raise ValueError(f"unknown configured input {reference!r}")
             validate_git_branch(parts[2])
+            conversation = isinstance(binding, ProcedureRhythmConfig) and binding.mode == "conversation"
+            if not conversation and self.repositories[parts[1]].conversation_only:
+                raise ValueError(f"task and target input cannot name a conversation-only repository: {reference}")
+            if not conversation and self.repositories[parts[1]].remote_url is None:
+                raise ValueError(f"task and target input {reference!r} requires a repository remote")
         for rhythm in self.rhythms.values():
             if rhythm.procedure not in self.procedures:
                 raise ValueError("rhythm names an unknown procedure")
-            if rhythm.repair is not None and (rhythm.input != "world"
-                                              or rhythm.repair not in self.repositories):
+            if rhythm.repair is not None and (rhythm.mode != "conversation"
+                                              or rhythm.repair not in self.task_repositories):
                 raise ValueError("rhythm repair names a configured repository for a world rhythm")
             # A held run is observed only when it runs: a policy that needs more
             # failures than the held attempts make would never admit a repair.
@@ -848,13 +921,17 @@ class StewardConfig(BaseModel):
                 raise ValueError(
                     f"rhythm repair needs an incident policy that reaches repair within "
                     f"{HELD_CONTINUATIONS + 1} failures (confirm_after_failures + transient_retries)")
-            if rhythm.input == "world":
+            if rhythm.mode == "conversation":
                 if rhythm.workdir is not None:
                     raise ValueError("a world rhythm takes no organisation workdir")
-                # A world rhythm is an ordinary world turn: it writes the world
-                # through the same checkpoint, so it needs one and needs to write.
-                if self.world is None:
+                # A world rhythm is an ordinary world turn: it writes its
+                # repository through the same checkpoint as a conversation,
+                # so it needs that checkpoint and needs to write.
+                _, repository, branch = rhythm.input.split("/", 2)
+                if self.conversations is None or repository != self.conversations.repository:
                     raise ValueError("world rhythm requires a configured world")
+                if branch != self.repositories[repository].default_branch:
+                    raise ValueError("world rhythm input must be its repository's default branch")
                 if self.procedures[rhythm.procedure].access != "workspace-write":
                     raise ValueError("world rhythm requires a workspace-write procedure")
                 if rhythm.after is None and not isinstance(rhythm.schedule, int):
@@ -873,7 +950,7 @@ class StewardConfig(BaseModel):
                     # ref or task; a prefix naming neither would silence it.
                     root, _, rest = path.partition("/")
                     repository = rest.partition("/")[0]
-                    if not (root == "tasks" or (root == "repositories" and repository in self.repositories)):
+                    if not (root == "tasks" or (root == "repositories" and repository in self.task_repositories)):
                         raise ValueError(f"organisation rhythm path must name tasks/ or a "
                                          f"configured repositories/<name>: {path!r}")
             if rhythm.owner is not None:
@@ -886,16 +963,23 @@ class StewardConfig(BaseModel):
         for name, rhythm in self.rhythms.items():
             chain = [name]
             while (predecessor := self.rhythms[chain[-1]].after) is not None:
-                if predecessor not in self.rhythms or self.rhythms[predecessor].input != "world":
+                if predecessor not in self.rhythms or self.rhythms[predecessor].mode != "conversation":
                     raise ValueError(f"rhythm {chain[-1]} must follow a configured world rhythm")
                 if predecessor in chain:
                     raise ValueError("rhythm after chain is a cycle: " + " > ".join((*chain, predecessor)))
                 chain.append(predecessor)
-        if self.world and self.world.reconcile:
-            procedure = self.procedures.get(self.world.reconcile)
-            if procedure is None or procedure.access != "workspace-write":
-                raise ValueError("world reconciliation must name a workspace-write procedure")
-        for repository in self.repositories.values():
+        for name, repository in self.repositories.items():
+            if repository.conversation_only and (name not in self.conversation_repositories
+                    or repository.gates or repository.requires or repository.upstream):
+                raise ValueError("a conversation-only repository must bind conversations and has no task policy")
+            if name not in self.conversation_repositories and (
+                    repository.reconcile or repository.lock_dir or repository.session_workdir):
+                raise ValueError(f"reconcile, lock_dir and session_workdir apply only to a "
+                                 f"conversation repository, not {name!r}")
+            if repository.reconcile is not None:
+                procedure = self.procedures.get(repository.reconcile)
+                if procedure is None or procedure.access != "workspace-write":
+                    raise ValueError("repository reconciliation must name a workspace-write procedure")
             for requirement in repository.requires:
                 if requirement not in self.procedures or self.procedures[requirement].access != "read-only":
                     raise ValueError("publication requirements must name read-only procedures")
@@ -907,8 +991,9 @@ class StewardConfig(BaseModel):
                 if requirement not in self.procedures or self.procedures[requirement].access != "read-only":
                     raise ValueError("target requirements must name read-only procedures")
         git_roots = [Path(repo.path).resolve() for repo in self.repositories.values()]
-        if self.world is not None:
-            git_roots.append(Path(self.world.root).resolve())
+        sessions = [Path(self.session_workdir(name)).resolve() for name in self.conversation_repositories]
+        if len(sessions) != len(set(sessions)):
+            raise ValueError("repository session workdirs must be distinct")
         for path in (*[Path(p.instructions).resolve() for p in self.procedures.values()],
                      *[Path(t.driver).resolve() for t in self.targets.values()]):
             if any(path == root or root in path.parents for root in git_roots):
@@ -928,6 +1013,8 @@ class StewardConfig(BaseModel):
             prior = repository_paths.setdefault(str(Path(repository.path).resolve()), repository_name)
             if prior != repository_name:
                 raise ValueError(f"repositories {prior!r} and {repository_name!r} share a working repository")
+            if repository.remote_url is None:
+                continue
             target = (repository.remote_url, repository.default_branch)
             prior = publication_targets.setdefault(target, repository_name)
             if prior != repository_name:
@@ -947,11 +1034,26 @@ class StewardConfig(BaseModel):
                 raise ValueError(
                     f"pipeline name {pipeline_name!r} must be a simple slug"
                 )
-            if pipeline.repository not in self.repositories:
+            if pipeline.repository not in self.task_repositories:
                 raise ValueError(
                     f"pipeline {pipeline_name!r} references unknown repository {pipeline.repository!r}"
                 )
         return self
+
+    @property
+    def conversation_repositories(self) -> set[str]:
+        """Repositories that conversation turns write through a checkpoint."""
+        return {self.conversations.repository} if self.conversations else set()
+
+    @property
+    def task_repositories(self) -> set[str]:
+        return {name for name, repo in self.repositories.items()
+                if repo.remote_url is not None and not repo.conversation_only}
+
+    def session_workdir(self, repository: str) -> str:
+        """Where conversation turns keep their checkouts of this repository."""
+        return (self.repositories[repository].session_workdir
+                or str(Path(self.provider.workdir) / "sessions" / repository))
 
     def _validate_controller_paths(self) -> None:
         """Keep controller authority outside model-writable filesystem roots."""
@@ -974,9 +1076,7 @@ class StewardConfig(BaseModel):
         }
         if self.execution.home is not None:
             writable_roots.add(_absolute_path(self.execution.home))
-        world = self.world
-        if world is not None:
-            writable_roots.add(_absolute_path(world.root))
+        writable_roots.update(_absolute_path(self.session_workdir(name)) for name in self.conversation_repositories)
 
         private_files = {"provider.state_db": _absolute_path(self.provider.state_db)}
         if telegram is not None:
@@ -987,8 +1087,9 @@ class StewardConfig(BaseModel):
                 private_files["telegram.inbound_media_dir"] = _absolute_path(
                     telegram.inbound_media_dir
                 )
-        if world is not None and world.lock_dir is not None:
-            private_files["world.lock_dir"] = _absolute_path(world.lock_dir)
+        for name, repository in self.repositories.items():
+            if repository.lock_dir is not None:
+                private_files[f"repositories.{name}.lock_dir"] = _absolute_path(repository.lock_dir)
 
         for label, path in private_files.items():
             for root in writable_roots:
@@ -1010,5 +1111,7 @@ class StewardConfig(BaseModel):
         return (
             self.execution.user is not None
             or self.telegram is not None
-            or bool(self.repositories)
+            # A repository with a remote is published with credentials the
+            # agent must never hold; a local-only one is just a directory.
+            or bool(self.task_repositories)
         )

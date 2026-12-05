@@ -206,7 +206,7 @@ The [uv cache tests](../tests/test_uv_cache_cap.py) hold these boundaries.
 
 Repository rhythms create ordinary procedure tasks over captured inputs. One run
 per interval and no overlap with incomplete runs are derived from accepted task
-records. Rhythms configured with `input: world` instead run through conversation
+records. Rhythms configured with `mode: conversation` instead run through conversation
 world-turn acceptance, keyed by rhythm and interval; an interrupted world turn
 holds that interval for explicit continuation. See [rhythms](rhythms.md), the
 [convergence journeys](../tests/test_rewrite_convergence.py) and

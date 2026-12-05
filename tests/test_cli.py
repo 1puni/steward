@@ -219,6 +219,24 @@ def task_add(tmp_path):
             "--title", "Settings", "--owner", "telegram:123", "--brief-file", str(brief)]
 
 
+@pytest.mark.parametrize("local_only", [False, True])
+def test_task_add_rejects_a_repository_without_task_admission(task_add, tmp_path, capsys, local_only):
+    import yaml
+
+    path = tmp_path / "steward.yaml"
+    config = yaml.safe_load(path.read_text())
+    if local_only:
+        config["repositories"]["notes"] = {"path": str(tmp_path / "notes"), "remote_url": None}
+        repository = "notes"
+    else:
+        config["world"] = {"root": str(tmp_path / "world"), "remote_url": "https://example.invalid/world.git"}
+        repository = "world"
+    path.write_text(yaml.safe_dump(config))
+    assert cli.main([*task_add, "--repository", repository]) == 1
+    assert "does not take tasks" in capsys.readouterr().err
+    assert not (tmp_path / "state.db.tasks.git").exists()
+
+
 def test_task_add_persists_operator_request(task_add, tmp_path, capsys):
     from steward_harness.state import TaskId, TaskOriginKind
     from steward_harness.task_store import GitTaskStore

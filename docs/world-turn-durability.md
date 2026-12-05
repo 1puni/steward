@@ -26,10 +26,11 @@ between application and SQL acceptance needs no application record.
 
 ## Execution and ownership
 
-A conversation service binds one workspace: a configured world checkpoint, or
-a read-only nonworld directory. Individual calls cannot replace that boundary.
-Conversations and task-result assessments use this service. Rhythms run as
-procedure tasks, not conversation turns.
+A conversation service binds one workspace: the checkpoint of the configured
+[conversation repository](repository-bindings.md), or a read-only nonworld
+directory. Individual calls cannot replace that boundary. Conversations,
+task-result assessments and `mode: conversation` rhythms use this service;
+other rhythms run as procedure tasks.
 
 One root execution owns its candidate writer. Further native inputs link to
 that execution and retain `accepted`, `rejected` or `unresolved` delivery

@@ -106,7 +106,7 @@ rhythm observation or confirmed incident
 ```
 
 A rhythm may maintain the steward world directly and may propose harness work; probe
-policy retains self-healing authority. Merely placing executable files in `world.root`
+policy retains self-healing authority. Merely placing executable files in the world repository
 does not grant a rhythm permission to publish or restart the service. The harness
 repository must be configured under `repositories`, and an operator-triggered rollout
 uses `/git target <name>`. The observed default branch drives automatic

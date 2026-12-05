@@ -72,9 +72,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
     for name, pipeline in config.pipelines.items():
         probe = pipeline.probe.type
         print(f"  pipeline {name}: probe={probe} repair={pipeline.repair_mode.value}")
-    if config.world is not None:
-        # Rhythms are files on the world's default branch, not configuration;
-        # `check` validates the config it was handed, and does not read a world.
+    if config.conversations is not None:
+        print(f"  conversations: repository {config.conversations.repository}")
+    if config.rhythms:
         print(f"  rhythms: {len(config.rhythms)} configured procedures")
     return 0
 
@@ -113,9 +113,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_task_add(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
-        repository = config.repositories.get(args.repository)
-        if repository is None:
+        if args.repository not in config.repositories:
             raise ValueError(f"unknown repository: {args.repository}")
+        if args.repository not in config.task_repositories:
+            raise ValueError(f"repository {args.repository!r} does not take tasks")
         owner = ConversationId(args.owner)
         if owner.owner_kind != "conversation" or not owner.reference.strip():
             raise ValueError("task reply owner must be a telegram or desk conversation")
