@@ -49,6 +49,20 @@ and fast-forwards a clean default-branch checkout. The conversation repository h
 acceptance under its own lease, and accepted turns waiting to be published are
 not drift.
 
+## Gates and reviews
+
+A conversation repository's `gates` and `requires` hold its turns to the same
+publication policy as its tasks, through the same gate runner and review
+procedures. They run on a turn's exact revision before it is applied, keeping
+the turn's own commit rather than collapsing it as a task outcome is. A failed
+gate or a review still owed keeps the candidate, retained and unapplied, and
+acceptance is asked again after a wait; the model's work is never repeated.
+The exchange checks what it publishes again before the push, because writers
+that share the checkout's lock commit without passing acceptance. Without gates
+or reviews, nothing runs and publication is a plain compare-and-swap push.
+
+## Local repositories
+
 A repository may set `remote_url: null` to keep conversation storage local. It
 then has no transport, takes no tasks or targets, and cannot carry gates,
 reviews or an upstream. Repositories that admit tasks require a separate execution identity.

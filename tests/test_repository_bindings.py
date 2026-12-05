@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -11,9 +14,10 @@ from steward_harness.config.schema import StewardConfig, UntrustedExecutionConfi
 from steward_harness.conversations import ConversationService
 from steward_harness.daemon import StewardDaemon
 from steward_harness.git_transport import controller_transport
+from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.state import StateDatabase
-from steward_harness.world.turn_checkpoint import WorldContentConflict
+from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
 from test_world_durability import EditingCognition
 from test_world_remote import _commit, _git
 
@@ -30,13 +34,13 @@ def _repository(root: Path, name: str) -> dict:
     return dict(path=str(checkout), remote_url=str(remote))
 
 
-def _bound(tmp_path: Path):
+def _bound(tmp_path: Path, **policy):
     work = tmp_path / "work"
     work.mkdir()
     config = StewardConfig.model_validate(dict(
         identity=IDENTITY,
         provider=dict(workdir=str(work), state_db=str(tmp_path / "state" / "state.db")),
-        repositories=dict(notes=_repository(tmp_path, "notes"), app=_repository(tmp_path, "app")),
+        repositories=dict(notes=_repository(tmp_path, "notes") | policy, app=_repository(tmp_path, "app")),
         conversations=dict(repository="notes"),
     ))
     state = StateDatabase(config.provider.state_db)
@@ -175,3 +179,103 @@ def test_a_reader_leaves_the_conversation_checkout_to_its_acceptance(tmp_path):
     assert checkpoint.converge() is None
     assert _git("rev-parse", "HEAD", cwd=notes) == published
     assert unpublished == []
+
+
+def _gated(tmp_path, **policy):
+    """The daemon's wiring: the repository's own publication policy checks its turns."""
+    config, state, checkpoint = _bound(tmp_path, **policy)
+    reconciler = RepositoryReconciler(
+        state=state, repositories=config.repositories, transports={"notes": checkpoint.transport},
+        worktrees_root=tmp_path / "work" / "gates", broker=checkpoint.broker)
+    checkpoint.validate_revision = lambda candidate, base: reconciler.validate_revision(
+        "notes", candidate, base)
+    checkpoint.publish_revision = lambda candidate, base: reconciler.publish_revision(
+        "notes", candidate, base)
+    cognition = EditingCognition()
+    cognition.submit = False
+    service = ConversationService(state, cognition, provider_order=("codex",), profile="balanced",
+                                  workspace=checkpoint, timeout_seconds=30)
+    return config, state, checkpoint, reconciler, service, cognition
+
+
+def _turn(service, event):
+    return service.run_turn(transport="desk", transport_key="operator", source_event_key=event,
+                            operator_id="operator", text="Write it down.")
+
+
+def _published(config):
+    return _git("rev-parse", "main", cwd=Path(config.repositories["notes"].remote_url))
+
+
+def _wait_out_backoff(monkeypatch, seconds=3):
+    """A gate or review that said "not yet" is asked again after a wait, not on every pass."""
+    later = time.time() + seconds
+    monkeypatch.setattr("steward_harness.attempts.time.time", lambda: later)
+
+
+def test_a_failing_gate_keeps_a_turn_out_of_its_repository_until_it_passes(tmp_path, monkeypatch):
+    gate = tmp_path / "gate.py"
+    gate.write_text("raise SystemExit(1)\n")
+    config, state, checkpoint, _, service, cognition = _gated(
+        tmp_path, gates=[dict(argv=[sys.executable, str(gate)])])
+    before = checkpoint.world.input_cursor()
+    with pytest.raises(WorldUpdatePending, match="Gate failed"):
+        _turn(service, "blocked")
+    assert checkpoint.world.input_cursor() == before
+    assert len(state.pending_turns()) == 1
+    gate.write_text("# Repaired.\n")
+    with pytest.raises(WorldUpdatePending, match="waits"):
+        service.accept_prepared(state.pending_turns()[0]["turn_id"])
+    _wait_out_backoff(monkeypatch)
+    service.accept_prepared(state.pending_turns()[0]["turn_id"])
+    assert checkpoint.world.input_cursor() != before
+    assert checkpoint.converge() == checkpoint.world.input_cursor() == _published(config)
+    assert cognition.calls == 1  # Acceptance is recovered; the model's work is never repeated.
+
+
+@pytest.mark.parametrize("move_before_acceptance,remove_policy", [(False, False), (True, False), (True, True)])
+def test_a_required_review_is_owed_before_acceptance_and_again_before_publication(
+        tmp_path, monkeypatch, move_before_acceptance, remove_policy):
+    config, state, checkpoint, reconciler, service, cognition = _gated(tmp_path)
+    reconciler.repositories["notes"] = config.repositories["notes"].model_copy(
+        update={"requires": ("review",)})
+    verdict, calls = [None], []
+    reconciler.procedures = SimpleNamespace(require=lambda *args: calls.append(args) or verdict[0])
+    before = checkpoint.world.input_cursor()
+    if move_before_acceptance:
+        def advance(_):
+            _commit(checkpoint.world.root, "concurrent.txt", "from another turn")
+        cognition.before_return = advance
+    with pytest.raises(WorldUpdatePending, match="required procedure evidence"):
+        _turn(service, "reviewed")
+    assert (checkpoint.world.input_cursor() != before) == move_before_acceptance
+    if move_before_acceptance:
+        # A retry must use the retained object, even if a fresh rebase could
+        # coincidentally reproduce its SHA in this wall-clock second.
+        monkeypatch.setattr(checkpoint, "_add_worktree", lambda *args: pytest.fail("repeated rebase"))
+    if remove_policy:
+        checkpoint.validate_revision = checkpoint.publish_revision = None
+    verdict[0] = ""
+    _wait_out_backoff(monkeypatch)
+    service.accept_prepared(state.pending_turns()[0]["turn_id"])
+    head = checkpoint.world.input_cursor()
+    assert checkpoint.converge() == head == _published(config)
+    # Refused, accepted, then checked again for publication, always for this repository.
+    assert [(call[1], call[2]) for call in calls] == [("notes", head)] * (1 if remove_policy else 3)
+    with state.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM turn_integrations").fetchone()[0] == 0
+    assert not _git("for-each-ref", "refs/steward/turn-integrations", cwd=checkpoint.world.root)
+    assert cognition.calls == 1
+
+
+def test_an_unaccepted_local_commit_is_not_published_past_a_failing_gate(tmp_path):
+    gate = tmp_path / "gate.py"
+    gate.write_text("from pathlib import Path\nraise SystemExit(Path('stray.md').exists())\n")
+    config, state, checkpoint, _, _, _ = _gated(
+        tmp_path, gates=[dict(argv=[sys.executable, str(gate)])])
+    before = _published(config)
+    # An external writer sharing the checkout committed without acceptance.
+    _commit(Path(config.repositories["notes"].path), "stray.md", "unchecked\n")
+    with pytest.raises(WorldUpdatePending, match="Gate failed"):
+        checkpoint.converge()
+    assert _published(config) == before

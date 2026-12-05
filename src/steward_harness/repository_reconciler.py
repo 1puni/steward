@@ -16,6 +16,7 @@ from steward_harness.git_transport import (
 )
 from steward_harness.landing.merger import (
     PromotionEngine,
+    Tested,
     ValidationFailure,
     publish,
 )
@@ -25,6 +26,7 @@ from steward_harness.state import StateDatabase, TaskId
 from steward_harness.task_lock import task_lock
 from steward_harness.lease import Busy
 from steward_harness.task_store import Task, TaskWorkConflict
+from steward_harness.world.turn_checkpoint import WorldUpdatePending
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +51,45 @@ class RepositoryReconciler:
         self.transports = dict(transports)
         self.worktrees_root = worktrees_root.resolve()
         self.broker = broker
+
+    def validate_revision(self, name: str, candidate: str, base: str, *, retain: bool = False) -> Tested:
+        """The repository's gates and required reviews, for a revision that is not a task's.
+
+        Conversation turns are checked here before acceptance, and what their
+        exchange publishes is checked again here before the push: external
+        writers that share the checkout's lock never passed acceptance. A
+        failure or a pending review keeps the candidate and is asked again.
+        """
+        repository, transport = self.repositories[name], self.transports[name]
+        prepared = PromotionEngine(repository, self.worktrees_root, transport=transport,
+                                   execution_broker=self.broker).test_revision(candidate, base, retain=retain)
+        try:
+            if isinstance(prepared, ValidationFailure):
+                raise WorldUpdatePending(prepared.reason)
+            if repository.requires:
+                if self.procedures is None:
+                    raise RuntimeError("publication procedure service is unavailable")
+                if not retain:
+                    # A review runs as a task over the candidate, so the store must hold it.
+                    base = transport.fetch()
+                    transport.import_candidate(repository.path, candidate, base, self.broker)
+                evidence = self.procedures.require(repository.requires, name, candidate, base)
+                if evidence is None or evidence:
+                    raise WorldUpdatePending(evidence or "awaiting required procedure evidence")
+        except BaseException:
+            transport.drop_candidate(candidate)
+            raise
+        if not retain:
+            transport.drop_candidate(candidate)
+        return prepared
+
+    def publish_revision(self, name: str, candidate: str, base: str) -> bool:
+        """Push a checked revision onto exactly `base`; True once the remote holds it."""
+        transport = self.transports[name]
+        try:
+            return publish(transport, self.validate_revision(name, candidate, base, retain=True))
+        finally:
+            transport.drop_candidate(candidate)
 
     def publish_repository(self, repository_name: str) -> TaskId | None:
         """Publish this repository's oldest unpublished candidate, if any.

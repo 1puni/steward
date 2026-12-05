@@ -28,7 +28,9 @@ between application and SQL acceptance needs no application record.
 
 A conversation service binds one workspace: the checkpoint of the configured
 [conversation repository](repository-bindings.md), or a read-only nonworld
-directory. Individual calls cannot replace that boundary. Conversations,
+directory. Individual calls cannot replace that boundary. The repository's
+[gates and reviews](repository-bindings.md#gates-and-reviews) apply before a
+revision is accepted. Conversations,
 task-result assessments and `mode: conversation` rhythms use this service;
 other rhythms run as procedure tasks.
 
