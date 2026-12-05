@@ -233,9 +233,9 @@ def test_a_failing_gate_keeps_a_turn_out_of_its_repository_until_it_passes(tmp_p
     assert cognition.calls == 1  # Acceptance is recovered; the model's work is never repeated.
 
 
-@pytest.mark.parametrize("move_before_acceptance", [False, True])
+@pytest.mark.parametrize("move_before_acceptance,remove_policy", [(False, False), (True, False), (True, True)])
 def test_a_required_review_is_owed_before_acceptance_and_again_before_publication(
-        tmp_path, monkeypatch, move_before_acceptance):
+        tmp_path, monkeypatch, move_before_acceptance, remove_policy):
     config, state, checkpoint, reconciler, service, cognition = _gated(tmp_path)
     reconciler.repositories["notes"] = config.repositories["notes"].model_copy(
         update={"requires": ("review",)})
@@ -253,13 +253,18 @@ def test_a_required_review_is_owed_before_acceptance_and_again_before_publicatio
         # A retry must use the retained object, even if a fresh rebase could
         # coincidentally reproduce its SHA in this wall-clock second.
         monkeypatch.setattr(checkpoint, "_add_worktree", lambda *args: pytest.fail("repeated rebase"))
+    if remove_policy:
+        checkpoint.validate_revision = checkpoint.publish_revision = None
     verdict[0] = ""
     _wait_out_backoff(monkeypatch)
     service.accept_prepared(state.pending_turns()[0]["turn_id"])
     head = checkpoint.world.input_cursor()
     assert checkpoint.converge() == head == _published(config)
     # Refused, accepted, then checked again for publication, always for this repository.
-    assert [(call[1], call[2]) for call in calls] == [("notes", head)] * 3
+    assert [(call[1], call[2]) for call in calls] == [("notes", head)] * (1 if remove_policy else 3)
+    with state.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM turn_integrations").fetchone()[0] == 0
+    assert not _git("for-each-ref", "refs/steward/turn-integrations", cwd=checkpoint.world.root)
     assert cognition.calls == 1
 
 

@@ -400,16 +400,13 @@ class WorldTurnCheckpoint:
     def _integration_ref(self, event_id: str) -> str:
         return "refs/steward/turn-integrations/" + hashlib.sha256(event_id.encode()).hexdigest()
 
-    def _accept_reviewed(self, event_id: str, candidate: str, head: str) -> None:
-        self.validate_revision(candidate, head)
-        self._apply_revision(candidate)
-        self._forget_integration(event_id)
-
     def _forget_integration(self, event_id: str) -> None:
-        with self.state.connect(write=True) as connection:
-            removed = connection.execute("DELETE FROM turn_integrations WHERE turn_id=?", (event_id,))
-        if removed.rowcount:
+        with self.state.connect() as connection:
+            present = connection.execute("SELECT 1 FROM turn_integrations WHERE turn_id=?", (event_id,)).fetchone()
+        if present:
             self._git(self.world.root, "update-ref", "-d", self._integration_ref(event_id))
+            with self.state.connect(write=True) as connection:
+                connection.execute("DELETE FROM turn_integrations WHERE turn_id=?", (event_id,))
 
     def _apply(self, event_id: str, finalize: Callable[[], object]) -> object:
         for _round in range(2):
@@ -425,14 +422,16 @@ class WorldTurnCheckpoint:
                         self.validate_revision(row["candidate_sha"], head)
                     self._apply_revision(row["candidate_sha"])
                     return finalize()
-                if self.validate_revision is not None:
-                    with self.state.connect() as connection:
-                        prior = connection.execute(
-                            "SELECT candidate FROM turn_integrations WHERE turn_id=? AND base=?",
-                            (event_id, head)).fetchone()
-                    if prior is not None:
-                        self._accept_reviewed(event_id, prior["candidate"], head)
-                        return finalize()
+                with self.state.connect() as connection:
+                    prior = connection.execute(
+                        "SELECT base, candidate FROM turn_integrations WHERE turn_id=?", (event_id,)).fetchone()
+                if prior is not None and prior["base"] == head:
+                    candidate = prior["candidate"]
+                    if self.validate_revision is not None:
+                        self.validate_revision(candidate, head)
+                    self._apply_revision(candidate)
+                    self._forget_integration(event_id)
+                    return finalize()
                 integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
                 self._add_worktree(integration, row["candidate_sha"])
             try:
@@ -460,9 +459,10 @@ class WorldTurnCheckpoint:
                         with self.state.connect(write=True) as connection:
                             connection.execute("INSERT OR REPLACE INTO turn_integrations VALUES (?, ?, ?)",
                                                (event_id, head, candidate))
-                        self._accept_reviewed(event_id, candidate, head)
-                    else:
-                        self._apply_revision(candidate)
+                        self.validate_revision(candidate, head)
+                    self._apply_revision(candidate)
+                    if prior is not None or self.validate_revision is not None:
+                        self._forget_integration(event_id)
                     return finalize()
             finally:
                 self._remove_worktree(integration)
