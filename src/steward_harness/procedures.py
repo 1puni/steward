@@ -139,8 +139,8 @@ def stale_intervals(runs, name, index, receipt, queued=frozenset()):
             return str(last.turn_id) in queued
         return (last.state == "interrupted"
                 and not (last.status_reason or "").startswith(SUPERSEDED_PREFIX))
-    return [i for _, i in sorted((attempts[0].started_at, i) for i, attempts in runs.items()
-                                 if i != index and over(attempts) and attempts[0].started_at > accepted)]
+    return [i for _, i in sorted((attempts[-1].started_at, i) for i, attempts in runs.items()
+                                 if i != index and over(attempts) and attempts[-1].started_at > accepted)]
 
 
 def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,

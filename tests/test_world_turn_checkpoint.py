@@ -1030,3 +1030,28 @@ def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean
     assert len(left.commits) == 1 and left.commits[0].endswith(" local digest")
     assert "1 unaccepted commit" in left.summary() and "local digest" in left.summary()
     assert checkpoint.discard(workspace_id="rhythm-over") is None  # Nothing left to remove.
+
+@pytest.mark.parametrize("failure", ["wrong_repository", "inventory_failed", "symlink"])
+def test_discard_preserves_a_checkout_it_cannot_verify_or_inventory(tmp_path, monkeypatch, failure):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.checkout(workspace_id="owner").path
+    if failure == "wrong_repository":
+        (path / ".git").unlink()
+        _git("init", "-q", cwd=path)
+    elif failure == "symlink":
+        relocated = path.rename(tmp_path / "relocated")
+        path.symlink_to(relocated, target_is_directory=True)
+    else:
+        original = checkpoint._git
+
+        def fail_status(cwd, *args, **kwargs):
+            if args[0] == "status":
+                raise RuntimeError("unreadable index")
+            return original(cwd, *args, **kwargs)
+
+        monkeypatch.setattr(checkpoint, "_git", fail_status)
+    (path / "unfinished").write_text("keep")
+    with pytest.raises(RuntimeError):
+        checkpoint.discard(workspace_id="owner")
+    assert (path / "unfinished").read_text() == "keep"

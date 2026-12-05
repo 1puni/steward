@@ -1959,6 +1959,15 @@ def test_a_fresh_run_after_supersession_neither_sees_nor_commits_what_the_dead_r
     assert state.rhythm_turns(ConversationId("rhythm:sleep"))[1].source_event_key == "rhythm:sleep:21"
 
 
+def test_supersession_counts_work_attempted_after_a_different_interval_was_accepted():
+    from steward_harness.procedures import stale_intervals
+
+    first = SimpleNamespace(state="interrupted", started_at="01", status_reason="failed")
+    accepted = SimpleNamespace(state="completed", started_at="02")
+    later = SimpleNamespace(state="interrupted", started_at="03", status_reason="continuation failed")
+    assert stale_intervals({30: [first, later], 31: [accepted]}, "sleep", 4, lambda key: True) == [30]
+
+
 def test_a_continuation_still_queued_when_the_next_interval_is_due_never_runs(tmp_path, monkeypatch):
     def fail(request):
         raise RuntimeExecutionError("provider failed")

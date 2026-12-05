@@ -82,11 +82,8 @@ class Discarded:
     path: Path
     changed: tuple[str, ...]  # `git status --porcelain` lines.
     commits: tuple[str, ...]  # Local commits no acceptance took, as `<sha> <subject>`.
-    unreadable: str | None = None
 
     def summary(self, shown: int = 5) -> str:
-        if self.unreadable:
-            return f"Git could not read it ({self.unreadable[-200:]})"
         parts = []
         if self.changed:
             parts.append(f"{len(self.changed)} changed or untracked path{'s' if len(self.changed) != 1 else ''} ("
@@ -186,31 +183,20 @@ class WorldTurnCheckpoint:
             path = self.workspace(workspace_id)
             if not self.broker.path_exists(path):
                 return None
-            try:
-                changed = tuple(line for line in self._git(
-                    path, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
-                    if line[3:] != EVIDENCE_PENDING)
-                unaccepted = self.unaccepted(path, self.world.input_cursor())
-                commits = tuple(self._git(
-                    path, "log", "--format=%h %s", "--no-walk=unsorted",
-                    *unaccepted).stdout.splitlines() if unaccepted else ())
-                unreadable = None
-            except RuntimeError as error:
-                # A checkout Git cannot read is not one to resume either.
-                changed, commits, unreadable = (), (), str(error)
-            if (unreadable is None and not changed and not commits
-                    and not self.broker.path_exists(path / EVIDENCE_PENDING)):
+            self._verify_workspace(path)
+            changed = tuple(line for line in self._git(
+                path, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
+                if line[3:] != EVIDENCE_PENDING)
+            unaccepted = self.unaccepted(path, self.world.input_cursor())
+            commits = tuple(self._git(
+                path, "log", "--format=%h %s", "--no-walk=unsorted",
+                *unaccepted).stdout.splitlines() if unaccepted else ())
+            if not changed and not commits and not self.broker.path_exists(path / EVIDENCE_PENDING):
                 return None
-            left = Discarded(path, changed, commits, unreadable)
-            log.warning("discarding world checkout %s: %d changed or untracked paths, %d unaccepted "
-                        "commits%s\n%s", path, len(changed), len(commits),
-                        f"; unreadable: {unreadable}" if unreadable else "",
-                        "\n".join([*changed, *commits]))
-            self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
-            self.broker.run([self.broker.python_executable, "-I", "-c",
-                "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(path)],
-                cwd=self.world.root, timeout=MATERIALIZE_SECONDS)
-            self._git(self.world.root, "worktree", "prune", check=False)
+            left = Discarded(path, changed, commits)
+            log.warning("discarding world checkout %s: %d changed or untracked paths, %d unaccepted commits\n%s",
+                        path, len(changed), len(commits), "\n".join([*changed, *commits]))
+            self._git(self.world.root, "worktree", "remove", "--force", str(path))
             if self.broker.path_exists(path):
                 raise WorldUpdatePending(f"world checkout {path.name} could not be removed")
         return left
@@ -266,13 +252,16 @@ class WorldTurnCheckpoint:
             raise RuntimeError(f"could not leave native records to Git in {path}: "
                                + result.stderr.strip()[-500:])
 
-    def _refresh_workspace(self, path: Path, head: str) -> None:
-        """Bring accepted knowledge into a clean checkout; never erase local work."""
+    def _verify_workspace(self, path: Path) -> None:
         common = Path(self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
         expected = Path(self._git(self.world.root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
         top = Path(self._git(path, "rev-parse", "--show-toplevel").stdout.strip())
         if self.broker.is_symlink(path) or top != path or common != expected:
             raise WorldUpdatePending(f"retained workspace no longer belongs to its world: {path}")
+
+    def _refresh_workspace(self, path: Path, head: str) -> None:
+        """Bring accepted knowledge into a clean checkout; never erase local work."""
+        self._verify_workspace(path)
         self._clear_stale_index_lock(path)
         # Interrupted tools, ignored environments, and uncommitted edits belong
         # to the session. Resume them as-is; acceptance will reconcile later.
