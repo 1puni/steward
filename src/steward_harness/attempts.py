@@ -167,6 +167,16 @@ class Attempts:
         """Every owner standing on a refusal, oldest first."""
         return self._rows("WHERE outcome IN ('refused', 'unmoved')")
 
+    def waiting_rhythms(self) -> list[tuple[Last, float]]:
+        """Failed rhythms whose next attempt is still paced by this ledger."""
+        waiting = []
+        now = time.time()
+        for last in self._rows("WHERE owner LIKE 'rhythm:%' AND outcome='unreachable'"):
+            verdict = decide(Attempt(last.owner, model=True), last, now)
+            if isinstance(verdict, Wait):
+                waiting.append((last, verdict.until))
+        return waiting
+
     def verdict(self, attempt: Attempt) -> Wait | Hold | None:
         return decide(attempt, self.last(attempt.owner), time.time())
 

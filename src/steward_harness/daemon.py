@@ -232,6 +232,11 @@ class KernelCommands:
             if held:
                 delivery += f"\nHeld ({len(held)}; `/retry <owner>` attempts one again): " + "; ".join(
                     f"{hold.owner}: {hold.detail[:160]}" for hold in held[:10])
+            waiting = self.state.attempts.waiting_rhythms()
+            if waiting:
+                delivery += "\nRhythms waiting to retry: " + "; ".join(
+                    f"{last.owner} after {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(until))}: "
+                    f"{last.detail[:160]}" for last, until in waiting[:10])
             return (
                 f"Steward {self.config.identity.slug}"
                 f"{' [PAUSED]' if self.state.paused() else ''}: "

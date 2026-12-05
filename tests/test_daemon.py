@@ -761,6 +761,17 @@ def test_status_reports_the_steward_its_repositories_and_its_running_owners(
     assert commands("status", None, 1, 42, 7) == idle
 
 
+def test_status_shows_why_a_rhythm_is_paced_and_when_it_can_run(tmp_path, monkeypatch):
+    commands = _status_commands(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    commands.state.attempts.settle(Attempt("rhythm:news", model=True), "unreachable", "provider unavailable")
+    status = commands("status", None, 1, 42, 7)
+    assert "rhythm:news after " in status and " UTC: provider unavailable" in status
+    monkeypatch.setattr(time, "time", lambda: now + 3)
+    assert "Rhythms waiting" not in commands("status", None, 1, 42, 7)
+
+
 @pytest.mark.parametrize(
     "deferring_error",
     [
