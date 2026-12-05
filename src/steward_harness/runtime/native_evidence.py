@@ -148,11 +148,20 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
         # Only this capture writes this index; a lock left by a killed one is stale.
         Path(str(index) + '.lock').unlink(missing_ok=True)
         private = {'GIT_DIR': git_dir, 'GIT_WORK_TREE': str(root), 'GIT_INDEX_FILE': str(index)}
-        _git(root, 'add', '--all', '--force', '--', '.', env=private)
-        # Providers may rotate a file after Git stages it. Measure the blob
-        # we will publish, even if its path now names a smaller file.
-        tree = _git(root, 'write-tree', env=private).strip()
-        for line in _git(root, 'ls-tree', '-r', '-l', '-z', tree, env=private).split('\0'):
+        for attempt in range(2):
+            _git(root, 'add', '--all', '--force', '--', '.', env=private)
+            # Measure the staged blob even if the provider has since rotated its file.
+            try:
+                tree = _git(root, 'write-tree', env=private).strip()
+                listing = _git(root, 'ls-tree', '-r', '-l', '-z', tree, env=private)
+                break
+            except RuntimeError:
+                if attempt:
+                    raise
+                # A private index is a cache, not a Git root. An abandoned
+                # checkout can leave cached trees/blobs eligible for pruning.
+                index.unlink(missing_ok=True)
+        for line in listing.split('\0'):
             if not line:
                 continue
             meta, path = line.split('\t', 1)

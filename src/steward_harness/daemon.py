@@ -232,6 +232,11 @@ class KernelCommands:
             if held:
                 delivery += f"\nHeld ({len(held)}; `/retry <owner>` attempts one again): " + "; ".join(
                     f"{hold.owner}: {hold.detail[:160]}" for hold in held[:10])
+            waiting = self.state.attempts.waiting_rhythms()
+            if waiting:
+                delivery += "\nRhythms waiting to retry: " + "; ".join(
+                    f"{last.owner} after {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(until))}: "
+                    f"{last.detail[:160]}" for last, until in waiting[:10])
             return (
                 f"Steward {self.config.identity.slug}"
                 f"{' [PAUSED]' if self.state.paused() else ''}: "
@@ -1015,7 +1020,8 @@ class StewardDaemon:
                     f"silently broken; check `/rhythm list` and the controller log.")
             yield Attempt("rhythms"), self._procedures.advance_rhythms
             # One world writer; choose fresh due work when its queued slot runs.
-            if (any(value['eligible'] for value in observations.values())
+            if (any(value['eligible'] or (value.get('superseding') and not state.rhythm_paused(name))
+                    for name, value in observations.items())
                     or self._procedures.held_continuation_due(observations, now=now)):
                 yield (Attempt("rhythm:world", model=True),
                        lambda: self._procedures.advance_world_rhythm(conversations))
@@ -1328,10 +1334,11 @@ class StewardDaemon:
                 str(owner),
                 f"⚠️ {owner}: {row['turn_id']}, started {row['started_at'][:16]}Z, was still "
                 "running with nothing executing it and no reply retained. It is ended as "
-                "interrupted. Its checkout keeps whatever it wrote, for this owner's next turn "
-                "to read before acting."
-                + (f" `/rhythm run {owner.reference}` continues it; a rhythm with a repair owner "
-                   "continues by itself." if owner.kind == "rhythm" else ""),
+                "interrupted. "
+                + (f"While this interval is current, /rhythm run {owner.reference} continues it. "
+                   "Once the next interval is due, it replaces this work with a fresh checkout."
+                   if owner.kind == "rhythm" else
+                   "Its checkout keeps whatever it wrote for this owner's next turn."),
                 row["turn_id"])
             conversations.end_unowned_turn(row["turn_id"])
         # A turn this process is still executing finishes itself. Recovery

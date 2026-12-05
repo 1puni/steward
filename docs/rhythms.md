@@ -427,9 +427,12 @@ run` does. A provider at capacity mid-turn is gone within the hour, and
 without this one such refusal held a nightly rhythm, and the one chained after
 it, for two nights. A hold that outlasts the policy's transient rechecks admits
 one bounded repair task in the named repository, whose brief says to change
-nothing when the cause has already cleared. Past three continuations only a
-landed repair earns one more attempt, whose outcome resolves or escalates the
+nothing when the cause has already cleared. Past three continuations a landed
+repair earns one more attempt at once, whose outcome resolves or escalates the
 incident, and the operator hears the hold under its own interval key as before.
+All of this belongs to the held interval: once the rhythm's next interval is
+due the hold is over (below), while the incident, being the rhythm's, carries on
+across intervals.
 An accepted run resolves the incident; a hold that cleared by itself before any
 repair was admitted is said to no one. A held run is observed only when it
 runs, so a rhythm with `repair` refuses an incident policy whose
@@ -438,12 +441,33 @@ attempts make. Each incident transition is its own notice, keyed by the observat
 that made it, so an opening and the same day's recovery are both said. A
 recovery also cancels a repair still waiting on a question, since the question
 is about a cause that is gone.
-A held interval prevents newer intervals of that rhythm from replacing
-it, while unrelated rhythms remain eligible. Only a later *accepted* interval
-settles an older interrupted one, because a procedure reads from its own cursor
-and that run already covered the gap; a dependent owes nothing for a settled
-predecessor interval. Without this, gg's inbox and night chain stopped on
-interruptions days older than their latest accepted runs (October 3, 2026). A continuation can recover an
+**A run that did not succeed is not restarted once its next interval is due.**
+A hold lasts for its own interval. When the next one comes, the unfinished
+interval is over: its last attempt is marked `superseded by <key>` in front of
+the reason it never completed, the operator is told once (the rhythm, the
+interval, that reason), and the current interval runs as a first attempt. No
+interval is backfilled and none resumed late: a digest, a consolidation or a
+post continued days afterwards is the wrong day's work under today's name, and
+a procedure reads from its own cursor, so the next run covers what the dead one
+missed. A root rhythm's current interval is the clock's; a dependent's is the
+newest interval its predecessor completed and it has not. Only work still in
+hand outlives its interval: an attempt that is running or holds retained
+output, and a completed one whose receipt is not yet written. A continuation
+still queued when the next interval comes is superseded with the rest.
+
+The run that replaces a dead interval starts from the accepted world. Before
+it, the rhythm's retained checkout is removed unless it is a clean copy of
+accepted work, so what the dead run wrote or committed locally is neither read
+nor committed by a later one. Provider records are not in that checkout. They
+live in the owner's native home, every later run of that owner stages them
+from there into its own commit, and the home is retired only once an accepted
+commit holds them byte for byte.
+
+Previously a held interval stood in front of every newer one until an accepted
+run or `/rhythm run` settled it. That guarded against losing an interval's
+work, and cost every later interval instead: a rhythm whose continuations were
+spent read no mail for five days, and one released days late would have
+committed that day's digest as the current one. A continuation can recover an
 already accepted notification by replaying its original `source_id`, key and
 text through the notification tool; that returns the existing receipt without
 queuing another send. Changed text is a different intent and cannot overwrite
@@ -451,9 +475,9 @@ that receipt.
 
 An uncertain crash that retained no provider completion is ended as
 interrupted by the next recovery pass and said to the operator once. The
-obligation is then `held` like any other interrupted one: its continuation
-runs in the same checkout and is told to inspect the retained work and native
-records before acting.
+obligation is then `held` like any other interrupted one: within its interval
+its continuation runs in the same checkout and is told to inspect the retained
+work and native records before acting, and after it the interval is over.
 Retained completion and accepted turns recover through the existing acceptance
 boundary without another provider call, including when the result receipt was
 not saved. Accepted obligations cannot be run again. Clock intervals never
@@ -566,10 +590,12 @@ rhythms:
 
 `after` takes the place of `schedule`. The dependent shares its predecessor's
 captured interval index and waits until that interval has an accepted attempt.
-An interrupted predecessor holds the chain. When explicit continuation finally
-succeeds, the dependent becomes eligible for the original interval even after
-clock rollover or a controller restart. REM then wakes Dream Away in the same
-way. A predecessor excluded by its `paths` gate captures no obligation and
+An interrupted predecessor holds the chain for that interval. When a
+continuation succeeds within it, the dependent becomes eligible for the same
+interval, across a controller restart too, and REM then wakes Dream Away in the
+same way. Once the predecessor's next interval is due, the chain follows that
+run instead: a dependent whose own run failed is likewise replaced by its run
+for the predecessor's next completed interval. A predecessor excluded by its `paths` gate captures no obligation and
 wakes no dependent.
 `after` must name a configured world rhythm, and configuration refuses a cycle.
 
@@ -593,7 +619,21 @@ a busy owner defers the request without creating another source.
 
 Failures before cognition, including an unreadable policy file, are retained as
 interrupted attempts and hold the interval just like provider failures. Ordinary
-world/conversation lease deferrals remain eligible for retry. A transient blocker
+world/conversation lease deferrals remain eligible for retry, and so does a
+checkout that could not be prepared (accepted knowledge that will not merge
+into the retained workspace, a Git lock left in it): no provider received the
+source, so the attempt never happened and a queued continuation stays queued.
+Recorded as interrupted, three such refusals once spent a rhythm's
+continuations without one health observation, and it stood held, its watch
+unasked and nobody told, for days after the lock was gone. What an attempt left
+decides what it was: any error that ended it interrupted is a hold, observed
+and said like every other.
+
+A rhythm that failed or deferred is asked again after the attempt ledger's
+growing wait, capped at an hour, whatever interval it has reached by then:
+a five-minute rhythm that fails every run does not start a model every five
+minutes. The ledger says so when the wait reaches its cap and again once a day
+for as long as it lasts; `/retry rhythm:<name>` ends the wait. A transient blocker
 clears in minutes; a rhythm whose attempt is still deferring an hour after it
 started is told to the operator once per alert period, with the deferral's own
 reason (for a refused application, the colliding paths). A completed turn
@@ -617,7 +657,8 @@ controller tells the operator about each of them at most once a day.
 is running, and `receipt_pending` means acceptance needs its receipt completed.
 `continuation_queued` names an authorized source awaiting its worker;
 `acceptance_pending` names retained completion awaiting world acceptance.
-`held` and `predecessor_held` expose interrupted obligations awaiting intervention.
+`held` and `predecessor_held` expose an interrupted current interval; `superseding`
+lists older intervals that are over and not yet said to be.
 `recovery_held` means a source still owns uncertain work but no rhythm writer
 holds the execution lease; the next recovery pass ends it, and it reads `held`.
 Offline observations cannot establish that liveness distinction. Meanwhile,
@@ -629,19 +670,10 @@ absent history alone establishes missed execution. An offline observer unable
 to read the path guard or receipts says `input_unobserved` or
 `accepted_receipt_unobserved` instead of inventing a due/settled verdict.
 
-A `held` entry's `due_at` is its captured index multiplied by the rhythm's
-*current* `schedule`, not the schedule in effect when that index was
-captured. Nothing stores the latter. Reconfiguring a rhythm's `schedule`
-(`e0cdd9c6` moved `inbox` from 300 to 3600) therefore reinterprets any older
-held index under the new schedule and reports a `due_at` scaled by the ratio
-of new to old schedule — a captured index of 20 under a 300s schedule now
-reads back as `20 * 3600` instead of `20 * 300`, a 12x jump that lands far in
-the future. This is display-only: a `held` entry is never `eligible`
-(`world_rhythm_observation`), so a corrupted `due_at` cannot change which
-rhythm `due_world_rhythms` actually admits. It only misleads a reader of
-`/rhythm list` or `/healthz` about when a held obligation was originally due.
-There is no held obligation old enough to predate a schedule change that is
-not already an operator-visible hold awaiting `/rhythm run` or cleanup.
+An interval index means what the schedule configured now says it means;
+nothing stores the schedule an index was captured under. After a rhythm's
+`schedule` is reconfigured, an interval held under the old one is not the
+obligation: the current interval of the current schedule is.
 
 Health `ok` and `sha` still attest only the loaded release. They do not certify
 scheduler freshness, successful firing, or the quality of a reflection. Verify
@@ -659,8 +691,8 @@ remain inaccessible. Repository allowlists, source receipts, session fences,
 publication gates and deployment policy still apply. Retries retain their exact
 request keys across intervals; a new interval is not a new work intent.
 `/rhythm list` shows both the current clock interval and the selected obligation
-key, which may be older. `/rhythm run` explicitly continues a held obligation or
-recovers retained completion; it refuses an extra accepted run. Admission pause
+key, which is older only while work for it is still in hand. `/rhythm run`
+explicitly continues the held current interval or recovers retained completion; it refuses an extra accepted run. Admission pause
 also prevents manual continuation.
 
 ## What a rhythm sends

@@ -148,6 +148,9 @@ class Attempts:
         self._lock = threading.Lock()
         self._notice_lock = threading.Lock()
         self._running: set[str] = set()
+        #: Per owner, the day of a lasting wait this process already said
+        #: again. The receipt is the memory; this only spares asking it hourly.
+        self._restated: dict[str, str] = {}
 
     def _rows(self, where: str = "", *arguments: str) -> list[Last]:
         with self._state.connect() as connection:
@@ -163,6 +166,16 @@ class Attempts:
     def held(self) -> list[Last]:
         """Every owner standing on a refusal, oldest first."""
         return self._rows("WHERE outcome IN ('refused', 'unmoved')")
+
+    def waiting_rhythms(self) -> list[tuple[Last, float]]:
+        """Failed rhythms whose next attempt is still paced by this ledger."""
+        waiting = []
+        now = time.time()
+        for last in self._rows("WHERE owner LIKE 'rhythm:%' AND outcome='unreachable'"):
+            verdict = decide(Attempt(last.owner, model=True), last, now)
+            if isinstance(verdict, Wait):
+                waiting.append((last, verdict.until))
+        return waiting
 
     def verdict(self, attempt: Attempt) -> Wait | Hold | None:
         return decide(attempt, self.last(attempt.owner), time.time())
@@ -202,7 +215,7 @@ class Attempts:
         count = previous.count + 1 if repeated else 1
         now = datetime.fromtimestamp(time.time(), UTC).isoformat()
         first_at = previous.first_at if repeated else now
-        notice = None
+        notice, identity = None, f"{attempt.input}:{first_at}"
         if twice and report_hold:
             notice = (
                 f"⚠️ Held {owner}: it ended the controller {count} times in a row, last with {detail}\n"
@@ -215,10 +228,20 @@ class Attempts:
                 + "It is not attempted again until its input changes"
                 + ("" if attempt.model else ", or once a day")
                 + f", or `/retry {owner}`.")
-        elif outcome == "unreachable" and backoff(count - 1) < BACKOFF_CAP_SECONDS == backoff(count):
-            notice = (
-                f"⚠️ {owner} has had no answer in {count} attempts since {first_at[:16]}Z: "
-                f"{detail}\nIt is still tried every hour, or at once on `/retry {owner}`.")
+        elif outcome == "unreachable" and backoff(count) == BACKOFF_CAP_SECONDS:
+            # Said when the wait first reaches its cap, and then once a day
+            # for as long as nobody answers: a wait that was said once and
+            # goes on for a week is otherwise a week of silence.
+            days = int((time.time() - datetime.fromisoformat(first_at).timestamp()) // REPROBE_SECONDS)
+            again = f"{first_at}:day{days}"
+            first = backoff(count - 1) < BACKOFF_CAP_SECONDS
+            if first or (days and self._restated.get(owner) != again):
+                notice = (
+                    f"⚠️ {owner} has {'' if first else 'still '}had no answer in {count} attempts "
+                    f"since {first_at[:16]}Z: {detail}\n"
+                    f"It is still tried every hour, or at once on `/retry {owner}`.")
+                if not first:
+                    identity = self._restated[owner] = again
         with self._state.connect(write=True) as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -226,8 +249,8 @@ class Attempts:
 
             if notice:
                 connection.execute(
-                    "INSERT INTO attempt_notices VALUES (?, ?, ?)",
-                    (owner, f"{attempt.input}:{first_at}", notice))
+                    "INSERT OR REPLACE INTO attempt_notices VALUES (?, ?, ?)",
+                    (owner, identity, notice))
         if notice:
             self.flush_reports()
 

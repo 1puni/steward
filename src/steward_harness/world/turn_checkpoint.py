@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import uuid
@@ -35,10 +36,17 @@ from steward_harness.lease import Lease
 if TYPE_CHECKING:
     from steward_harness.git_transport import ControllerGitTransport
 
+log = logging.getLogger(__name__)
+
 _WORKSPACE_PREFIX = "session-"
 # Writing every file of a multi-gigabyte world takes longer than any other Git step here.
 MATERIALIZE_SECONDS = 900
+# Git never expires `index.lock`: one left by a killed command refuses every
+# later command in that checkout. A lock older than two of the longest
+# deadline any Git step here is given outlived the command that took it.
+STALE_INDEX_LOCK_MINUTES = 2 * MATERIALIZE_SECONDS // 60
 
+_INDEX_LOCK = Path(__file__).with_name("index_lock.py").read_text()
 _NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py").read_text()
 
 
@@ -65,6 +73,26 @@ class WorldTurnWorktree:
 
     path: Path
     base_sha: str
+
+
+@dataclass(frozen=True, slots=True)
+class Discarded:
+    """What a removed checkout held that no accepted commit does."""
+
+    path: Path
+    changed: tuple[str, ...]  # `git status --porcelain` lines.
+    commits: tuple[str, ...]  # Local commits no acceptance took, as `<sha> <subject>`.
+
+    def summary(self, shown: int = 5) -> str:
+        parts = []
+        if self.changed:
+            parts.append(f"{len(self.changed)} changed or untracked path{'s' if len(self.changed) != 1 else ''} ("
+                         + ", ".join(line[3:] for line in self.changed[:shown])
+                         + (", …" if len(self.changed) > shown else "") + ")")
+        if self.commits:
+            parts.append(f"{len(self.commits)} unaccepted commit{'s' if len(self.commits) != 1 else ''} ("
+                         + "; ".join(self.commits[:shown]) + (", …" if len(self.commits) > shown else "") + ")")
+        return " and ".join(parts) or "nothing but a pending-records marker"
 
 
 class WorldTurnCheckpoint:
@@ -138,6 +166,57 @@ class WorldTurnCheckpoint:
                 self._add_worktree(path, sha)
         return WorldTurnWorktree(path, sha)
 
+    def discard(self, *, workspace_id: str) -> Discarded | None:
+        """Remove an owner's checkout unless it is a clean copy of accepted work.
+
+        For an owner whose unfinished work is over: its next checkout is then
+        built from the accepted world, with none of the files or local commits
+        that work left. A clean, accepted checkout stays, since rebuilding it
+        would only cost time. A pending-evidence marker does not keep the
+        checkout here: the records it waits for are files in the owner's
+        native home, not in this tree, and capture stages them from there.
+
+        What is removed is read first, logged whole, and returned, so the
+        only record of work that is about to stop existing is not the removal.
+        """
+        with self.lease:
+            path = self.workspace(workspace_id)
+            if not self.broker.path_exists(path):
+                return None
+            self._verify_workspace(path)
+            changed = tuple(line for line in self._git(
+                path, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
+                if line[3:] != EVIDENCE_PENDING)
+            unaccepted = self.unaccepted(path, self.world.input_cursor())
+            commits = tuple(self._git(
+                path, "log", "--format=%h %s", "--no-walk=unsorted",
+                *unaccepted).stdout.splitlines() if unaccepted else ())
+            if not changed and not commits and not self.broker.path_exists(path / EVIDENCE_PENDING):
+                return None
+            left = Discarded(path, changed, commits)
+            log.warning("discarding world checkout %s: %d changed or untracked paths, %d unaccepted commits\n%s",
+                        path, len(changed), len(commits), "\n".join([*changed, *commits]))
+            self._git(self.world.root, "worktree", "remove", "--force", str(path))
+            if self.broker.path_exists(path):
+                raise WorldUpdatePending(f"world checkout {path.name} could not be removed")
+        return left
+
+    def _clear_stale_index_lock(self, path: Path) -> None:
+        """Remove an index lock no live command can hold from an owner's checkout.
+
+        The next turn holds the world lease and the previous Git deadline has
+        passed twice. On Linux the execution user also checks its open file
+        descriptors before removal. Other platforms use the age and lease.
+        """
+        git_dir = self._git(path, "rev-parse", "--absolute-git-dir").stdout.strip()
+        removed = self.broker.run(
+            [self.broker.python_executable, "-I", "-c", _INDEX_LOCK,
+             git_dir, str(STALE_INDEX_LOCK_MINUTES * 60)],
+            cwd=path, timeout=60,
+        ).stdout.strip()
+        if removed:
+            log.warning("removed stale Git index lock %s", removed)
+
     def _add_worktree(self, path: Path, sha: str) -> None:
         """Check out `sha` without the records and `steward-held` paths Git already holds.
 
@@ -173,13 +252,17 @@ class WorldTurnCheckpoint:
             raise RuntimeError(f"could not leave native records to Git in {path}: "
                                + result.stderr.strip()[-500:])
 
-    def _refresh_workspace(self, path: Path, head: str) -> None:
-        """Bring accepted knowledge into a clean checkout; never erase local work."""
+    def _verify_workspace(self, path: Path) -> None:
         common = Path(self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
         expected = Path(self._git(self.world.root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
         top = Path(self._git(path, "rev-parse", "--show-toplevel").stdout.strip())
         if self.broker.is_symlink(path) or top != path or common != expected:
             raise WorldUpdatePending(f"retained workspace no longer belongs to its world: {path}")
+
+    def _refresh_workspace(self, path: Path, head: str) -> None:
+        """Bring accepted knowledge into a clean checkout; never erase local work."""
+        self._verify_workspace(path)
+        self._clear_stale_index_lock(path)
         # Interrupted tools, ignored environments, and uncommitted edits belong
         # to the session. Resume them as-is; acceptance will reconcile later.
         if self.broker.path_exists(path / EVIDENCE_PENDING):

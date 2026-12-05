@@ -1231,6 +1231,29 @@ class StateDatabase:
                 raise RuntimeError("turn is not running")
             self._discard_unproven_lineage_in(connection, row["conversation_id"])
 
+    def supersede_turn(self, turn_id: TurnId, by: str) -> None:
+        """Mark an unfinished rhythm attempt as over: its interval was replaced, not held.
+
+        An interrupted attempt keeps its reason behind the mark. A continuation
+        still reserved, which no provider received, is interrupted with it.
+        """
+        with self.connect(write=True) as connection:
+            row = connection.execute(
+                "SELECT conversation_id, state, status_reason, episode_input FROM turns "
+                "WHERE turn_id=? AND execution_turn_id IS NULL", (str(turn_id),)).fetchone()
+            if row is None or row["state"] == "completed" or (
+                    row["state"] == "running" and row["episode_input"] is not None):
+                raise RuntimeError("only an unfinished, unclaimed turn can be superseded")
+            if (row["status_reason"] or "").startswith(by):
+                return
+            reason = by + (f": {row['status_reason']}" if row["status_reason"] else
+                           ": its queued continuation never ran")
+            connection.execute(
+                "UPDATE turns SET state='interrupted', status_reason=?, "
+                "completed_at=COALESCE(completed_at, ?) WHERE turn_id=?",
+                (reason, _now(), str(turn_id)))
+            self._discard_unproven_lineage_in(connection, row["conversation_id"])
+
     def _discard_unproven_lineage_in(
         self, connection: sqlite3.Connection, conversation_id: str
     ) -> None:
