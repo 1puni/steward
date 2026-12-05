@@ -575,7 +575,7 @@ class Procedures:
     # reconciles retained work exactly as `/rhythm run` does. One "model at
     # capacity" mid-turn once held a nightly rhythm, and the one chained after
     # it, for two nights because only an operator could say "try again".
-    _HELD_CONTINUATION_BACKOFF = 1800
+    HELD_RETRY_SECONDS = 1800
     _HELD_CONTINUATIONS = HELD_CONTINUATIONS
 
     def continue_held_world_rhythms(self, *, now=None):
@@ -598,7 +598,7 @@ class Procedures:
         # a restart neither forgets nor resets it.
         if (self.config.rhythms[name].repair is None or observed["progress"] != "held"
                 or self.state.rhythm_paused(name) or observed["updated"] is None
-                or now - observed["updated"] < self._HELD_CONTINUATION_BACKOFF):
+                or now - observed["updated"] < self.HELD_RETRY_SECONDS):
             return False
         index = int(observed["event"].split(":")[2])
         attempts = rhythm_attempts(self.state.rhythm_turns(ConversationId(f"rhythm:{name}")))[index]
@@ -757,7 +757,6 @@ class Procedures:
 
     # An attempt that never reached a provider is retried on its own after this
     # long; one that ran native work waits for `/rhythm run`.
-    HELD_RETRY_SECONDS = 1800
 
     def continue_world_rhythm(self, name, *, now=None):
         """Persist one continuation source for the ordinary budgeted rhythm worker."""

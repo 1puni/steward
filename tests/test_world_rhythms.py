@@ -1773,7 +1773,7 @@ def test_the_daemon_pass_wakes_the_world_worker_for_a_held_obligation_alone(tmp_
     step = daemon._pass(state, service, kernel, SimpleNamespace(), None)
     step()
     assert "rhythm:world" not in [attempt.owner for attempt, _ in queued]  # Backing off.
-    procedures._HELD_CONTINUATION_BACKOFF = 0
+    procedures.HELD_RETRY_SECONDS = 0
     state.attempts.release("rhythm:sleep")  # Its wait after the failed run is over.
     for _ in range(3):
         queued.clear()
