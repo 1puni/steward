@@ -113,9 +113,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_task_add(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
-        repository = config.repositories.get(args.repository)
-        if repository is None:
+        if args.repository not in config.repositories:
             raise ValueError(f"unknown repository: {args.repository}")
+        if args.repository not in config.task_repositories:
+            raise ValueError(f"repository {args.repository!r} does not take tasks")
         owner = ConversationId(args.owner)
         if owner.owner_kind != "conversation" or not owner.reference.strip():
             raise ValueError("task reply owner must be a telegram or desk conversation")
