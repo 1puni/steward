@@ -308,7 +308,7 @@ def test_a_preparation_failure_waits_for_the_operator_as_its_alert_says(tmp_path
     instructions.unlink()
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     [(key, text)] = alerts
-    assert key == "held:rhythm:sleep:20"
+    assert key == "held:sleep"
     assert "Once the cause is fixed" in text and "retried" not in text
     instructions.write_text(saved)
     later = time.time() + DAY
@@ -1424,7 +1424,7 @@ def test_a_held_rhythm_alerts_the_operator_without_a_model(tmp_path):
                             alert=lambda key, text: alerts.append((key, text)))
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
     [(key, text)] = alerts
-    assert key == "held:rhythm:sleep:20"  # Its own interval: this hold needs the operator.
+    assert key == "held:sleep"  # A recurring hold needs one operator notice per day.
     assert "provider failed" in text and "/rhythm run sleep" in text
     assert "retried every thirty minutes" not in text
 
@@ -1950,7 +1950,7 @@ def test_a_fresh_run_after_supersession_neither_sees_nor_commits_what_the_dead_r
     # is the hold itself, said when it started.
     procedures.advance_world_rhythm(service)
     procedures.supersede_world_rhythms(service)
-    assert [key for key, _ in alerts] == ["held:rhythm:sleep:20", "superseded:sleep"]
+    assert [key for key, _ in alerts] == ["held:sleep", "superseded:sleep"]
     text = alerts[1][1]
     assert "rhythm:sleep:20" in text and "rhythm:sleep:21 is now due" in text and "provider died mid-run" in text
     # What the removal destroyed is in the report, not only gone.
@@ -1967,6 +1967,8 @@ def test_a_continuation_still_queued_when_the_next_interval_is_due_never_runs(tm
     procedures.continue_world_rhythm("sleep", now=NOW)
     reserved = state.rhythm_turns(ConversationId("rhythm:sleep"))[-1]
     assert procedures.world_rhythm_observations(now=NOW)["sleep"]["progress"] == "continuation_queued"
+    alerts = []
+    procedures.alert = lambda key, text: alerts.append(text)
     seen = []
     cognition.before_return = lambda request: seen.append(request.prompt)
     monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + DAY)
@@ -1976,8 +1978,19 @@ def test_a_continuation_still_queued_when_the_next_interval_is_due_never_runs(tm
     ended = state.get_turn(reserved.turn_id)
     assert ended.state == "interrupted" and ended.status_reason.startswith("superseded by rhythm:sleep:21")
     assert state.result_receipt("rhythm:sleep:21") and not state.result_receipt("rhythm:sleep:20")
+    assert any("provider failed" in message for message in alerts)
     [prompt] = seen
     assert "Continue the open obligation" not in prompt
+
+
+def test_discard_refuses_an_executing_turn_before_claim(tmp_path):
+    _, state, checkpoint, service, _, _ = _rhythm(tmp_path)
+    owner = ConversationId("rhythm:sleep")
+    state.open_conversation(owner, provider="codex", profile="balanced")
+    turn, _ = state.start_turn(owner, "rhythm:sleep:20", "rhythm", "sleep")
+    service._executing.add(str(turn.turn_id))
+    with pytest.raises(ConversationBusy, match="still executes"):
+        service.discard_workspace(owner)
 
 
 def test_work_still_in_hand_outlives_its_interval(tmp_path, monkeypatch):
@@ -2060,10 +2073,10 @@ def test_a_paused_rhythm_is_not_superseded_and_its_checkout_is_not_touched(tmp_p
     procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:21")  # Even asked for by name.
     assert (workspace / "today.md").read_text() == "the digest of a day that is over\n"
     assert state.get_turn(dead.turn_id) == dead and cognition.calls == 1
-    assert alerts == ["held:rhythm:sleep:20"]
+    assert alerts == ["held:sleep"]
     # Resumed, the rule applies as for any rhythm.
     state.set_rhythm_paused("sleep", False)
     state.attempts.release("rhythm:sleep")
     procedures.advance_world_rhythm(service)
     assert state.result_receipt("rhythm:sleep:21") and not workspace.joinpath("today.md").exists()
-    assert alerts == ["held:rhythm:sleep:20", "superseded:sleep"]
+    assert alerts == ["held:sleep", "superseded:sleep"]

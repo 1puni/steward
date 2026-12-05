@@ -651,8 +651,8 @@ class Procedures:
         said = []
         for old in stale:
             attempts = runs[old]
-            last = attempts[-1]
-            reason = (last.status_reason or "its queued continuation never ran").strip()
+            reason = next((attempt.status_reason for attempt in reversed(attempts)
+                           if attempt.status_reason), "its queued continuation never ran").strip()
             said.append(f"rhythm:{name}:{old}, started {attempts[0].started_at[:16]}Z, "
                         f"{len(attempts)} attempt{'s' if len(attempts) != 1 else ''}, last: {reason[-400:]}")
             log.warning("world rhythm rhythm:%s:%s is over, superseded by %s: %s", name, old, by, reason)
@@ -928,12 +928,12 @@ class Procedures:
             if rhythm.repair is not None and len(attempts) <= self._HELD_CONTINUATIONS:
                 return "ran"  # It continues by itself; a lasting hold reaches incident policy.
             # A refusal by every provider is retried by itself and said once a
-            # day per rhythm. Any other hold is the operator's to hear and
-            # keeps its own key, so an earlier "retried by itself" never
-            # silences it.
+            # day per rhythm. A hold requiring the operator has its own notice.
             held = self.state.turn_for_source(owner, source)
             retried = held is not None and never_reached_provider(held)
-            self.alert(f"held-retrying:{name}" if retried else f"held:{key}",
+            notice = f"held-retrying:{name}" if retried else (
+                f"held:{name}" if rhythm.repair is None else f"held:{key}")
+            self.alert(notice,
                        f"⚠️ The {name} rhythm is held ({key}): {str(error)[-600:]}\n"
                        + ("No provider ran it, so it is retried every thirty minutes until one does; "
                           if retried else "Once the cause is fixed, ")

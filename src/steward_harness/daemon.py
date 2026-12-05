@@ -1329,10 +1329,11 @@ class StewardDaemon:
                 str(owner),
                 f"⚠️ {owner}: {row['turn_id']}, started {row['started_at'][:16]}Z, was still "
                 "running with nothing executing it and no reply retained. It is ended as "
-                "interrupted. Its checkout keeps whatever it wrote, for this owner's next turn "
-                "to read before acting."
-                + (f" `/rhythm run {owner.reference}` continues it; a rhythm with a repair owner "
-                   "continues by itself." if owner.kind == "rhythm" else ""),
+                "interrupted. "
+                + (f"While this interval is current, /rhythm run {owner.reference} continues it. "
+                   "Once the next interval is due, it replaces this work with a fresh checkout."
+                   if owner.kind == "rhythm" else
+                   "Its checkout keeps whatever it wrote for this owner's next turn."),
                 row["turn_id"])
             conversations.end_unowned_turn(row["turn_id"])
         # A turn this process is still executing finishes itself. Recovery

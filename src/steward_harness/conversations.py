@@ -481,6 +481,9 @@ class ConversationService:
         """
         if not isinstance(self._workspace, WorldTurnCheckpoint):
             return None
+        active = self._state.active_turn(owner)
+        if active is not None and self.executing(str(active.turn_id)):
+            raise ConversationBusy(f"{owner} still executes its turn")
         held = [*self._state.claimed_turns(), *self._state.pending_turns()]
         if any(row["conversation_id"] == str(owner) for row in held):
             raise ConversationBusy(f"{owner} still holds its checkout")
