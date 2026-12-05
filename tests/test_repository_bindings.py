@@ -233,16 +233,26 @@ def test_a_failing_gate_keeps_a_turn_out_of_its_repository_until_it_passes(tmp_p
     assert cognition.calls == 1  # Acceptance is recovered; the model's work is never repeated.
 
 
-def test_a_required_review_is_owed_before_acceptance_and_again_before_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("move_before_acceptance", [False, True])
+def test_a_required_review_is_owed_before_acceptance_and_again_before_publication(
+        tmp_path, monkeypatch, move_before_acceptance):
     config, state, checkpoint, reconciler, service, cognition = _gated(tmp_path)
     reconciler.repositories["notes"] = config.repositories["notes"].model_copy(
         update={"requires": ("review",)})
     verdict, calls = [None], []
     reconciler.procedures = SimpleNamespace(require=lambda *args: calls.append(args) or verdict[0])
     before = checkpoint.world.input_cursor()
+    if move_before_acceptance:
+        def advance(_):
+            _commit(checkpoint.world.root, "concurrent.txt", "from another turn")
+        cognition.before_return = advance
     with pytest.raises(WorldUpdatePending, match="required procedure evidence"):
         _turn(service, "reviewed")
-    assert checkpoint.world.input_cursor() == before
+    assert (checkpoint.world.input_cursor() != before) == move_before_acceptance
+    if move_before_acceptance:
+        # A retry must use the retained object, even if a fresh rebase could
+        # coincidentally reproduce its SHA in this wall-clock second.
+        monkeypatch.setattr(checkpoint, "_add_worktree", lambda *args: pytest.fail("repeated rebase"))
     verdict[0] = ""
     _wait_out_backoff(monkeypatch)
     service.accept_prepared(state.pending_turns()[0]["turn_id"])

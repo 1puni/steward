@@ -540,6 +540,9 @@ class StateDatabase:
                     )
             # Additive within the epoch: no existing row changes shape, and a
             # release without this table opens the same database unharmed.
+            connection.execute("""CREATE TABLE IF NOT EXISTS turn_integrations (
+                turn_id TEXT PRIMARY KEY REFERENCES turns(turn_id) ON DELETE CASCADE,
+                base TEXT NOT NULL, candidate TEXT NOT NULL) STRICT""")
             connection.execute(_ATTEMPTS_DDL)
             connection.execute("CREATE TABLE IF NOT EXISTS attempt_notices (owner TEXT NOT NULL, "
                                "identity TEXT NOT NULL, notice TEXT NOT NULL, PRIMARY KEY(owner, identity)) STRICT")
