@@ -46,6 +46,18 @@ def test_capture_stages_records_at_world_paths_without_materializing_them(tmp_pa
     assert _git(world, 'diff', '--cached', '--diff-filter=D', '--name-only') == ''
 
 
+def test_capture_rebuilds_private_index_after_unaccepted_objects_are_pruned(tmp_path, world):
+    home = tmp_path / 'home'
+    (home / 'sessions').mkdir(parents=True)
+    (home / 'sessions/turn').write_text('still in the owner home')
+    mappings = {'sessions': 'artefacts/codex/sessions'}
+    assert native_evidence.capture(home, mappings, world) == 1
+    _git(world, 'read-tree', '--empty')  # The superseded checkout no longer protects its objects.
+    _git(world, 'prune', '--expire=now')
+    assert native_evidence.capture(home, mappings, world) == 1
+    assert _git(world, 'show', ':artefacts/codex/sessions/turn') == 'still in the owner home'
+
+
 def test_capture_of_an_absent_mapping_is_a_no_op(tmp_path, world):
     assert native_evidence.capture(tmp_path / 'missing', {'sessions': 'artefacts/codex/sessions'}, world) == 0
     assert _git(world, 'ls-files') == ''
