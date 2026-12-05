@@ -999,6 +999,26 @@ def test_a_stale_index_lock_in_a_retained_checkout_is_cleared_and_a_fresh_one_is
     assert (again.path / "note.md").read_text() == "accepted elsewhere\n"
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux proc descriptor visibility")
+def test_unrelated_nondumpable_process_does_not_hold_every_checkout_lock(tmp_path):
+    from steward_harness.world.index_lock import retire
+
+    lock = tmp_path / "index.lock"
+    lock.touch()
+    # Same UID, but Linux disallows inspecting this unrelated process's fds.
+    child = subprocess.Popen([
+        sys.executable, "-c",
+        "import ctypes,sys; assert ctypes.CDLL(None).prctl(4, 0) == 0; "
+        "print('ready', flush=True); sys.stdin.read()",
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        retire(tmp_path, age=0)
+        assert not lock.exists()
+    finally:
+        child.communicate(timeout=5)
+
+
 def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path, caplog):
     from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
 
