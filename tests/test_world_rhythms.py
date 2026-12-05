@@ -2038,3 +2038,30 @@ def test_a_rhythm_that_fails_every_interval_is_paced_not_started_every_interval(
         clock[0] += 300
     assert 12 <= cognition.calls <= 12 + 24
     assert any("rhythm:sleep has had no answer" in text for text in reports(state))
+
+
+def test_a_paused_rhythm_is_not_superseded_and_its_checkout_is_not_touched(tmp_path, monkeypatch):
+    # An operator pauses a rhythm to look at what a failed run left. The next
+    # interval coming due must not delete that from under them.
+    config, state, checkpoint, service, cognition, _ = _rhythm(tmp_path, _LeavesFilesThenFails())
+    alerts = []
+    procedures = Procedures(config, state, {}, world=checkpoint.world,
+                            alert=lambda key, text: alerts.append(key))
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:20")
+    workspace = checkpoint.workspace(ConversationId("rhythm:sleep").workspace)
+    dead = state.rhythm_turns(ConversationId("rhythm:sleep"))[0]
+    state.set_rhythm_paused("sleep", True)
+    monkeypatch.setattr("steward_harness.procedures.time.time", lambda: NOW + DAY)
+    state.attempts.release("rhythm:sleep")
+    procedures.advance_world_rhythm(service)
+    procedures.supersede_world_rhythms(service)
+    procedures.run_world_rhythm(service, "sleep", "rhythm:sleep:21")  # Even asked for by name.
+    assert (workspace / "today.md").read_text() == "the digest of a day that is over\n"
+    assert state.get_turn(dead.turn_id) == dead and cognition.calls == 1
+    assert alerts == ["held:rhythm:sleep:20"]
+    # Resumed, the rule applies as for any rhythm.
+    state.set_rhythm_paused("sleep", False)
+    state.attempts.release("rhythm:sleep")
+    procedures.advance_world_rhythm(service)
+    assert state.result_receipt("rhythm:sleep:21") and not workspace.joinpath("today.md").exists()
+    assert alerts == ["held:rhythm:sleep:20", "superseded:sleep"]

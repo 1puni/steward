@@ -613,7 +613,7 @@ class Procedures:
         try:
             with self._world_rhythm_lease():
                 for name, observed in self.world_rhythm_observations(writer_active=False).items():
-                    if observed["superseding"]:
+                    if observed["superseding"] and not self.state.rhythm_paused(name):
                         self._supersede(conversations, name, int(observed["event"].split(":")[2]))
         except Busy as error:
             log.debug("world rhythm supersession deferred: %s", error)
@@ -629,6 +629,10 @@ class Procedures:
         for byte. Then the operator is told, and the attempt is marked, which
         is what makes all of this happen once.
         """
+        # A paused rhythm is the operator's to inspect: its failed run is not
+        # declared over and its checkout is not touched until it is resumed.
+        if self.state.rhythm_paused(name):
+            return False
         owner = ConversationId(f"rhythm:{name}")
         runs = rhythm_attempts(self.state.rhythm_turns(owner))
         in_hand = ({row["turn_id"] for row in self.state.claimed_turns()}

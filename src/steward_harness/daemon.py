@@ -1015,7 +1015,8 @@ class StewardDaemon:
                     f"silently broken; check `/rhythm list` and the controller log.")
             yield Attempt("rhythms"), self._procedures.advance_rhythms
             # One world writer; choose fresh due work when its queued slot runs.
-            if (any(value['eligible'] or value.get('superseding') for value in observations.values())
+            if (any(value['eligible'] or (value.get('superseding') and not state.rhythm_paused(name))
+                    for name, value in observations.items())
                     or self._procedures.held_continuation_due(observations, now=now)):
                 yield (Attempt("rhythm:world", model=True),
                        lambda: self._procedures.advance_world_rhythm(conversations))
