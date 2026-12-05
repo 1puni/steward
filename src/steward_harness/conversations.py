@@ -505,7 +505,8 @@ class ConversationService:
         Refused while a turn of this owner holds the checkout or awaits
         capture or acceptance there: that work is still in hand.
         """
-        if not isinstance(self._workspace, WorldTurnCheckpoint):
+        checkpoint = self._checkpoint_for(owner)
+        if checkpoint is None:
             return None
         active = self._state.active_turn(owner)
         if active is not None and self.executing(str(active.turn_id)):
@@ -514,7 +515,7 @@ class ConversationService:
         if any(row["conversation_id"] == str(owner) for row in held):
             raise ConversationBusy(f"{owner} still holds its checkout")
         with self._capture_lease(owner):
-            return self._workspace.discard(workspace_id=owner.workspace)
+            return checkpoint.discard(workspace_id=owner.workspace)
 
     def _claimed(self, event_id: str) -> sqlite3.Row | None:
         return next((row for row in self._state.claimed_turns() if row["turn_id"] == event_id), None)

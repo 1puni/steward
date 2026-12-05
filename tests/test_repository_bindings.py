@@ -16,7 +16,7 @@ from steward_harness.daemon import StewardDaemon
 from steward_harness.git_transport import controller_transport
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.state import StateDatabase
+from steward_harness.state import ConversationId, StateDatabase
 from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
 from test_world_durability import EditingCognition
 from test_world_remote import _commit, _git
@@ -311,6 +311,17 @@ def _two(tmp_path, gates=()):
                                   workspace=checkpoints["notes"], workspaces={"desk:app": checkpoints["app"]},
                                   timeout_seconds=30)
     return config, state, service, cognition, checkpoints
+
+
+def test_discard_only_clears_the_owners_bound_checkout(tmp_path):
+    _, _, service, _, checkpoints = _two(tmp_path)
+    owner = ConversationId("desk:app")
+    for checkpoint in checkpoints.values():
+        checkout = checkpoint.checkout(workspace_id=owner.workspace)
+        (checkout.path / "unfinished.md").write_text("abandoned")
+    service.discard_workspace(owner)
+    assert not checkpoints["app"].workspace(owner.workspace).exists()
+    assert (checkpoints["notes"].workspace(owner.workspace) / "unfinished.md").is_file()
 
 
 def _desk(service, owner, event):
