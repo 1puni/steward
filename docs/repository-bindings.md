@@ -51,8 +51,7 @@ not drift.
 
 A repository may set `remote_url: null` to keep conversation storage local. It
 then has no transport, takes no tasks or targets, and cannot carry gates,
-reviews or an upstream. Only a repository with a remote makes the instance
-require a separate execution identity.
+reviews or an upstream. Repositories that admit tasks require a separate execution identity.
 
 A conversation repository may also set `reconcile`, the workspace-write
 procedure that resolves its merge conflicts; `lock_dir`, a pre-created
@@ -69,6 +68,10 @@ state directory's `.<state db>.world.lock`) and the retained session location
 `provider.workdir/world-turns`, so an unfinished turn recovers over exactly the
 same Git objects and held attempts keep their names. A rhythm with
 `input: world` becomes `mode: conversation` over `repositories/world/<branch>`.
+The normalized repository carries `conversation_only: true`: its remote still
+exchanges turns, while its changes do not wake organisation rhythms, admit tasks
+or change the instance’s execution identity requirements.
 Serialized configuration has no world block, and no Git history or SQL is
 rewritten. A legacy world whose root is also a managed repository is refused:
-name that repository in `conversations` instead.
+name that repository in `conversations` instead. Two checkouts publishing to
+the same remote branch must also be represented by one bound repository.

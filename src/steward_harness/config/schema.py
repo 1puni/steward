@@ -233,6 +233,7 @@ class RepositoryConfig(BaseModel):
     # Explicitly null for a repository that is only ever local: conversations
     # may still write it, but tasks, targets and publication need a remote.
     remote_url: str | None
+    conversation_only: bool = False
     default_branch: str = "main"
     # The workspace-write procedure that resolves a conversation merge conflict.
     reconcile: str | None = None
@@ -853,7 +854,7 @@ class StewardConfig(BaseModel):
                                  "name that repository in conversations instead")
             workdir = _field(value.get("provider") or {}, "workdir") or ProviderConfig().workdir
             repositories["world"] = dict(
-                path=world.root, remote_url=world.remote_url, default_branch=world.branch,
+                path=world.root, remote_url=world.remote_url, default_branch=world.branch, conversation_only=True,
                 reconcile=world.reconcile, lock_dir=world.lock_dir,
                 session_workdir=str(Path(workdir) / "world-turns"))
             value.update(repositories=repositories, conversations={"repository": "world"})
@@ -902,13 +903,15 @@ class StewardConfig(BaseModel):
                 raise ValueError(f"unknown configured input {reference!r}")
             validate_git_branch(parts[2])
             conversation = isinstance(binding, ProcedureRhythmConfig) and binding.mode == "conversation"
+            if not conversation and self.repositories[parts[1]].conversation_only:
+                raise ValueError(f"task and target input cannot name a conversation-only repository: {reference}")
             if not conversation and self.repositories[parts[1]].remote_url is None:
                 raise ValueError(f"task and target input {reference!r} requires a repository remote")
         for rhythm in self.rhythms.values():
             if rhythm.procedure not in self.procedures:
                 raise ValueError("rhythm names an unknown procedure")
             if rhythm.repair is not None and (rhythm.mode != "conversation"
-                                              or rhythm.repair not in self.repositories):
+                                              or rhythm.repair not in self.task_repositories):
                 raise ValueError("rhythm repair names a configured repository for a world rhythm")
             # A held run is observed only when it runs: a policy that needs more
             # failures than the held attempts make would never admit a repair.
@@ -947,7 +950,7 @@ class StewardConfig(BaseModel):
                     # ref or task; a prefix naming neither would silence it.
                     root, _, rest = path.partition("/")
                     repository = rest.partition("/")[0]
-                    if not (root == "tasks" or (root == "repositories" and repository in self.repositories)):
+                    if not (root == "tasks" or (root == "repositories" and repository in self.task_repositories)):
                         raise ValueError(f"organisation rhythm path must name tasks/ or a "
                                          f"configured repositories/<name>: {path!r}")
             if rhythm.owner is not None:
@@ -966,6 +969,9 @@ class StewardConfig(BaseModel):
                     raise ValueError("rhythm after chain is a cycle: " + " > ".join((*chain, predecessor)))
                 chain.append(predecessor)
         for name, repository in self.repositories.items():
+            if repository.conversation_only and (name not in self.conversation_repositories
+                    or repository.gates or repository.requires or repository.upstream):
+                raise ValueError("a conversation-only repository must bind conversations and has no task policy")
             if name not in self.conversation_repositories and (
                     repository.reconcile or repository.lock_dir or repository.session_workdir):
                 raise ValueError(f"reconcile, lock_dir and session_workdir apply only to a "
@@ -1028,7 +1034,7 @@ class StewardConfig(BaseModel):
                 raise ValueError(
                     f"pipeline name {pipeline_name!r} must be a simple slug"
                 )
-            if pipeline.repository not in self.repositories:
+            if pipeline.repository not in self.task_repositories:
                 raise ValueError(
                     f"pipeline {pipeline_name!r} references unknown repository {pipeline.repository!r}"
                 )
@@ -1038,6 +1044,11 @@ class StewardConfig(BaseModel):
     def conversation_repositories(self) -> set[str]:
         """Repositories that conversation turns write through a checkpoint."""
         return {self.conversations.repository} if self.conversations else set()
+
+    @property
+    def task_repositories(self) -> set[str]:
+        return {name for name, repo in self.repositories.items()
+                if repo.remote_url is not None and not repo.conversation_only}
 
     def session_workdir(self, repository: str) -> str:
         """Where conversation turns keep their checkouts of this repository."""
@@ -1102,5 +1113,5 @@ class StewardConfig(BaseModel):
             or self.telegram is not None
             # A repository with a remote is published with credentials the
             # agent must never hold; a local-only one is just a directory.
-            or any(repository.remote_url is not None for repository in self.repositories.values())
+            or bool(self.task_repositories)
         )

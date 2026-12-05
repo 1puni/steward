@@ -27,7 +27,7 @@ from steward_harness.config.schema import (
 )
 from steward_harness.conversations import ConversationService
 from steward_harness.inbox import EventLog, InboundMessage, Inbox, InboxDrain, Source
-from steward_harness.git import redact_command_output
+from steward_harness.git import controller_git_dir, redact_command_output
 from steward_harness.git_transport import (
     ControllerGitTransport,
     GitTransportError,
@@ -519,7 +519,7 @@ class KernelCommands:
             # whatever the loop last saw.
             return self.targets.advance(name, force=True) if name in self.config.targets else f"Unknown target {name!r}."
         if verb == "retarget" and len(rest) == 1:
-            if rest[0] not in self.config.repositories:
+            if rest[0] not in self.config.task_repositories:
                 return f"Unknown repository {rest[0]!r}."
             try:
                 task = self.state.tasks.retarget(self.state.tasks.resolve(name), rest[0])
@@ -530,6 +530,8 @@ class KernelCommands:
         if repository is None:
             return f"Unknown repository {name!r}."
         if verb == "reconcile" and not rest:
+            if name not in self.config.task_repositories:
+                return f"{name} does not take tasks."
             # The operator is a driver like any other, and this runs on the
             # Telegram thread, beside the pass. It takes the same lock.
             try:
@@ -680,7 +682,7 @@ class StewardDaemon:
             for name, repository in self.config.repositories.items()
             if repository.remote_url is not None
         }
-        state.tasks.repositories = set(transports)
+        state.tasks.repositories = self.config.task_repositories
         conversation = self.config.conversations.repository if self.config.conversations else None
         for name, transport in transports.items():
             if name == conversation:
@@ -730,6 +732,8 @@ class StewardDaemon:
                       if conversation else None)
         # Every origin admits through the accepted task Git store.
         worktrees_root = Path(self.config.provider.workdir) / "worktrees"
+        transports = {name: transport for name, transport in transports.items()
+                      if name in state.tasks.repositories}
         state.tasks.transports = transports
 
         def telegram_admin(scope, request):
@@ -1257,7 +1261,8 @@ class StewardDaemon:
                 ("Git maintenance", lambda: maintain_git(
                     self.broker,
                     [repository.path for repository in self.config.repositories.values()],
-                    [state.tasks.path, *(transport.git_dir for transport in state.tasks.transports.values())],
+                    [state.tasks.path, *(controller_git_dir(state.path, name)
+                      for name, repo in self.config.repositories.items() if repo.remote_url is not None)],
                     [(checkpoint.world.root, checkpoint.lease)] if checkpoint is not None else [],
                 )),
             )

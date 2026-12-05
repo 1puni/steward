@@ -55,6 +55,8 @@ def test_a_legacy_world_loads_as_the_repository_it_always_was():
         world=dict(root="/srv/world", remote_url="git@github.com:owner/world.git", branch="trunk",
                    lock_dir="/srv/locks"),
     ))
+    assert not config.task_repositories
+    assert not config.requires_execution_boundary
     world = config.repositories["world"]
     # The same transport name, checkout, lock and retained session location:
     # an unfinished turn recovers over exactly the same Git objects.
