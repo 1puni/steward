@@ -991,27 +991,34 @@ def test_a_stale_index_lock_in_a_retained_checkout_is_cleared_and_a_fresh_one_is
     assert (again.path / "note.md").read_text() == "accepted elsewhere\n"
 
 
-def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path):
+def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path, caplog):
     from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
 
     world = _git_world(tmp_path / "world")
     checkpoint = _checkpoint(world, tmp_path)
     turn = checkpoint.checkout(workspace_id="rhythm-over")
     # A clean copy of accepted work costs only time to rebuild: it stays.
-    assert not checkpoint.discard(workspace_id="rhythm-over")
+    assert checkpoint.discard(workspace_id="rhythm-over") is None
     assert turn.path.exists()
     # What an unfinished run left goes, pending-evidence marker and all: the
     # records that marker waits for are in the owner's home, not in this tree.
     (turn.path / "half-written.md").write_text("partial\n")
     (turn.path / EVIDENCE_PENDING).write_text("")
-    assert checkpoint.discard(workspace_id="rhythm-over")
+    with caplog.at_level("WARNING"):
+        left = checkpoint.discard(workspace_id="rhythm-over")
     assert not turn.path.exists()
+    # What stopped existing is recorded before it does: returned and logged.
+    assert left.changed == ("?? half-written.md",) and left.commits == ()
+    assert "1 changed or untracked path (half-written.md)" == left.summary()
+    assert "?? half-written.md" in caplog.text
     fresh = checkpoint.checkout(workspace_id="rhythm-over")
     assert fresh.base_sha == _head(world.root) and not (fresh.path / "half-written.md").exists()
     # A local commit no acceptance took is unaccepted work too.
     (fresh.path / "note.md").write_text("committed by the dead run\n")
     subprocess.run(["git", "add", "note.md"], cwd=fresh.path, check=True)
-    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@x", "commit", "-qm", "local"],
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@x", "commit", "-qm", "local digest"],
                    cwd=fresh.path, check=True)
-    assert checkpoint.discard(workspace_id="rhythm-over")
-    assert not checkpoint.discard(workspace_id="rhythm-over")  # Nothing left to remove.
+    left = checkpoint.discard(workspace_id="rhythm-over")
+    assert len(left.commits) == 1 and left.commits[0].endswith(" local digest")
+    assert "1 unaccepted commit" in left.summary() and "local digest" in left.summary()
+    assert checkpoint.discard(workspace_id="rhythm-over") is None  # Nothing left to remove.

@@ -643,7 +643,7 @@ class Procedures:
             return True
         by = f"rhythm:{name}:{index}"
         try:
-            conversations.discard_workspace(owner)
+            left = conversations.discard_workspace(owner)
         except (Busy, ConversationBusy, WorldUpdatePending, RuntimeError, OSError,
                 subprocess.SubprocessError) as error:
             log.info("world rhythm %s cannot yet replace %s: %s", by, stale, error)
@@ -663,8 +663,10 @@ class Procedures:
                    + ("an interval" if len(said) == 1 else f"{len(said)} intervals")
                    + f", and {by} is now due, so nothing continues the old work: a run is not "
                    "restarted once its next interval has come.\n" + "\n".join(said)
-                   + "\nIts checkout was cleared of what that work left; provider records stay "
-                   "in the owner's home for its next accepted run to commit.")
+                   + (f"\nIts checkout was removed with what that work left: {left.summary()}. "
+                      "The controller log lists all of it. " if left else
+                      "\nIts checkout held nothing an accepted commit does not. ")
+                   + "Provider records stay in the owner's home for its next accepted run to commit.")
         for old in stale:
             self.state.supersede_turn(runs[old][-1].turn_id, f"{SUPERSEDED_PREFIX}{by}")
         return True

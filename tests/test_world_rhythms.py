@@ -1953,6 +1953,8 @@ def test_a_fresh_run_after_supersession_neither_sees_nor_commits_what_the_dead_r
     assert [key for key, _ in alerts] == ["held:rhythm:sleep:20", "superseded:sleep"]
     text = alerts[1][1]
     assert "rhythm:sleep:20" in text and "rhythm:sleep:21 is now due" in text and "provider died mid-run" in text
+    # What the removal destroyed is in the report, not only gone.
+    assert "2 changed or untracked paths (half-written.md, today.md)" in text
     assert procedures.world_rhythm_observations(now=NOW + DAY)["sleep"]["superseding"] == []
     assert state.rhythm_turns(ConversationId("rhythm:sleep"))[1].source_event_key == "rhythm:sleep:21"
 

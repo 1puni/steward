@@ -20,7 +20,7 @@ from steward_harness.runtime.contracts import (
 )
 from steward_harness.world.orientation import repository_orientation, world_orientation
 from steward_harness.world.turn_checkpoint import (
-    WorldContentConflict, WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending,
+    Discarded, WorldContentConflict, WorldTurnCheckpoint, WorldTurnWorktree, WorldUpdatePending,
 )
 from steward_harness.lease import Busy, Lease
 from steward_harness.state import (
@@ -473,14 +473,14 @@ class ConversationService:
             TurnId(event_id),
             "no execution remained and no reply was retained; the checkout keeps its work")
 
-    def discard_workspace(self, owner: ConversationId) -> bool:
+    def discard_workspace(self, owner: ConversationId) -> Discarded | None:
         """Clear an owner's checkout of work that is over, so its next turn starts clean.
 
         Refused while a turn of this owner holds the checkout or awaits
         capture or acceptance there: that work is still in hand.
         """
         if not isinstance(self._workspace, WorldTurnCheckpoint):
-            return False
+            return None
         held = [*self._state.claimed_turns(), *self._state.pending_turns()]
         if any(row["conversation_id"] == str(owner) for row in held):
             raise ConversationBusy(f"{owner} still holds its checkout")

@@ -74,6 +74,29 @@ class WorldTurnWorktree:
     base_sha: str
 
 
+@dataclass(frozen=True, slots=True)
+class Discarded:
+    """What a removed checkout held that no accepted commit does."""
+
+    path: Path
+    changed: tuple[str, ...]  # `git status --porcelain` lines.
+    commits: tuple[str, ...]  # Local commits no acceptance took, as `<sha> <subject>`.
+    unreadable: str | None = None
+
+    def summary(self, shown: int = 5) -> str:
+        if self.unreadable:
+            return f"Git could not read it ({self.unreadable[-200:]})"
+        parts = []
+        if self.changed:
+            parts.append(f"{len(self.changed)} changed or untracked path{'s' if len(self.changed) != 1 else ''} ("
+                         + ", ".join(line[3:] for line in self.changed[:shown])
+                         + (", …" if len(self.changed) > shown else "") + ")")
+        if self.commits:
+            parts.append(f"{len(self.commits)} unaccepted commit{'s' if len(self.commits) != 1 else ''} ("
+                         + "; ".join(self.commits[:shown]) + (", …" if len(self.commits) > shown else "") + ")")
+        return " and ".join(parts) or "nothing but a pending-records marker"
+
+
 class WorldTurnCheckpoint:
     """Isolate world edits, retain their objects, and accept one exact revision."""
 
@@ -139,14 +162,13 @@ class WorldTurnCheckpoint:
             sha = self.world.input_cursor()
             path = self.workspace(workspace_id)
             if self.broker.path_exists(path):
-                self._clear_stale_index_lock(path)
                 self._refresh_workspace(path, sha)
                 sha = self._git(path, "rev-parse", "HEAD").stdout.strip()
             else:
                 self._add_worktree(path, sha)
         return WorldTurnWorktree(path, sha)
 
-    def discard(self, *, workspace_id: str) -> bool:
+    def discard(self, *, workspace_id: str) -> Discarded | None:
         """Remove an owner's checkout unless it is a clean copy of accepted work.
 
         For an owner whose unfinished work is over: its next checkout is then
@@ -155,18 +177,34 @@ class WorldTurnCheckpoint:
         would only cost time. A pending-evidence marker does not keep the
         checkout here: the records it waits for are files in the owner's
         native home, not in this tree, and capture stages them from there.
+
+        What is removed is read first, logged whole, and returned, so the
+        only record of work that is about to stop existing is not the removal.
         """
         with self.lease:
             path = self.workspace(workspace_id)
             if not self.broker.path_exists(path):
-                return False
-            if not self.broker.path_exists(path / EVIDENCE_PENDING):
-                try:
-                    if (not self._git(path, "status", "--porcelain", "--untracked-files=all").stdout.strip()
-                            and not self.unaccepted(path, self.world.input_cursor())):
-                        return False
-                except RuntimeError:
-                    pass  # A checkout Git cannot read is not one to resume either.
+                return None
+            try:
+                changed = tuple(line for line in self._git(
+                    path, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
+                    if line[3:] != EVIDENCE_PENDING)
+                unaccepted = self.unaccepted(path, self.world.input_cursor())
+                commits = tuple(self._git(
+                    path, "log", "--format=%h %s", "--no-walk=unsorted",
+                    *unaccepted).stdout.splitlines() if unaccepted else ())
+                unreadable = None
+            except RuntimeError as error:
+                # A checkout Git cannot read is not one to resume either.
+                changed, commits, unreadable = (), (), str(error)
+            if (unreadable is None and not changed and not commits
+                    and not self.broker.path_exists(path / EVIDENCE_PENDING)):
+                return None
+            left = Discarded(path, changed, commits, unreadable)
+            log.warning("discarding world checkout %s: %d changed or untracked paths, %d unaccepted "
+                        "commits%s\n%s", path, len(changed), len(commits),
+                        f"; unreadable: {unreadable}" if unreadable else "",
+                        "\n".join([*changed, *commits]))
             self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
             self.broker.run([self.broker.python_executable, "-I", "-c",
                 "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(path)],
@@ -174,7 +212,7 @@ class WorldTurnCheckpoint:
             self._git(self.world.root, "worktree", "prune", check=False)
             if self.broker.path_exists(path):
                 raise WorldUpdatePending(f"world checkout {path.name} could not be removed")
-        return True
+        return left
 
     def _clear_stale_index_lock(self, path: Path) -> None:
         """Remove an index lock no live command can hold from an owner's checkout.
@@ -239,6 +277,7 @@ class WorldTurnCheckpoint:
         top = Path(self._git(path, "rev-parse", "--show-toplevel").stdout.strip())
         if self.broker.is_symlink(path) or top != path or common != expected:
             raise WorldUpdatePending(f"retained workspace no longer belongs to its world: {path}")
+        self._clear_stale_index_lock(path)
         # Interrupted tools, ignored environments, and uncommitted edits belong
         # to the session. Resume them as-is; acceptance will reconcile later.
         if self.broker.path_exists(path / EVIDENCE_PENDING):
