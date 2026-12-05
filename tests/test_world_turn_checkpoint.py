@@ -6,6 +6,7 @@ from state_fixtures import prepare_turn
 
 import json
 import os
+import sys
 import subprocess
 import time
 import threading
@@ -986,6 +987,13 @@ def test_a_stale_index_lock_in_a_retained_checkout_is_cleared_and_a_fresh_one_is
     # Older than any deadline a Git step here is given, no command holds it.
     old = time.time() - (STALE_INDEX_LOCK_MINUTES + 2) * 60
     os.utime(lock, (old, old))
+    if sys.platform.startswith("linux"):
+        # Age alone cannot clear a live Git process's lock or index.
+        for opened in (lock, lock.with_name("index")):
+            with opened.open("rb"):
+                with pytest.raises(RuntimeError, match="index.lock"):
+                    checkpoint.checkout(workspace_id="conversation-locked")
+            assert lock.exists()
     again = checkpoint.checkout(workspace_id="conversation-locked")
     assert not lock.exists()
     assert (again.path / "note.md").read_text() == "accepted elsewhere\n"

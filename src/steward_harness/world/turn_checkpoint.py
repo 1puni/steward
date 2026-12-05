@@ -46,6 +46,7 @@ MATERIALIZE_SECONDS = 900
 # deadline any Git step here is given outlived the command that took it.
 STALE_INDEX_LOCK_MINUTES = 2 * MATERIALIZE_SECONDS // 60
 
+_INDEX_LOCK = Path(__file__).with_name("index_lock.py").read_text()
 _NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py").read_text()
 
 
@@ -217,19 +218,14 @@ class WorldTurnCheckpoint:
     def _clear_stale_index_lock(self, path: Path) -> None:
         """Remove an index lock no live command can hold from an owner's checkout.
 
-        Git's lock is a bare file with no holder to ask, so staleness is
-        argued, not read. Only two writers touch this index: the owner's
-        execution, which is not running (this call is that owner's next turn
-        starting, and a turn's processes end with it), and the harness's own
-        Git, which runs one command at a time under the world lease held
-        here and is killed at its deadline. The age bound is the margin for
-        anything that argument missed. Agent-owned: removed as the execution
-        identity, never as root.
+        The next turn holds the world lease and the previous Git deadline has
+        passed twice. On Linux the execution user also checks its open file
+        descriptors before removal. Other platforms use the age and lease.
         """
         git_dir = self._git(path, "rev-parse", "--absolute-git-dir").stdout.strip()
         removed = self.broker.run(
-            ["find", git_dir, "-maxdepth", "1", "-name", "index.lock", "-type", "f",
-             "-mmin", f"+{STALE_INDEX_LOCK_MINUTES}", "-print", "-delete"],
+            [self.broker.python_executable, "-I", "-c", _INDEX_LOCK,
+             git_dir, str(STALE_INDEX_LOCK_MINUTES * 60)],
             cwd=path, timeout=60,
         ).stdout.strip()
         if removed:
