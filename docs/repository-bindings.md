@@ -14,6 +14,8 @@ repositories:
     remote_url: git@github.com:owner/app.git
 conversations:
   repository: notes
+  bindings:
+    desk:app: app
 rhythms:
   sleep:
     schedule: 86400
@@ -21,20 +23,37 @@ rhythms:
     mode: conversation
     input: repositories/notes/main
     owner: null
+  app-reflection:
+    schedule: 3600
+    procedure: reflect
+    mode: conversation
+    input: repositories/app/main
+    owner: null
 ```
 
 The binding is trusted configuration. A model call cannot choose another
-destination. Operator turns, task-result assessments and `mode: conversation`
-rhythms write the conversation repository through its checkpoint, under its
-lease, as described in [durable world turns](world-turn-durability.md).
-`mode: task`, the default, admits ordinary task work over a rhythm's input.
-Omitting `conversations` leaves operator turns read-only in `provider.workdir`.
+destination, and topic words do not switch it. Operator turns and task-result
+assessments write `conversations.repository`, unless `bindings` names their
+conversation (`telegram:<topic>` or `desk:<key>`); a `mode: conversation`
+rhythm writes its input repository, which may be any configured repository,
+at its default branch. Each of these conversation repositories has its own
+checkpoint, lease and retained sessions, as described in
+[durable world turns](world-turn-durability.md), and different owners'
+histories stay separate. `mode: task`, the default, admits ordinary task work
+over a rhythm's input. Omitting `conversations` leaves operator turns
+read-only in `provider.workdir`; bound rhythms still write.
+
+Retained output is accepted in the repository it was written in, whatever the
+binding says by then, and is refused if that repository is no longer a
+conversation repository. A conversation with a retained native session cannot
+move to another repository until it is cleared, so one owner's session never
+carries knowledge into another's repository.
 
 ## One owner per exchange
 
 A repository with a remote has one controller Git transport. Its task outcomes
 are published by the `repository:<name>` owner, as for any repository. The
-conversation repository's exchange with its remote is its own owner,
+exchange of each conversation repository with its remote is its own owner,
 `<name>:remote`: it fetches, takes in what other writers pushed under the
 conversation lease, and publishes accepted turns by a compare-and-swap push.
 A local change or a scoped notice makes it due, with a 30-second fallback until
@@ -45,7 +64,7 @@ never runs beside that repository's task publication.
 
 Other repositories are followed on [scoped notices](repository-notifications.md)
 by `repository-reader:<name>`, which refreshes the agent's view of the remote
-and fast-forwards a clean default-branch checkout. The conversation repository has no reader: its checkout moves only by
+and fast-forwards a clean default-branch checkout. A conversation repository has no reader: its checkout moves only by
 acceptance under its own lease, and accepted turns waiting to be published are
 not drift.
 

@@ -16,7 +16,7 @@ from steward_harness.daemon import StewardDaemon
 from steward_harness.git_transport import controller_transport
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.state import StateDatabase
+from steward_harness.state import ConversationId, StateDatabase
 from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
 from test_world_durability import EditingCognition
 from test_world_remote import _commit, _git
@@ -279,3 +279,141 @@ def test_an_unaccepted_local_commit_is_not_published_past_a_failing_gate(tmp_pat
     with pytest.raises(WorldUpdatePending, match="Gate failed"):
         checkpoint.converge()
     assert _published(config) == before
+
+
+def _two(tmp_path, gates=()):
+    """`notes` holds the default conversation; `desk:app` writes `app` by binding."""
+    work = tmp_path / "work"
+    work.mkdir()
+    repositories = {name: _repository(tmp_path, name) | dict(gates=gates) for name in ("notes", "app")}
+    config = StewardConfig.model_validate(dict(
+        identity=IDENTITY,
+        provider=dict(workdir=str(work), state_db=str(tmp_path / "state" / "state.db")),
+        repositories=repositories,
+        conversations=dict(repository="notes", bindings={"desk:app": "app"}),
+    ))
+    state = StateDatabase(config.provider.state_db)
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig())
+    daemon = StewardDaemon(config, tmp_path / "steward.yaml", broker=broker)
+    transports = {name: controller_transport(config, name) for name in repositories}
+    checkpoints = {name: daemon._repository_checkpoint(state, name, lambda _turn: None, transports[name])
+                   for name in repositories}
+    reconciler = RepositoryReconciler(state=state, repositories=config.repositories, transports=transports,
+                                      worktrees_root=work / "gates", broker=broker)
+    for name, checkpoint in checkpoints.items():
+        checkpoint.validate_revision = lambda candidate, base, name=name: reconciler.validate_revision(
+            name, candidate, base)
+        checkpoint.publish_revision = lambda candidate, base, name=name: reconciler.publish_revision(
+            name, candidate, base)
+    cognition = EditingCognition()
+    cognition.submit = False
+    service = ConversationService(state, cognition, provider_order=("codex",), profile="balanced",
+                                  workspace=checkpoints["notes"], workspaces={"desk:app": checkpoints["app"]},
+                                  timeout_seconds=30)
+    return config, state, service, cognition, checkpoints
+
+
+def test_discard_only_clears_the_owners_bound_checkout(tmp_path):
+    _, _, service, _, checkpoints = _two(tmp_path)
+    owner = ConversationId("desk:app")
+    for checkpoint in checkpoints.values():
+        checkout = checkpoint.checkout(workspace_id=owner.workspace)
+        (checkout.path / "unfinished.md").write_text("abandoned")
+    service.discard_workspace(owner)
+    assert not checkpoints["app"].workspace(owner.workspace).exists()
+    assert (checkpoints["notes"].workspace(owner.workspace) / "unfinished.md").is_file()
+
+
+def _desk(service, owner, event):
+    return service.run_turn(transport="desk", transport_key=owner, source_event_key=event,
+                            operator_id="operator", text=f"Write for {owner}.")
+
+
+def test_bindings_name_configured_repositories_and_conversation_owners():
+    base = dict(identity=IDENTITY, repositories=dict(
+        notes=dict(path="/srv/notes", remote_url=None), app=dict(path="/srv/app", remote_url=None)))
+    config = StewardConfig.model_validate(base | dict(
+        conversations=dict(repository="notes", bindings={"telegram:7": "app"})))
+    assert config.conversation_repositories == {"notes", "app"}
+    assert config.conversation_repository("telegram:7") == "app"
+    assert config.conversation_repository("telegram:8") == "notes"
+    for bindings, error in (({"telegram:7": "missing"}, "unknown repository"),
+                            ({"rhythm:sleep": "app"}, "invalid conversation binding")):
+        with pytest.raises(ValidationError, match=error):
+            StewardConfig.model_validate(base | dict(conversations=dict(repository="notes", bindings=bindings)))
+
+
+def test_each_bound_repository_accepts_and_publishes_only_its_own_turns(tmp_path):
+    config, state, service, cognition, checkpoints = _two(tmp_path)
+    for owner, event in (("operator", "n1"), ("operator", "n2"), ("app", "a1")):
+        assert state.get_turn(_desk(service, owner, event).turn_id).state == "completed"
+    for name, checkpoint in checkpoints.items():
+        assert checkpoint.converge() == checkpoint.world.input_cursor()
+        history = _git("log", "--format=%B", cwd=Path(config.repositories[name].remote_url))
+        assert ("Write for operator." in history) == (name == "notes")
+        assert ("Write for app." in history) == (name == "app")
+    assert cognition.calls == 3
+
+
+@pytest.mark.parametrize("owner, repository", [("operator", "notes"), ("app", "app")])
+def test_each_binding_meets_its_own_repository_gate(tmp_path, owner, repository):
+    gate = tmp_path / "gate.py"
+    gate.write_text("raise SystemExit(1)\n")
+    config, state, service, _, checkpoints = _two(tmp_path, [dict(argv=[sys.executable, str(gate)])])
+    before = {name: checkpoint.world.input_cursor() for name, checkpoint in checkpoints.items()}
+    with pytest.raises(WorldUpdatePending, match="Gate failed"):
+        _desk(service, owner, "blocked")
+    assert {name: checkpoint.world.input_cursor() for name, checkpoint in checkpoints.items()} == before
+    assert state.pending_turns()[0]["world_root"] == str(checkpoints[repository].world.root)
+
+
+def test_retained_output_is_accepted_in_the_repository_it_was_written_in(tmp_path, monkeypatch):
+    gate = tmp_path / "gate.py"
+    gate.write_text("raise SystemExit(1)\n")
+    config, state, service, cognition, checkpoints = _two(tmp_path, [dict(argv=[sys.executable, str(gate)])])
+    with pytest.raises(WorldUpdatePending, match="Gate failed"):
+        _desk(service, "app", "blocked")
+    # The binding changes while the output waits; the output does not follow it.
+    service._workspaces.update({"desk:app": checkpoints["notes"], "rhythm:reflect": checkpoints["app"]})
+    gate.write_text("# Repaired.\n")
+    _wait_out_backoff(monkeypatch)
+    service.accept_prepared(state.pending_turns()[0]["turn_id"])
+    assert (checkpoints["app"].world.root / "decision.md").exists()
+    assert not (checkpoints["notes"].world.root / "decision.md").exists()
+    assert cognition.calls == 1
+
+
+def test_a_native_session_is_not_carried_into_another_repository(tmp_path):
+    _, _, service, cognition, checkpoints = _two(tmp_path)
+    _desk(service, "operator", "n1")
+    service._workspaces["desk:operator"] = checkpoints["app"]
+    with pytest.raises(ValueError, match="clear its native session"):
+        _desk(service, "operator", "n2")
+    assert cognition.calls == 1
+    assert not (checkpoints["app"].world.root / "decision.md").exists()
+
+
+def test_conversation_rhythms_bind_any_repository_without_a_default_conversation(tmp_path):
+    from steward_harness.procedures import Procedures
+
+    config, state, _, cognition, checkpoints = _two(tmp_path)
+    instructions = tmp_path / "reflect.md"
+    instructions.write_text("Reflect on this repository.\n")
+    bound = StewardConfig.model_validate(config.model_dump() | dict(
+        conversations=None,
+        procedures={"reflect": dict(instructions=str(instructions), provider="codex",
+                                    model=dict(model="m"), access="workspace-write")},
+        rhythms={name: dict(schedule=60, procedure="reflect", mode="conversation",
+                            input=f"repositories/{name}/main", owner=None, paths=["README.md"])
+                 for name in checkpoints}))
+    assert bound.conversation_repositories == {"notes", "app"}
+    assert bound.conversation_repository("rhythm:app") == "app"
+    assert bound.conversation_repository("desk:operator") is None
+    service = ConversationService(state, cognition, provider_order=("codex",), profile="balanced",
+                                  workspace=tmp_path, timeout_seconds=30,
+                                  workspaces={f"rhythm:{name}": item for name, item in checkpoints.items()})
+    procedures = Procedures(bound, state, {}, worlds={name: item.world for name, item in checkpoints.items()})
+    for name in ("notes", "app"):
+        assert procedures.run_world_rhythm(service, name, f"rhythm:{name}:1") == "ran"
+        assert (checkpoints[name].world.root / "decision.md").exists()
+    assert cognition.calls == 2

@@ -206,10 +206,13 @@ def world_rhythm_observation(rhythms, name, now, *, run=None, latest=None,
 
 
 class Procedures:
-    def __init__(self, config, state, transports, *, world=None, alert=None):
+    def __init__(self, config, state, transports, *, world=None, alert=None, worlds=None):
         self.config, self.state, self.transports = config, state, transports
         self.alert = alert or (lambda key, text: state.attempts.report(key, text))
+        # The conversation repository's world, and any other repository a
+        # conversation rhythm is bound to, by name.
         self.world = world
+        self.worlds = dict(worlds or {})
         # Per quiet rhythm: the commits seen so far, and when the newest arrived.
         self._quiet = {}
         # Per procedure rhythm: the bucket whose fetch it has already made.
@@ -716,7 +719,11 @@ class Procedures:
         while anything another turn wrote since its base still counts.
         """
         last = self.state.last_world_candidate(ConversationId(f"rhythm:{name}"))
-        return last is None or self.world.changed(last, paths, sources)
+        return last is None or self._world_of(name).changed(last, paths, sources)
+
+    def _world_of(self, name):
+        """The repository a conversation rhythm is bound to."""
+        return self.worlds.get(self.config.rhythms[name].input.split("/", 2)[1], self.world)
 
     def _watch(self, name, command, index):
         """Ask the rhythm's watch, once per interval, whether anything happened.
@@ -732,7 +739,8 @@ class Procedures:
         if cached is not None and cached[0] == index:
             return cached[1]
         try:
-            done = self.world.execution_broker.run([command], cwd=self.world.root, timeout=30)
+            world = self._world_of(name)
+            done = world.execution_broker.run([command], cwd=world.root, timeout=30)
             woke = done.stdout.strip() if done.returncode == 0 else (False if done.returncode == 1 else None)
             detail = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
