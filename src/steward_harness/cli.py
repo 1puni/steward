@@ -19,6 +19,7 @@ from steward_harness.config.loader import load_config
 from steward_harness.daemon import StewardDaemon, exit_on_thread_fault
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.providers import build_runtimes
+from steward_harness.runtime.native_evidence import run_evidence
 from steward_harness.state import ConversationId, TaskSpec
 from steward_harness.task_store import GitTaskStore
 from steward_harness.citations import GitCitations, NoWebDestination
@@ -158,6 +159,22 @@ def _cmd_cite(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_custody(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        broker = UntrustedExecutionBroker.for_steward(config, args.config)
+        checkout = broker.resolve_path(args.checkout)
+        with StewardDaemon(config, args.config, broker=broker)._daemon_lease():
+            result = run_evidence(broker, args.custody_command, checkout,
+                                  inspection=getattr(args, "inspection", None))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if result:
+        print(result)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="steward", description="Autonomous project steward kernel"
@@ -189,6 +206,18 @@ def main(argv: list[str] | None = None) -> int:
     add_p.add_argument("--priority", type=int, default=0)
     add_p.add_argument("--brief-file", required=True, help="UTF-8 file containing the request")
 
+    custody_p = subparsers.add_parser("native-custody", help="Inspect and recover stopped native work")
+    custody_commands = custody_p.add_subparsers(dest="custody_command", required=True)
+    for command in ("inspect", "recover", "resolve"):
+        operation = custody_commands.add_parser(command)
+        operation.add_argument("--config", required=True)
+        operation.add_argument("--checkout", required=True)
+        operation.add_argument("--writers-stopped", action="store_true", required=True,
+                               help="Confirm all controllers and native writers sharing this checkout are stopped")
+        if command == "resolve":
+            operation.add_argument("--inspection", required=True,
+                                   help="Inventory ID after accounting for all possible source homes")
+
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -204,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_task_add(args)
     if args.command == "cite":
         return _cmd_cite(args)
+    if args.command == "native-custody":
+        return _cmd_custody(args)
     return 0
 
 

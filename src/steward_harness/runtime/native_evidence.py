@@ -142,21 +142,28 @@ def _lock_registration(git_dir: Path) -> None:
     # path disappears. Keep any lock the operator already owns.
     if not (git_dir / "commondir").is_file():
         return
-    try:
-        stream = (git_dir / "locked").open("xb")
-    except FileExistsError:
-        return
-    with stream:
-        stream.write(_REGISTRATION_LOCK)
-        stream.flush()
-        os.fsync(stream.fileno())
-    _sync_directory(git_dir)
+    lock = git_dir / "locked"
+    if not os.path.lexists(lock):
+        with tempfile.NamedTemporaryFile(dir=git_dir, prefix=".steward-worktree-lock-") as stream:
+            stream.write(_REGISTRATION_LOCK)
+            stream.flush()
+            os.fsync(stream.fileno())
+            try:
+                os.link(stream.name, lock)
+            except FileExistsError:
+                pass
+            _sync_directory(git_dir)
+    if not stat.S_ISREG(lock.lstat().st_mode):
+        raise ValueError("invalid worktree registration lock")
 
 
 def _unlock_registration(git_dir: Path) -> None:
     lock = git_dir / "locked"
     try:
-        with lock.open("rb") as stream:
+        descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("invalid worktree registration lock")
             ours = stream.read(len(_REGISTRATION_LOCK) + 1) == _REGISTRATION_LOCK
     except FileNotFoundError:
         return
@@ -200,6 +207,19 @@ def _clear(workspace: Path, marker: Path) -> None:
     _unlock_registration(marker.parent)
 
 
+def _valid_source(source: object) -> bool:
+    if source is None:
+        return True
+    if not isinstance(source, list) or len(source) != 2:
+        return False
+    home, mappings = source
+    return (isinstance(home, str) and Path(home).is_absolute() and isinstance(mappings, dict)
+            and all(isinstance(name, str) and name not in {"", ".", ".."} and "/" not in name
+                    and isinstance(path, str) and path and not path.startswith(("/", ":"))
+                    and all(component not in {"", ".", "..", ".git"} for component in path.split("/"))
+                    for name, path in mappings.items()))
+
+
 @contextmanager
 def _custody(workspace: Path):
     git_dir, top = _git(workspace, "rev-parse", "--absolute-git-dir", "--show-toplevel").splitlines()
@@ -220,7 +240,7 @@ def _custody(workspace: Path):
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("invalid native evidence custody file")
                 sources = json.load(stream)
-                if not isinstance(sources, list):
+                if not isinstance(sources, list) or not all(map(_valid_source, sources)):
                     raise ValueError("invalid native evidence custody state")
         legacy = workspace / _LEGACY_MARKER
         if not sources and os.path.lexists(legacy):
@@ -533,6 +553,45 @@ def _recover_scratch(workspace: Path, marker: Path, sources: list) -> None:
         _clear(workspace, marker)
 
 
+def _inspect_hold(workspace: Path, marker: Path, sources: list) -> dict:
+    head, snapshots = _checkout_snapshots(workspace, sources, write=False)
+    legacy = workspace / _LEGACY_MARKER
+    legacy_blob = (_git(workspace, "hash-object", "--no-filters", "--", str(legacy)).strip()
+                   if legacy.exists() else None)
+    head_marker = _git(workspace, "ls-tree", head, "--", _LEGACY_MARKER) if head else ""
+    inventory = {
+        "checkout": str(workspace.resolve()),
+        "registration": str(marker.parent),
+        "head": head,
+        "sources": sources,
+        "legacy_in_head": bool(head_marker),
+        "legacy_blob": legacy_blob,
+        "status": _git(workspace, "status", "--porcelain", "--untracked-files=all").splitlines(),
+        "records": dict(zip(("index", "merge_base", "ours", "theirs", "checkout"), snapshots, strict=True)),
+    }
+    inventory["inspection"] = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+    return inventory
+
+
+def _resolve_hold(workspace: Path, marker: Path, sources: list, inspection: str | None) -> None:
+    if None not in sources:
+        raise IncompleteEvidence("only a hold with an unknown source can be resolved by inspection")
+    inventory = _inspect_hold(workspace, marker, sources)
+    if inventory["inspection"] != inspection:
+        raise IncompleteEvidence("the native custody inventory must be inspected again")
+    legacy = workspace / _LEGACY_MARKER
+    if legacy.stat().st_size:
+        head_marker = _git(workspace, "ls-tree", inventory["head"], "--", _LEGACY_MARKER).split()
+        if len(head_marker) < 3 or head_marker[2] != inventory["legacy_blob"]:
+            raise IncompleteEvidence("retain the changed legacy marker separately before resolving")
+    _pin_records(workspace, marker, sources, recover_homes=False)
+    remaining = [source for source in sources if source is not None]
+    if remaining:
+        _save_custody(marker, remaining)
+    else:
+        _clear(workspace, marker)
+
+
 def leave_to_git(workspace: Path) -> int:
     """Keep committed provider records out of a checkout; Git already holds them.
 
@@ -565,14 +624,16 @@ def leave_to_git(workspace: Path) -> int:
     return len(clean)
 
 
-def run_evidence(broker, operation, workspace, *, cwd=None, home=None, records=None, force=True):
+def run_evidence(broker, operation, workspace, *, cwd=None, home=None, records=None, force=True,
+                 inspection=None, timeout=300):
     """Run capture and custody operations with the same identity as the provider."""
     from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError
 
     result = broker.run(
-        [broker.python_executable, "-I", "-c", _SCRIPT], cwd=cwd or workspace, timeout=300,
+        [broker.python_executable, "-I", "-c", _SCRIPT], cwd=cwd or workspace, timeout=timeout,
         input_text=json.dumps([operation, str(home) if home else None, records or {},
-                               str(workspace) if workspace else None, {"force": force}]),
+                               str(workspace) if workspace else None,
+                               {"force": force, "inspection": inspection}]),
     )
     if result.returncode == 75 and operation == "check":
         raise NativeStorageDeferred(result.stderr.strip()[-500:])
@@ -600,12 +661,19 @@ def _main() -> None:
         except RuntimeError as error:
             print(error, file=sys.stderr)
             sys.exit(75)  # EX_TEMPFAIL: admission deferred, nothing started.
-    elif operation in {'pending', 'begin', 'capture', 'recover'}:
-        with _custody(Path(workspace)) as (marker, sources):
+    elif operation in {'pending', 'begin', 'capture', 'recover', 'inspect', 'resolve'}:
+        checkout = Path(workspace)
+        with _custody(checkout) as (marker, sources):
             source = [home, records]
             if operation == 'pending':
                 print("pending" if sources else "clear")
+            elif operation == 'inspect':
+                print(json.dumps(_inspect_hold(checkout, marker, sources), indent=2))
+            elif operation == 'resolve':
+                _resolve_hold(checkout, marker, sources, policy.get("inspection"))
             elif operation == 'begin':
+                if not _valid_source(source):
+                    raise ValueError("invalid native evidence source")
                 if None in sources:
                     raise RuntimeError("legacy native evidence requires inspection before writing")
                 if source not in sources:
@@ -615,7 +683,6 @@ def _main() -> None:
             else:
                 if None in sources:
                     raise IncompleteEvidence("legacy native evidence requires inspection before capturing")
-                checkout = Path(workspace)
                 held = source in sources
                 scratch = held and checkout.name.startswith("integration-")
                 if scratch:
