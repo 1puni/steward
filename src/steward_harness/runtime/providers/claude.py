@@ -123,7 +123,7 @@ def _declines_turn(provider: str, message: str) -> bool:
     """
     text = message.strip().casefold()
     if (
-        provider == "glm"
+        provider.casefold() == "glm"
         and text.startswith("api error: request rejected (429)")
         and "[1308]" in text
         and "usage limit reached" in text

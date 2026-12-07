@@ -600,18 +600,3 @@ def test_a_declined_turn_still_reaches_a_fallback_without_command_identity(tmp_p
     with pytest.raises(RuntimeUnavailable):
         emit(stream, type="result", subtype="success", is_error=True,
              result="Failed to authenticate: OAuth session expired and could not be refreshed")
-
-
-@pytest.mark.parametrize("tool_ran", [False, True])
-def test_glm_quota_declines_only_before_tool_use(tmp_path, tool_ran):
-    stream = bare(tmp_path)
-    emit(stream, type="system", subtype="init", model="glm")
-    if tool_ran:
-        emit(stream, type="assistant", parent_tool_use_id=None,
-             message={"content": [{"type": "tool_use", "name": "Read", "input": {}}]})
-
-    expected_error = RuntimeExecutionError if tool_ran else RuntimeUnavailable
-    with pytest.raises(expected_error, match="Usage limit reached"):
-        emit(stream, type="result", subtype="success", is_error=True,
-             result="API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. "
-                    "Your limit will reset at 2026-12-08 03:24:46]")

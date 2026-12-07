@@ -177,7 +177,15 @@ def test_runtime_reports_native_failure_through_real_process(
 
 
 @pytest.mark.parametrize("acted", [False, True])
-def test_claude_session_limit_reaches_glm_only_before_tools_run(tmp_path, acted):
+@pytest.mark.parametrize(("provider", "fallback", "detail", "diagnostic"), [
+    pytest.param("claude", "glm", "You've hit your session limit · resets 4pm (UTC)",
+                 "session limit", id="claude"),
+    pytest.param("glm", "claude", "API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. "
+                 "Your limit will reset at 2026-12-08 03:24:46]", "Usage limit reached", id="glm"),
+])
+def test_quota_refusal_reaches_fallback_only_before_tools_run(
+    tmp_path, acted, provider, fallback, detail, diagnostic,
+):
     events = [_init()]
     if acted:
         events.append(json.dumps({
@@ -185,30 +193,30 @@ def test_claude_session_limit_reaches_glm_only_before_tools_run(tmp_path, acted)
             "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {}}]},
         }))
     events.extend([
-        json.dumps(assistant("You've hit your session limit · resets 4pm (UTC)", "rate_limit")),
+        json.dumps(assistant(detail, "rate_limit")),
         json.dumps(failed()),
     ])
-    executable = tmp_path / "claude"
+    executable = tmp_path / "provider"
     executable.write_text(
         "#!" + sys.executable + "\nimport sys\nsys.stdin.readline()\nprint("
         + repr("\n".join(events)) + ", flush=True)\n"
     )
     executable.chmod(0o755)
-    claude = ClaudeRuntime(executable, controller=_controller(), native_home=tmp_path)
-    glm = FakeAdapter("glm")
-    cognition = Cognition({"claude": claude, "glm": glm})
-    request = cognition_request(tmp_path, provider_order=("claude", "glm"))
+    runtime = ClaudeRuntime(executable, controller=_controller(), native_home=tmp_path, family=provider)
+    next_adapter = FakeAdapter(fallback)
+    cognition = Cognition({provider: runtime, fallback: next_adapter})
+    request = cognition_request(tmp_path, provider_order=(provider, fallback))
     if acted:
-        with pytest.raises(RuntimeExecutionError, match="session limit") as caught:
+        with pytest.raises(RuntimeExecutionError, match=diagnostic) as caught:
             cognition.run(request)
         assert caught.value.session_id == _SESSION
-        assert not glm.requests
+        assert not next_adapter.requests
     else:
         result = cognition.run(request)
-        assert result.resolved.provider == "glm"
-        assert len(glm.requests) == 1
-        assert glm.requests[0].provider_session_id is None
-        assert glm.requests[0].prompt == request.prompt
+        assert result.resolved.provider == fallback
+        assert len(next_adapter.requests) == 1
+        assert next_adapter.requests[0].provider_session_id is None
+        assert next_adapter.requests[0].prompt == request.prompt
 
 
 @pytest.mark.parametrize("message", [
