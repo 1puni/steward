@@ -969,7 +969,7 @@ class _Inline(Dispatch):
             self.reap()
 
 
-def _result_pass(tmp_path, config, state, checkpoint=None):
+def _result_pass(tmp_path, config, state, checkpoint=None, *, checkpoints=None):
     """Real pass, receipt service and attempt rule, on this thread and with no network."""
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
     dispatch = _Inline(state.attempts)
@@ -980,7 +980,8 @@ def _result_pass(tmp_path, config, state, checkpoint=None):
     state.tasks.sync = lambda: None
     service = object.__new__(ConversationService)
     service._state = state
-    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint)
+    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint,
+                        checkpoints=checkpoints)
     return daemon, dispatch.ran, step
 
 
@@ -1362,6 +1363,367 @@ def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, m
     assert exchanged()
     assert exchanges == ['a', 'a', 'b']
     assert not exchanged()
+
+
+@pytest.mark.parametrize("receipt_error", [False, True], ids=["receipt-ok", "receipt-fails-once"])
+def test_missing_head_defers_only_its_exchange_and_reports_once_per_utc_day(
+    tmp_path, monkeypatch, receipt_error,
+):
+    from test_world_remote import _git
+
+    monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+    # Cross a UTC midnight without waiting a day or reaching the exchange fallback.
+    now = [2_000_000_000 // 86_400 * 86_400 - 1]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    config = StewardConfig.model_validate({
+        **_config(tmp_path).model_dump(),
+        "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"incidents": 42}},
+    })
+    state = StateDatabase(config.provider.state_db)
+    receipt_key = f"hold:world:cursor:{now[0] // 86_400}"
+    save_receipt = state.save_result_receipt
+    fail_write = receipt_error
+
+    def save(receipt):
+        nonlocal fail_write
+        if fail_write and receipt["source_key"] == receipt_key:
+            fail_write = False
+            raise OSError("receipt storage temporarily unavailable")
+        save_receipt(receipt)
+
+    monkeypatch.setattr(state, "save_result_receipt", save)
+    world = make_world(tmp_path / "world")
+    head = world.input_cursor()
+    branch = _git("symbolic-ref", "HEAD", cwd=world.root)
+    notes_head = [head]
+    checkpoints = {
+        name: SimpleNamespace(
+            name=name, world=checkout,
+            transport=SimpleNamespace(observed_tip=lambda: None),
+            converge=checkout.input_cursor,
+        )
+        for name, checkout in {
+            "world": world, "notes": SimpleNamespace(input_cursor=lambda: notes_head[0]),
+        }.items()
+    }
+    daemon, ran, step = _result_pass(tmp_path, config, state, checkpoints=checkpoints)
+    sent = []
+    daemon._telegram = SimpleNamespace(config=config.telegram,
+                                       send_result=lambda *args: sent.append(args))
+    try:
+        step()  # Both exchanges know this SHA already.
+        ran.clear()
+        _git("update-ref", "-d", branch, cwd=world.root)
+        # Make the other repository due on the same pass as the unreadable one.
+        notes_head[0] = "new"
+        step()
+        assert "world:remote" not in ran and "notes:remote" in ran
+        assert state.attempts.last("world:remote") is None
+        assert bool(state.result_receipt(receipt_key)) == (not receipt_error)
+        if receipt_error:
+            _git("update-ref", branch, head, cwd=world.root)
+        step()
+        step()
+        [(_, topic, message, _)] = sent
+        assert topic == 42 and "could not read HEAD" in message
+        retained = state.result_receipt(receipt_key)
+        assert retained["done"] and retained["reply"] == message
+
+        if receipt_error:
+            assert "world:remote" in ran
+            _git("update-ref", "-d", branch, cwd=world.root)
+        now[0] += 1
+        step()
+        step()
+        assert len(sent) == 2
+        next_receipt = f"hold:world:cursor:{now[0] // 86_400}"
+        assert state.result_receipt(next_receipt)["done"]
+
+        _git("update-ref", branch, head, cwd=world.root)
+        ran.clear()
+        step()  # Same SHA, same daemon, before the fallback.
+        assert "world:remote" in ran
+        assert len(sent) == 2
+    finally:
+        daemon._result_dispatch.stop()
+
+
+@pytest.mark.parametrize("receipt_error", [False, True], ids=["receipt-ok", "receipt-fails-once"])
+def test_exchange_retries_publication_when_the_worker_loses_head(tmp_path, monkeypatch, receipt_error):
+    from test_world_remote import _checkpoint, _commit, _git, _remote_main
+
+    monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+    config = StewardConfig.model_validate({
+        **_config(tmp_path).model_dump(),
+        "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"incidents": 42}},
+    })
+    world = make_world(tmp_path / "world")
+    branch = _git("symbolic-ref", "HEAD", cwd=world.root)
+    remote = tmp_path / "remote.git"
+    _git("init", "-q", "-b", "main", "--bare", str(remote), cwd=tmp_path)
+    _git("push", "-q", str(remote), "HEAD:refs/heads/main", cwd=world.root)
+    before = _remote_main(remote)
+    accepted = _commit(world.root, "turn.md", "Accepted conversation edit.\n")
+    checkpoint = _checkpoint(tmp_path, world.root, remote)
+    state = checkpoint.state
+    fetch = checkpoint.transport.fetch
+
+    def fetch_then_lose_head():
+        tip = fetch()
+        _git("update-ref", "-d", branch, cwd=world.root)
+        return tip
+
+    monkeypatch.setattr(checkpoint.transport, "fetch", fetch_then_lose_head)
+    now = [2_000_000_000 // 86_400 * 86_400]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    receipt_key = f"hold:world:cursor:{now[0] // 86_400}"
+    save_receipt = state.save_result_receipt
+
+    def fail_once(receipt):
+        if receipt["source_key"] == receipt_key:
+            monkeypatch.setattr(state, "save_result_receipt", save_receipt)
+            raise OSError("receipt storage temporarily unavailable")
+        save_receipt(receipt)
+
+    if receipt_error:
+        monkeypatch.setattr(state, "save_result_receipt", fail_once)
+    daemon, _, step = _result_pass(tmp_path, config, state, checkpoint)
+    delivered = []
+    daemon._telegram = SimpleNamespace(config=config.telegram,
+                                       send_result=lambda _chat, _topic, message, _key: delivered.append(message))
+    try:
+        step()
+        assert _remote_main(remote) == before
+        last = state.attempts.last("world:remote")
+        assert (last.input, last.outcome) == (accepted, "unreachable")
+        assert state.attempts.last("world:publish") is None
+        assert bool(state.result_receipt(receipt_key)) == (not receipt_error)
+
+        _git("update-ref", branch, accepted, cwd=world.root)
+        monkeypatch.setattr(checkpoint.transport, "fetch", fetch)
+        step()
+        assert _remote_main(remote) == before
+
+        now[0] += 2
+        step()
+        assert _remote_main(remote) == accepted
+        assert state.attempts.last("world:remote") is None
+        step()
+        [message] = delivered
+        assert "could not read HEAD" in message
+        assert state.result_receipt(receipt_key)["done"]
+    finally:
+        daemon._result_dispatch.stop()
+
+
+@pytest.fixture
+def incoming_exchange(tmp_path, monkeypatch):
+    from test_world_remote import _checkpoint, _commit, _git
+
+    monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+    world = make_world(tmp_path / "world")
+    head = world.input_cursor()
+    branch = _git("symbolic-ref", "HEAD", cwd=world.root)
+    remote = tmp_path / "remote.git"
+    other = tmp_path / "writer"
+    _git("init", "-q", "-b", "main", "--bare", str(remote), cwd=tmp_path)
+    _git("push", "-q", str(remote), "HEAD:refs/heads/main", cwd=world.root)
+    _git("clone", "-q", str(remote), str(other), cwd=tmp_path)
+    incoming = _commit(other, "incoming.md", "Another writer's edit.\n")
+    _git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=other)
+    return world, head, branch, incoming, _checkpoint(tmp_path, world.root, remote)
+
+
+@pytest.mark.parametrize("operation", ["merge-base", "status", "merge"])
+def test_exchange_retries_when_git_loses_checkout(tmp_path, monkeypatch, incoming_exchange, operation):
+    world, head, _, incoming, checkpoint = incoming_exchange
+    state = checkpoint.state
+    run_git = checkpoint._git
+    moved = tmp_path / "git-metadata"
+    failed = False
+
+    def lose_checkout(cwd, *args, **options):
+        nonlocal failed
+        targeted = args[2] == operation if args[0] == "-c" else args[0] == operation
+        if failed or cwd != world.root or not targeted:
+            return run_git(cwd, *args, **options)
+        failed = True
+        metadata = world.root / ".git"
+        metadata.rename(moved)
+        try:
+            return run_git(cwd, *args, **options)
+        finally:
+            # The next Git command sees the very same SHA again.
+            moved.rename(metadata)
+
+    monkeypatch.setattr(checkpoint, "_git", lose_checkout)
+    now = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    daemon, _, step = _result_pass(tmp_path, _config(tmp_path), state, checkpoint)
+    try:
+        step()
+        assert failed
+        assert world.input_cursor() == head
+        owner = "world:integrate" if operation == "merge" else "world:remote"
+        assert state.attempts.last(owner).outcome == "unreachable"
+        assert state.attempts.held() == []
+
+        now[0] += 2
+        step()
+        assert world.input_cursor() == incoming
+        assert (world.root / "incoming.md").is_file()
+        assert state.attempts.last("world:remote") is None
+        assert state.attempts.last("world:integrate") is None
+    finally:
+        daemon._result_dispatch.stop()
+
+
+def test_exchange_retries_fast_forward_when_head_disappears_during_application(
+    tmp_path, monkeypatch, incoming_exchange,
+):
+    from test_world_remote import _git
+
+    world, head, branch, incoming, checkpoint = incoming_exchange
+    (world.root / "untracked.md").write_text("Keep this local work.\n")
+    state = checkpoint.state
+    dirty_paths = checkpoint._dirty_paths
+
+    def lose_head_after_status():
+        dirty = dirty_paths()
+        _git("update-ref", "-d", branch, cwd=world.root)
+        return dirty
+
+    monkeypatch.setattr(checkpoint, "_dirty_paths", lose_head_after_status)
+    now = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    daemon, _, step = _result_pass(tmp_path, _config(tmp_path), state, checkpoint)
+    try:
+        step()
+        assert state.attempts.last("world:integrate").outcome == "unreachable"
+        assert state.attempts.held() == []
+        assert not (world.root / "incoming.md").exists()
+        with pytest.raises(subprocess.CalledProcessError):
+            world.input_cursor()
+
+        _git("update-ref", branch, head, cwd=world.root)
+        monkeypatch.setattr(checkpoint, "_dirty_paths", dirty_paths)
+        now[0] += 2
+        step()
+        assert world.input_cursor() == incoming
+        assert (world.root / "untracked.md").read_text() == "Keep this local work.\n"
+        assert state.attempts.last("world:remote") is None
+        assert state.attempts.last("world:integrate") is None
+    finally:
+        daemon._result_dispatch.stop()
+
+
+@pytest.mark.parametrize("failure", ["ref-lock", "timeout-after-commit"])
+def test_exchange_preserves_materialized_content_after_fast_forward_failure(
+    tmp_path, monkeypatch, incoming_exchange, failure,
+):
+    from test_world_remote import _git
+
+    world, head, branch, incoming, checkpoint = incoming_exchange
+    state = checkpoint.state
+    (world.root / "local.md").write_text("Staged local work.\n")
+    _git("add", "local.md", cwd=world.root)
+    (world.root / "local.md").write_text("Unstaged local work.\n")
+    ref_lock = Path(_git("rev-parse", "--path-format=absolute", "--git-path", branch + ".lock", cwd=world.root))
+    run_git = checkpoint._git
+
+    def fail_fast_forward(cwd, *args, **options):
+        if cwd != world.root or args[2:3] != ("merge",):
+            return run_git(cwd, *args, **options)
+        monkeypatch.setattr(checkpoint, "_git", run_git)
+        if failure == "ref-lock":
+            ref_lock.touch()
+            try:
+                return run_git(cwd, *args, **options)
+            finally:
+                ref_lock.unlink()
+        run_git(cwd, *args, **options)
+        raise subprocess.TimeoutExpired(args, 60)
+
+    monkeypatch.setattr(checkpoint, "_git", fail_fast_forward)
+    now = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    daemon, _, step = _result_pass(tmp_path, _config(tmp_path), state, checkpoint)
+    try:
+        step()
+        assert state.attempts.last("world:integrate").outcome == "unreachable"
+        assert world.input_cursor() == (head if failure == "ref-lock" else incoming)
+        assert _git("show", ":incoming.md", cwd=world.root) == "Another writer's edit."
+
+        now[0] += 2
+        step()
+        if failure == "ref-lock":
+            assert state.attempts.last("world:integrate").outcome == "refused"
+            assert world.input_cursor() == head
+            # An operator can complete the update Git stopped at the ref lock.
+            _git("update-ref", branch, incoming, head, cwd=world.root)
+            step()
+        assert world.input_cursor() == incoming
+        assert _git("status", "--porcelain", cwd=world.root) == "AM local.md"
+        assert _git("show", ":local.md", cwd=world.root) == "Staged local work."
+        assert (world.root / "local.md").read_text() == "Unstaged local work.\n"
+        assert (world.root / "incoming.md").read_text() == "Another writer's edit.\n"
+        assert state.attempts.last("world:integrate") is None
+    finally:
+        daemon._result_dispatch.stop()
+
+
+def test_exchange_stays_due_during_integration_backoff_on_the_same_head(
+    tmp_path, monkeypatch, incoming_exchange,
+):
+    from test_world_remote import _git
+
+    world, head, branch, incoming, checkpoint = incoming_exchange
+    state = checkpoint.state
+    dispatched = _git("commit-tree", f"{head}^{{tree}}", "-m", "Before worker", cwd=world.root)
+    _git("update-ref", branch, dispatched, head, cwd=world.root)
+    fetch = checkpoint.transport.fetch
+    apply = checkpoint._apply_revision
+    fetched = []
+
+    def fetch_remote():
+        fetched.append(now[0])
+        return fetch()
+
+    def fetch_then_move_head():
+        tip = fetch_remote()
+        _git("update-ref", branch, head, dispatched, cwd=world.root)
+        monkeypatch.setattr(checkpoint.transport, "fetch", fetch_remote)
+        return tip
+
+    def fail_application_once(*_):
+        monkeypatch.setattr(checkpoint, "_apply_revision", apply)
+        raise WorldUpdatePending("checkout temporarily unavailable")
+
+    monkeypatch.setattr(checkpoint.transport, "fetch", fetch_then_move_head)
+    monkeypatch.setattr(checkpoint, "_apply_revision", fail_application_once)
+    now = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    daemon, _, step = _result_pass(tmp_path, _config(tmp_path), state, checkpoint)
+    try:
+        step()
+        integration = state.attempts.last("world:integrate")
+        assert state.attempts.last("world:remote") is None
+        assert integration.outcome == "unreachable"
+        assert world.input_cursor() == head
+
+        now[0] += 1
+        for _ in range(6):
+            step()  # Discovery sees the worker's SHA while integration backs off.
+        assert fetched == [now[0] - 1]
+        assert state.attempts.last("world:integrate") == integration
+        assert world.input_cursor() == head
+
+        now[0] += 1
+        step()
+        assert world.input_cursor() == incoming
+        assert state.attempts.last("world:integrate") is None
+    finally:
+        daemon._result_dispatch.stop()
 
 
 def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stalls(tmp_path) -> None:
