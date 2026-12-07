@@ -102,7 +102,8 @@ def _run_git(workspace: Path, *args: str, input_text: str | None = None,
         config += ['-c', 'core.fsync=all']
     return subprocess.run(
         ['git', *config, *args], cwd=workspace, input=input_text, capture_output=True, text=True,
-        timeout=240, check=False, env={**os.environ, **_GIT_ENV, **(env or {})},
+        errors="surrogateescape", timeout=240, check=False,
+        env={**os.environ, **_GIT_ENV, **(env or {})},
     )
 
 
@@ -267,8 +268,48 @@ def due(marker: Path, *, force: bool) -> bool:
     return force or not marker.exists() or time.time() - marker.stat().st_mtime >= CAPTURE_INTERVAL
 
 
+class IncompleteEvidence(RuntimeError):
+    """An inventory could not establish every record."""
+
+
+def _inventory(root: Path, *, optional: bool = False) -> dict[str, os.stat_result]:
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        if optional:
+            return {}
+        raise
+    if not stat.S_ISDIR(mode):
+        raise IncompleteEvidence(f"native record root is not a directory: {root.name}")
+    files = {}
+    for directory, children, names in os.walk(root, onerror=unreadable):
+        for child in children:
+            if not stat.S_ISDIR((Path(directory) / child).lstat().st_mode):
+                raise IncompleteEvidence(f"native record directory was skipped: {child}")
+        for name in names:
+            path = Path(directory) / name
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
+                raise IncompleteEvidence(f"native record is not a readable regular file: {name}")
+            files[path.relative_to(root).as_posix()] = info
+    return files
+
+
+def _stamp(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _verify_inventory(root: Path, previous: dict[str, os.stat_result], *, optional: bool = False) -> None:
+    current = _inventory(root, optional=optional)
+    if {p: _stamp(i) for p, i in previous.items()} != {p: _stamp(i) for p, i in current.items()}:
+        raise IncompleteEvidence(f"native records changed during capture: {root.name}")
+
+
 def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: bool = True,
-            recovery_index: Path | None = None) -> int:
+            recovery_index: Path | None = None, verify: bool = False) -> int:
     """Stage every record under home/<name> at <relative>/... in `workspace`'s index.
 
     Each mapping keeps a private Git index in the home, so Git's stat cache
@@ -280,8 +321,11 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
     its own index and leaves the interrupted checkout and its index intact.
     """
     roots = {name: home / name for name in mappings}
-    if not any(files for root in roots.values() if root.is_dir() and not root.is_symlink()
-               for _, _, files in os.walk(root)):
+    if verify and (not home.is_absolute() or not stat.S_ISDIR(home.lstat().st_mode)):
+        raise IncompleteEvidence("native evidence source home is unavailable")
+    inventory = {name: _inventory(root) for name, root in roots.items()} if verify else {}
+    if not verify and not any(files for root in roots.values() if root.is_dir() and not root.is_symlink()
+                              for _, _, files in os.walk(root)):
         return 0  # Nothing written, so nothing to ask Git about.
     git_dir = _git(workspace, 'rev-parse', '--absolute-git-dir').strip()
     common = _git(workspace, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
@@ -292,7 +336,7 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
     entries: list[tuple[str, str, str]] = []
     for name, relative in mappings.items():
         root = home / name
-        if root.is_symlink() or not root.is_dir():
+        if not verify and (root.is_symlink() or not root.is_dir()):
             continue
         index = (home / f'.steward-index-{tag}-{name}' if recovery_index is None else
                  recovery_index.with_name('source-index'))
@@ -302,11 +346,10 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
         Path(str(index) + '.lock').unlink(missing_ok=True)
         private = {'GIT_DIR': git_dir, 'GIT_WORK_TREE': str(root), 'GIT_INDEX_FILE': str(index)}
         for attempt in range(2):
-            _git(root, 'add', '--all', '--force', '--', '.', env=private,
-                 durable=recovery_index is not None)
+            _git(root, 'add', '--all', '--force', '--', '.', env=private, durable=verify)
             # Measure the staged blob even if the provider has since rotated its file.
             try:
-                tree = _git(root, 'write-tree', env=private, durable=recovery_index is not None).strip()
+                tree = _git(root, 'write-tree', env=private, durable=verify).strip()
                 listing = _git(root, 'ls-tree', '-r', '-l', '-z', tree, env=private)
                 break
             except RuntimeError:
@@ -315,23 +358,34 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
                 # A private index is a cache, not a Git root. An abandoned
                 # checkout can leave cached trees/blobs eligible for pruning.
                 index.unlink(missing_ok=True)
+        staged = set()
         for line in listing.split('\0'):
             if not line:
                 continue
             meta, path = line.split('\t', 1)
             mode, _kind, blob, object_size = meta.split()
             if mode not in {'100644', '100755'}:
+                if verify:
+                    raise IncompleteEvidence(f"native record was skipped by Git: {path}")
                 continue
             size = int(object_size)
             if size > MAX_RECORD_BYTES:
+                if verify:
+                    raise IncompleteEvidence(f"native record exceeds the retention cap: {path}")
                 log.warning('native record %s/%s is %d bytes, over the %d byte retention cap; '
                             'left in the home, not captured', name, path, size, MAX_RECORD_BYTES)
                 continue
+            staged.add(path)
             entries.append((mode, blob, f'{relative}/{path}'))
+        if verify and staged != inventory[name].keys():
+            raise IncompleteEvidence(f"native record inventory differs from Git: {name}")
+    for name, previous in inventory.items():
+        _verify_inventory(roots[name], previous)
     if entries:
         _git(workspace, 'update-index', '--add', '-z', '--index-info', input_text=''.join(
             f'{mode} {blob}\t{target}\0' for mode, blob, target in entries),
-            env={'GIT_INDEX_FILE': str(recovery_index)} if recovery_index is not None else None)
+            env={'GIT_INDEX_FILE': str(recovery_index)} if recovery_index is not None else None,
+            durable=verify)
     if recovery_index is not None:
         return len(entries)
     if not entries:
@@ -340,7 +394,7 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
         captured_marker(home, tag).touch()
         return 0
     _git(workspace, 'update-index', '-z', '--skip-worktree', '--stdin',
-         input_text=''.join(f'{target}\0' for _, _, target in entries))
+         input_text=''.join(f'{target}\0' for _, _, target in entries), durable=verify)
     # A checkout from before capture may still hold an older copy. The home is
     # the authority now; left in place, a later release would commit it back.
     root = Path(os.path.realpath(workspace))
@@ -352,34 +406,123 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
     return len(entries)
 
 
-def _recover_scratch(workspace: Path, marker: Path, sources: list) -> None:
-    if not sources:
-        return
-    if None in sources:
-        raise RuntimeError("legacy native evidence has no recorded source home")
+def _record_paths(sources: list) -> tuple[str, ...]:
+    return tuple(sorted({CAPTURED_ROOT.rstrip("/")} |
+                        {relative for source in sources if source is not None
+                         for relative in source[1].values()}))
 
-    # An interrupted rebase/merge can leave an unmerged index. Keep the
-    # records through a local ref before clearing custody or removing scratch.
-    ref = _RECOVERED_REFS + hashlib.sha256(workspace.name.encode()).hexdigest()
+
+def _head(workspace: Path) -> str:
+    head = _run_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD")
+    if head.returncode == 1:
+        return ""
+    head.check_returncode()
+    return head.stdout.strip()
+
+
+def _checkout_records(workspace: Path, paths: tuple[str, ...], *, write: bool) -> dict:
+    # Scan only topmost roots. A missing root is normal for skip-worktree
+    # records. An unreadable or redirected root is an incomplete inventory.
+    records = {}
+    for relative in paths:
+        root = workspace / relative
+        if any(parent.is_symlink() for parent in root.parents if parent.is_relative_to(workspace)):
+            raise IncompleteEvidence(f"native record path crosses a symlink: {relative}")
+        if any(relative.startswith(other + "/") for other in paths):
+            continue
+        files = _inventory(root, optional=True)
+        names = sorted(files)
+        flags = ("-w",) if write else ()
+        for start in range(0, len(names), 128):
+            batch = names[start:start + 128]
+            blobs = _git(workspace, "hash-object", "--no-filters", *flags,
+                         "--", *(str(root / name) for name in batch), durable=write).splitlines()
+            for name, blob in zip(batch, blobs, strict=True):
+                mode = "100755" if files[name].st_mode & stat.S_IXUSR else "100644"
+                records[f"{relative}/{name}"] = (mode, blob)
+        _verify_inventory(root, files, optional=True)
+    return records
+
+
+def _checkout_snapshots(workspace: Path, sources: list, *, write: bool) -> tuple[str, list]:
+    paths = _record_paths(sources)
+    head = _head(workspace)
+    committed = {}
+    if head:
+        for entry in filter(None, _git(workspace, "ls-tree", "-r", "-z", head, "--", *paths).split("\0")):
+            meta, path = entry.split("\t", 1)
+            mode, _, blob = meta.split()
+            committed[path] = (mode, blob)
+    stages: list[dict] = [{}, {}, {}, {}]
+    for entry in filter(None, _git(workspace, "ls-files", "--stage", "-z", "--", *paths).split("\0")):
+        meta, path = entry.split("\t", 1)
+        mode, blob, stage = meta.split()
+        if (mode, blob) != committed.get(path):
+            if mode not in {"100644", "100755"} or not int(blob, 16):
+                raise IncompleteEvidence(f"unsupported index entry for native records: {path}")
+            stages[int(stage)][path] = (mode, blob)
+    disk = _checkout_records(workspace, paths, write=write)
+    disk = {path: entry for path, entry in disk.items() if committed.get(path) != entry}
+    return head, [*stages, disk]
+
+
+def _pin_records(workspace: Path, marker: Path, sources: list, *, recover_homes: bool) -> None:
+    # Registration names remain stable after a Git-managed move or repair.
+    ref = _RECOVERED_REFS + hashlib.sha256(marker.parent.name.encode()).hexdigest()
+    previous = _run_git(workspace, "rev-parse", "--quiet", "--verify", ref)
+    if previous.returncode != 1:
+        previous.check_returncode()
+    old_tip = previous.stdout.strip()
+    tip = old_tip
     actor = dict(GIT_AUTHOR_NAME="Steward", GIT_AUTHOR_EMAIL="steward@localhost",
                  GIT_COMMITTER_NAME="Steward", GIT_COMMITTER_EMAIL="steward@localhost")
-    tip = None
+    head, snapshots = _checkout_snapshots(workspace, sources, write=True)
+    # HEAD can also hold a scratch-only commit containing native records.
+    unique = head and _git(workspace, "rev-list", "-1", head, "--not", "--branches", "--tags",
+                           "--remotes", "--", *_record_paths(sources)).strip()
+    head_parent = head if unique else ""
+
+    def append(index: Path, message: str) -> None:
+        nonlocal tip, head_parent
+        tree = _git(workspace, "write-tree", env={"GIT_INDEX_FILE": str(index)}, durable=True).strip()
+        parents = dict.fromkeys(parent for parent in (tip, head_parent) if parent)
+        tip = _git(workspace, "commit-tree", tree, *(arg for parent in parents for arg in ("-p", parent)),
+                   "-m", message, env=actor, durable=True).strip()
+        head_parent = ""
+
+    if not (any(snapshots) or head_parent or (recover_homes and sources)):
+        return
     with tempfile.TemporaryDirectory(dir=marker.parent, prefix="steward-recovery-") as temporary:
         index = Path(temporary) / "index"
-        for home, mappings in sources:
-            home = Path(home)
-            if not home.is_absolute() or home.is_symlink() or not home.is_dir():
-                raise RuntimeError("native evidence source home is unavailable")
-            index.unlink(missing_ok=True)
-            if not capture(home, mappings, workspace, recovery_index=index):
+        for snapshot in snapshots:
+            if not snapshot:
                 continue
-            tree = _git(workspace, "write-tree", env={"GIT_INDEX_FILE": str(index)}, durable=True).strip()
-            parents = ("-p", tip) if tip else ()
-            tip = _git(workspace, "commit-tree", tree, *parents, "-m",
-                       f"steward: recover native records from {workspace.name}", env=actor, durable=True).strip()
-        if tip is not None:
-            _git(workspace, "update-ref", ref, tip, durable=True)
-    _clear(workspace, marker)
+            index.unlink(missing_ok=True)
+            _git(workspace, "update-index", "--add", "-z", "--index-info", input_text="".join(
+                f"{mode} {blob}\t{path}\0" for path, (mode, blob) in snapshot.items()),
+                env={"GIT_INDEX_FILE": str(index)}, durable=True)
+            append(index, "steward: retain checkout native records")
+        for home, mappings in sources if recover_homes else ():
+            index.unlink(missing_ok=True)
+            if not capture(Path(home), mappings, workspace, recovery_index=index, verify=True):
+                raise IncompleteEvidence("native evidence source is empty")
+            append(index, "steward: recover native home records")
+        if head_parent:
+            if not tip:
+                tip = head_parent
+            elif head_parent != tip:
+                _git(workspace, "read-tree", "--empty", env={"GIT_INDEX_FILE": str(index)})
+                append(index, "steward: retain native record history")
+        if tip != old_tip:
+            _git(workspace, "update-ref", ref, tip, old_tip or "0" * len(tip), durable=True)
+
+
+def _recover_scratch(workspace: Path, marker: Path, sources: list) -> None:
+    if None in sources:
+        raise IncompleteEvidence("legacy native evidence has no recorded source home")
+    _pin_records(workspace, marker, sources, recover_homes=True)
+    if sources:
+        _clear(workspace, marker)
 
 
 def leave_to_git(workspace: Path) -> int:

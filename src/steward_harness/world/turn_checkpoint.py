@@ -631,7 +631,7 @@ class WorldTurnCheckpoint:
         if evidence_pending(self.broker, path):
             if not recover_pending:
                 raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
-            run_evidence(self.broker, "recover", path)
+        run_evidence(self.broker, "recover", path)
         self._delete_worktree(path)
 
     def _delete_worktree(self, path: Path) -> None:

@@ -991,6 +991,95 @@ def test_cleanup_recovers_native_records_before_retiring_scratch(tmp_path):
     assert _head(world.root) == other
 
 
+def test_scratch_recovery_extends_a_pin_after_interruption(tmp_path, monkeypatch):
+    from steward_harness.runtime import native_evidence
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-pin-retry"
+    checkpoint._add_worktree(path, world.input_cursor())
+    home = tmp_path / "home"
+    (home / "sessions").mkdir(parents=True)
+    record = home / "sessions/round.jsonl"
+    record.write_text("before rotation")
+    mappings = {"sessions": "artefacts/sessions"}
+    native_evidence.run_evidence(checkpoint.broker, "begin", path, home=home, records=mappings)
+    # Kill recovery after the durable ref update and before releasing custody.
+    git = native_evidence._git
+
+    def interrupt_after_pin(workspace, *args, **kwargs):
+        result = git(workspace, *args, **kwargs)
+        if args[0] == "update-ref":
+            raise InterruptedError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(native_evidence, "_git", interrupt_after_pin)
+        with native_evidence._custody(path) as (marker, sources), pytest.raises(InterruptedError):
+            native_evidence._recover_scratch(path, marker, sources)
+    ref = "refs/steward/native-evidence/" + hashlib.sha256(path.name.encode()).hexdigest()
+    first = _git("rev-parse", ref, cwd=world.root)
+    assert path.exists()
+    record.write_text("after rotation")
+
+    checkpoint.cleanup_integrations()
+    _git("gc", "--prune=now", cwd=world.root)
+
+    _git("merge-base", "--is-ancestor", first, ref, cwd=world.root)
+    assert _git("show", f"{first}:artefacts/sessions/round.jsonl", cwd=world.root) == "before rotation"
+    assert _git("show", f"{ref}:artefacts/sessions/round.jsonl", cwd=world.root) == "after rotation"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("partial", ["empty", "missing-root", "skipped"])
+def test_scratch_recovery_refuses_incomplete_source_inventory(tmp_path, partial):
+    from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-missing-records"
+    checkpoint._add_worktree(path, world.input_cursor())
+    home = tmp_path / "home"
+    root = home / "sessions"
+    root.mkdir(parents=True)
+    if partial == "missing-root":
+        root.rmdir()
+    if partial == "skipped":
+        (root / "real.jsonl").write_text("only part of inventory")
+        (root / "link.jsonl").symlink_to("real.jsonl")
+    run_evidence(checkpoint.broker, "begin", path, home=home, records={"sessions": "artefacts/sessions"})
+
+    checkpoint.cleanup_integrations()
+
+    assert path.exists()
+    assert evidence_pending(checkpoint.broker, path)
+    assert not _git("for-each-ref", "refs/steward/native-evidence", cwd=world.root)
+
+
+def test_scratch_recovery_preserves_checkout_and_index_versions_before_removal(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-local-records"
+    checkpoint._add_worktree(path, world.input_cursor())
+    relative = "artefacts/codex/sessions/record.jsonl"
+    file = path / relative
+    file.parent.mkdir(parents=True)
+    file.write_text("index only")
+    _git("add", "--", relative, cwd=path)
+    file.write_text("checkout only")
+
+    checkpoint.cleanup_integrations()
+    _git("gc", "--prune=now", cwd=world.root)
+
+    assert not path.exists()
+    [ref] = _git("for-each-ref", "--format=%(refname)", "refs/steward/native-evidence",
+                 cwd=world.root).splitlines()
+    commits = _git("rev-list", ref, cwd=world.root).splitlines()
+    assert {_git("show", f"{commit}:{relative}", cwd=world.root) for commit in commits} == {
+        "index only", "checkout only",
+    }
+
+
 def _git(*args: str, cwd: Path) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
                           text=True).stdout.strip()
