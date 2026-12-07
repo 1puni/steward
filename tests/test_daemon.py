@@ -1427,6 +1427,114 @@ def test_missing_head_defers_only_its_exchange_and_reports_once_per_utc_day(tmp_
         daemon._result_dispatch.stop()
 
 
+def test_exchange_retries_publication_when_the_worker_loses_head(tmp_path, monkeypatch):
+    from test_world_remote import _checkpoint, _commit, _git, _remote_main
+
+    monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+    config = _config(tmp_path)
+    world = make_world(tmp_path / "world")
+    branch = _git("symbolic-ref", "HEAD", cwd=world.root)
+    remote = tmp_path / "remote.git"
+    _git("init", "-q", "-b", "main", "--bare", str(remote), cwd=tmp_path)
+    _git("push", "-q", str(remote), "HEAD:refs/heads/main", cwd=world.root)
+    before = _remote_main(remote)
+    accepted = _commit(world.root, "turn.md", "Accepted conversation edit.\n")
+    checkpoint = _checkpoint(tmp_path, world.root, remote)
+    state = checkpoint.state
+    fetch = checkpoint.transport.fetch
+
+    def fetch_then_lose_head():
+        tip = fetch()
+        _git("update-ref", "-d", branch, cwd=world.root)
+        return tip
+
+    monkeypatch.setattr(checkpoint.transport, "fetch", fetch_then_lose_head)
+    now = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    daemon, ran, step = _result_pass(tmp_path, config, state, checkpoint)
+    try:
+        step()
+        assert _remote_main(remote) == before
+        last = state.attempts.last("world:remote")
+        assert (last.input, last.outcome) == (accepted, "unreachable")
+        assert state.attempts.last("world:publish") is None
+        [message] = reports(state)
+        assert "world" in message and "could not read HEAD" in message
+
+        _git("update-ref", branch, accepted, cwd=world.root)
+        monkeypatch.setattr(checkpoint.transport, "fetch", fetch)
+        step()
+        assert ran.count("world:remote") == 1
+        assert _remote_main(remote) == before
+
+        now[0] += 2
+        step()
+        assert _remote_main(remote) == accepted
+        assert state.attempts.last("world:remote") is None
+        assert reports(state) == [message]
+    finally:
+        daemon._result_dispatch.stop()
+
+
+def test_exchange_retries_fast_forward_when_head_disappears_during_application(tmp_path, monkeypatch):
+    from test_world_remote import _checkpoint, _commit, _git
+
+    monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+    config = _config(tmp_path)
+    world = make_world(tmp_path / "world")
+    head = world.input_cursor()
+    branch = _git("symbolic-ref", "HEAD", cwd=world.root)
+    remote = tmp_path / "remote.git"
+    other = tmp_path / "writer"
+    _git("init", "-q", "-b", "main", "--bare", str(remote), cwd=tmp_path)
+    _git("push", "-q", str(remote), "HEAD:refs/heads/main", cwd=world.root)
+    _git("clone", "-q", str(remote), str(other), cwd=tmp_path)
+    incoming = _commit(other, "incoming.md", "Another writer's edit.\n")
+    _git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=other)
+    (world.root / "untracked.md").write_text("Keep this local work.\n")
+    checkpoint = _checkpoint(tmp_path, world.root, remote)
+    state = checkpoint.state
+    dirty_paths = checkpoint._dirty_paths
+    run_git = checkpoint._git
+    comparisons = []
+
+    def capture_comparison(cwd, *args, **options):
+        if args[0] == "diff":
+            comparisons.append(args[-2:])
+        return run_git(cwd, *args, **options)
+
+    def lose_head_after_status():
+        dirty = dirty_paths()
+        _git("update-ref", "-d", branch, cwd=world.root)
+        return dirty
+
+    monkeypatch.setattr(checkpoint, "_git", capture_comparison)
+    monkeypatch.setattr(checkpoint, "_dirty_paths", lose_head_after_status)
+    now = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    daemon, _, step = _result_pass(tmp_path, config, state, checkpoint)
+    try:
+        step()
+        assert state.attempts.last("world:remote").outcome == "unreachable"
+        assert state.attempts.last("world:integrate").outcome == "unreachable"
+        assert state.attempts.held() == []
+        assert comparisons and set(comparisons) == {(head, incoming)}
+        assert not (world.root / "incoming.md").exists()
+        with pytest.raises(subprocess.CalledProcessError):
+            world.input_cursor()
+
+        _git("update-ref", branch, head, cwd=world.root)
+        monkeypatch.setattr(checkpoint, "_dirty_paths", dirty_paths)
+        now[0] += 2
+        step()
+        assert world.input_cursor() == incoming
+        assert (world.root / "untracked.md").read_text() == "Keep this local work.\n"
+        assert state.attempts.last("world:remote") is None
+        assert state.attempts.last("world:integrate") is None
+    finally:
+        daemon._result_dispatch.stop()
+
+
 def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stalls(tmp_path) -> None:
     instructions = tmp_path / "x.md"
     instructions.write_text("Evaluate x-posting.\n")

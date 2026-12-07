@@ -64,7 +64,8 @@ from steward_harness.world_events import ExchangeDue, Subscription, github_repos
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Busy, Lease
 from steward_harness.world.turn_checkpoint import (
-    WorldTurnCheckpoint, WorldContentConflict, WorldPathsUncommitted, WorldUpdatePending,
+    WorldTurnCheckpoint, WorldContentConflict, WorldCursorUnavailable, WorldPathsUncommitted,
+    WorldUpdatePending, read_world_cursor,
 )
 
 log = logging.getLogger(__name__)
@@ -1176,18 +1177,19 @@ class StewardDaemon:
                 events_url, os.environ.get("STEWARD_WORLD_EVENTS_TOKEN", ""), notice,
             ).start()
 
+        def report_cursor_failure(name: str, error: WorldCursorUnavailable) -> None:
+            detail = redact_command_output(deferral_cause(error.__cause__ or error), tail=True)
+            state.attempts.report(
+                f"{name}:cursor", f"⚠️ Deferred {name} remote exchange: could not read HEAD. {detail}")
+
         def converge_world(checkpoint, exchange) -> None:
             exchange.begin()
             try:
                 published = checkpoint.converge()
             except (Held, WorldPathsUncommitted, WorldContentConflict):
-                # The fetch answered; only the integration or push is held.
-                # Continue observing both sides on notices and the fallback.
-                exchange.finish(checkpoint.world.input_cursor(), True)
+                # Keep observing both sides while integration or push is held.
+                exchange.finish(read_world_cursor(checkpoint.world), True)
                 return
-            except BaseException:
-                exchange.finish(None, False)
-                raise
             observed = checkpoint.transport.observed_tip()
             exchange.finish(published or (observed[0] if observed else None), bool(published or observed))
             if published:
@@ -1203,22 +1205,22 @@ class StewardDaemon:
                 return  # Its driver is publishing; the exchange stays due.
             try:
                 converge_world(checkpoint, exchange)
+            except BaseException as error:
+                exchange.finish(None, False)
+                if isinstance(error, WorldCursorUnavailable):
+                    report_cursor_failure(checkpoint.name, error)
+                raise
             finally:
                 lease.release()
-
-        def report_cursor_failure(name: str, error: BaseException) -> None:
-            exchanges[name].notify()
-            detail = redact_command_output(deferral_cause(error), tail=True)
-            state.attempts.report(
-                f"{name}:cursor", f"⚠️ Deferred {name} remote exchange: could not read HEAD. {detail}")
 
         def world_remote() -> Iterator[Owner]:
             # Publication, like repository publication, continues while paused.
             for name, exchange in exchanges.items():
                 checkpoint = checkpoints[name]
                 try:
-                    head = checkpoint.world.input_cursor()
-                except OPERATIONAL as error:
+                    head = read_world_cursor(checkpoint.world)
+                except WorldCursorUnavailable as error:
+                    exchange.notify()
                     report_cursor_failure(name, error)
                     continue
                 if exchange.due(head):
