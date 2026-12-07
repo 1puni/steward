@@ -95,9 +95,8 @@ class RepositoryReconciler:
         """Publish this repository's oldest unpublished candidate, if any.
 
         The caller holds the repository lock. Returns the task that landed, or
-        ``None`` when nothing was owed, the candidate failed its gates, or the
-        remote moved first — all three of which leave the branches saying what
-        is still true, so the next tick asks again and needs nothing carried.
+        ``None`` when no candidate landed. The operator's report in
+        ``last_outcome`` includes any candidates skipped due to a busy task lock.
         """
         repository = self.repositories.get(repository_name)
         transport = self.transports.get(repository_name)
@@ -122,11 +121,15 @@ class RepositoryReconciler:
                     for task in outstanding)
             return None
         base = transport.sync_remote_to_agent(repository.path, self.broker)
+        self.last_outcome[repository_name] = "publication deferred"
+        busy_tasks = []
+        landed = None
         for task in publishable:
             lock = task_lock(self.state.tasks.locks_root, task.task_id)
             try:
                 lock.acquire()
             except Busy:
+                busy_tasks.append(str(task.task_id))
                 continue
             try:
                 # A retry owes a new slice even if its old tip says idle.
@@ -138,10 +141,15 @@ class RepositoryReconciler:
                     self.last_outcome[repository_name] = (
                         f"{task.task_id}: publication held until the task or {transport.branch} moves")
                     continue
-                return self._publish_task(task, repository, transport, task.tip, base, attempt)
+                landed = self._publish_task(task, repository, transport, task.tip, base, attempt)
+                break
             finally:
                 lock.release()
-        return None
+        if busy_tasks:
+            self.last_outcome[repository_name] += (
+                f". Task lock busy for {', '.join(busy_tasks)}. Retry /git reconcile {repository_name}."
+            )
+        return landed
 
     def publish_one(self, repository_name: str) -> TaskId | tuple[Outcome, str] | None:
         """A failed publication affects only its own repository."""

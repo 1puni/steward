@@ -21,6 +21,7 @@ from steward_harness.lease import Lease
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.state import ConversationId, StateDatabase, TaskSpec
+from steward_harness.task_lock import task_lock
 from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
 from test_task_runner_kernel import EditingAdapter
 from test_world_durability import EditingCognition
@@ -314,9 +315,9 @@ def test_git_reconcile_retries_the_operations_blocked_by_the_repository_lease(ma
         assert _git("rev-parse", "main", cwd=harness.remote) == accepted
 
 
-def _finish_manual_task(harness):
-    task = admit_task(harness.state, TaskSpec("world", "Add task result", "Write a result file."),
-                      provider="claude")
+def _finish_manual_task(harness, *, priority=0):
+    spec = TaskSpec("world", "Add task result", "Write a result file.", priority=priority)
+    task = admit_task(harness.state, spec, provider="claude")
     harness.tasks.prepare(task.task_id)
     assert harness.state.tasks.get(task.task_id).publishable
     return task.task_id
@@ -344,6 +345,37 @@ def test_git_reconcile_retries_a_busy_world_lock_and_reports_the_landed_task(man
         assert set(_git("show", "-s", "--format=%P", merged, cwd=harness.remote).split()) == {
             accepted, task_commit,
         }
+        assert _reconcile(harness) == "world: nothing owed."
+
+
+@pytest.mark.parametrize("another_task", [False, True], ids=["only-task", "another-task-can-land"])
+def test_git_reconcile_reports_a_skipped_task_lock_and_publishes_conversations(
+    manual_reconcile, another_task,
+):
+    with manual_reconcile() as harness:
+        blocked = _finish_manual_task(harness, priority=1)
+        other = _finish_manual_task(harness) if another_task else None
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+
+        with task_lock(harness.state.tasks.locks_root, blocked):
+            response = _reconcile(harness)
+            assert f"conversations: published {accepted}" in response
+            assert f"Task lock busy for {blocked}" in response
+            assert "Retry /git reconcile world." in response
+            assert harness.state.tasks.get(blocked).publishable
+            tip = _git("rev-parse", "main", cwd=harness.remote)
+            if other is not None:
+                assert harness.state.tasks.get(other).landed == tip
+                assert f"{other}: published {tip}" in response
+                assert _git("rev-parse", "main^", cwd=harness.remote) == accepted
+            else:
+                assert tip == accepted
+
+        response = _reconcile(harness)
+        tip = _git("rev-parse", "main", cwd=harness.remote)
+        assert harness.state.tasks.get(blocked).landed == tip
+        assert f"{blocked}: published {tip}" in response
         assert _reconcile(harness) == "world: nothing owed."
 
 
