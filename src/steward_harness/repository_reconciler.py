@@ -108,8 +108,8 @@ class RepositoryReconciler:
 
         The caller holds the repository lock. Returns the task that landed, or
         ``None`` when no candidate landed. The operator's report in
-        ``last_outcome`` includes skipped candidates and the rest of the eligible
-        tasks observed before the attempt, even if publication raises.
+        ``last_outcome`` includes skipped candidates and the unattempted tail of
+        the initial selection, even if publication raises.
         """
         repository = self.repositories.get(repository_name)
         transport = self.transports.get(repository_name)
@@ -170,9 +170,9 @@ class RepositoryReconciler:
                 details.append(f"Task lock busy for {', '.join(busy_tasks)}")
             if held_tasks:
                 details.append(f"Publication held on the current input for {', '.join(held_tasks)}")
-            pending = ", ".join(str(task.task_id) for task in remaining)
-            if pending:
-                details.append(f"Eligible tasks remaining: {pending}")
+            unattempted = ", ".join(str(task.task_id) for task in remaining)
+            if unattempted:
+                details.append(f"Initial candidates not attempted: {unattempted}")
             self.last_outcome[repository_name] = ". ".join(filter(None, details)) or "publication deferred"
         return None
 

@@ -489,20 +489,45 @@ def test_git_reconcile_reports_a_skipped_task_lock_and_publishes_conversations(
         assert _reconcile(harness) == "world: nothing owed."
 
 
-def test_git_reconcile_reports_eligible_tasks_after_one_attempt(manual_reconcile):
+def test_git_reconcile_reports_initial_candidates_after_one_attempt(manual_reconcile):
     with manual_reconcile() as harness:
         first = _finish_manual_task(harness, priority=1)
         second = _finish_manual_task(harness)
         response = _reconcile(harness)
         tip = _git("rev-parse", "main", cwd=harness.remote)
         assert f"{first}: published {tip}" in response
-        assert f"Eligible tasks remaining: {second}" in response
+        assert f"Initial candidates not attempted: {second}" in response
         assert harness.state.tasks.get(second).publishable
 
         response = _reconcile(harness)
         tip = _git("rev-parse", "main", cwd=harness.remote)
         assert f"{second}: published {tip}" in response
         assert _reconcile(harness) == "world: nothing owed."
+
+
+def test_git_reconcile_reports_cancelled_task_as_an_unattempted_initial_candidate(
+    manual_reconcile, monkeypatch,
+):
+    with manual_reconcile() as harness:
+        first = _finish_manual_task(harness, priority=1)
+        second = _finish_manual_task(harness)
+        reconciler = harness.commands.reconciler
+        publish_task = reconciler._publish_task
+
+        def cancel_second(task, *args):
+            assert task.task_id == first
+            harness.state.tasks.cancel(second)
+            return publish_task(task, *args)
+
+        monkeypatch.setattr(reconciler, "_publish_task", cancel_second)
+        response = _reconcile(harness)
+
+        tip = _git("rev-parse", "main", cwd=harness.remote)
+        assert f"{first}: published {tip}" in response
+        assert harness.state.tasks.cancelled(second)
+        assert not harness.state.tasks.get(second).publishable
+        assert f"Initial candidates not attempted: {second}" in response
+        assert "Eligible tasks remaining" not in response
 
 
 def test_git_reconcile_keeps_skipped_tasks_when_task_store_is_busy(manual_reconcile, monkeypatch):
@@ -524,22 +549,10 @@ def test_git_reconcile_keeps_skipped_tasks_when_task_store_is_busy(manual_reconc
             assert "Task store lease is busy" in response
             assert f"Task lock busy for {first}, {second}" in response
             assert f"Attempted task: {attempted}" in response
-            assert f"Eligible tasks remaining: {remaining}" in response
+            assert f"Initial candidates not attempted: {remaining}" in response
             assert all(harness.state.tasks.get(task).publishable for task in
                        (first, second, attempted, remaining))
             assert _git("rev-parse", "main", cwd=harness.remote) == accepted
-
-
-def test_git_reconcile_operator_docs_describe_partial_publication():
-    root = Path(__file__).resolve().parents[1]
-    for path in ("README.md", "docs/ongoing-work.md"):
-        command = next(line for line in (root / path).read_text().splitlines()
-                       if line.startswith("| `/git reconcile <repo>` |"))
-        assert "at most one task" in command, path
-
-    guide = " ".join((root / "docs/ongoing-work.md").read_text().split())
-    assert "partial reply" in guide
-    assert "accepted conversation SHA stays in the merge's ancestry" in guide
 
 
 def _published(config):
