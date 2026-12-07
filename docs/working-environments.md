@@ -44,7 +44,7 @@ rechecks the current world revision; a moved world causes bounded reintegration.
 This preserves concurrent progress without treating checkout directories as a
 second state database. Startup recovers prepared receipts and derives the live
 unprepared owners from SQLite. Retention reclaims obsolete materializations
-and [recovers native records in integration scratch](world-turn-durability.md#recovery-and-workspace-retention).
+and [pins native records before retiring integration scratch](world-turn-durability.md#recovery-and-workspace-retention).
 
 ## Permission audit
 
