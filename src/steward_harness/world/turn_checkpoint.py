@@ -144,7 +144,7 @@ class WorldTurnCheckpoint:
                 if not path.name.startswith("integration-") or path in self._active_integrations:
                     continue
                 try:
-                    self._remove_worktree(path)
+                    self._remove_worktree(path, recover_pending=True)
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                     log.warning("integration scratch %s retained: %s", path, error)
             # Removal falls back to deleting the checkout when Git cannot write
@@ -609,12 +609,14 @@ class WorldTurnCheckpoint:
         finally:
             self._active_integrations.remove(path)
 
-    def _remove_worktree(self, path: Path) -> None:
+    def _remove_worktree(self, path: Path, *, recover_pending: bool = False) -> None:
         if not self.broker.path_exists(path):
             return
         self._verify_workspace(path)
         if evidence_pending(self.broker, path):
-            raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
+            if not recover_pending:
+                raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
+            run_evidence(self.broker, "recover", path)
         self._delete_worktree(path)
 
     def _delete_worktree(self, path: Path) -> None:

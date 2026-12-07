@@ -30,6 +30,9 @@ _LEGACY_MARKER = "." + _CUSTODY
 #: captured into Git; world checkouts leave the path out.
 CAPTURED_ROOT = "artefacts/"
 
+# Recovered scratch records stay reachable independently of world acceptance.
+_RECOVERED_REFS = "refs/steward/native-evidence/"
+
 #: A repository's `.gitattributes` marks further tracked paths a checkout
 #: leaves to Git, like `brand/*.png steward-held`.
 HELD_ATTRIBUTE = "steward-held"
@@ -91,16 +94,19 @@ MAX_RECORD_BYTES = 90 * 1024 * 1024
 
 
 def _run_git(workspace: Path, *args: str, input_text: str | None = None,
-             env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+             env: dict[str, str] | None = None, durable: bool = False) -> subprocess.CompletedProcess[str]:
+    config = ['-c', 'core.hooksPath=/dev/null']
+    if durable:
+        config += ['-c', 'core.fsync=all']
     return subprocess.run(
-        ['git', *args], cwd=workspace, input=input_text, capture_output=True, text=True,
+        ['git', *config, *args], cwd=workspace, input=input_text, capture_output=True, text=True,
         timeout=240, check=False, env={**os.environ, **_GIT_ENV, **(env or {})},
     )
 
 
 def _git(workspace: Path, *args: str, input_text: str | None = None,
-         env: dict[str, str] | None = None) -> str:
-    result = _run_git(workspace, *args, input_text=input_text, env=env)
+         env: dict[str, str] | None = None, durable: bool = False) -> str:
+    result = _run_git(workspace, *args, input_text=input_text, env=env, durable=durable)
     if result.returncode:
         raise RuntimeError(f'native record capture: git {args[0]} failed: {result.stderr.strip()[-500:]}')
     return result.stdout
@@ -202,7 +208,8 @@ def due(marker: Path, *, force: bool) -> bool:
     return force or not marker.exists() or time.time() - marker.stat().st_mtime >= CAPTURE_INTERVAL
 
 
-def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: bool = True) -> int:
+def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: bool = True,
+            recovery_index: Path | None = None) -> int:
     """Stage every record under home/<name> at <relative>/... in `workspace`'s index.
 
     Each mapping keeps a private Git index in the home, so Git's stat cache
@@ -210,7 +217,8 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
     Entries are marked skip-worktree: the checkout does not hold these files,
     and a later `git add --all` must not read their absence as deletion. Files
     the provider removed stay in Git; capture only adds and updates. Returns
-    -1 when the policy (see `due`) says not now.
+    -1 when the policy (see `due`) says not now. Scratch recovery writes to
+    its own index and leaves the interrupted checkout and its index intact.
     """
     roots = {name: home / name for name in mappings}
     if not any(files for root in roots.values() if root.is_dir() and not root.is_symlink()
@@ -227,15 +235,19 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
         root = home / name
         if root.is_symlink() or not root.is_dir():
             continue
-        index = home / f'.steward-index-{tag}-{name}'
+        index = (home / f'.steward-index-{tag}-{name}' if recovery_index is None else
+                 recovery_index.with_name('source-index'))
+        if recovery_index is not None:
+            index.unlink(missing_ok=True)
         # Only this capture writes this index; a lock left by a killed one is stale.
         Path(str(index) + '.lock').unlink(missing_ok=True)
         private = {'GIT_DIR': git_dir, 'GIT_WORK_TREE': str(root), 'GIT_INDEX_FILE': str(index)}
         for attempt in range(2):
-            _git(root, 'add', '--all', '--force', '--', '.', env=private)
+            _git(root, 'add', '--all', '--force', '--', '.', env=private,
+                 durable=recovery_index is not None)
             # Measure the staged blob even if the provider has since rotated its file.
             try:
-                tree = _git(root, 'write-tree', env=private).strip()
+                tree = _git(root, 'write-tree', env=private, durable=recovery_index is not None).strip()
                 listing = _git(root, 'ls-tree', '-r', '-l', '-z', tree, env=private)
                 break
             except RuntimeError:
@@ -257,13 +269,17 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
                             'left in the home, not captured', name, path, size, MAX_RECORD_BYTES)
                 continue
             entries.append((mode, blob, f'{relative}/{path}'))
+    if entries:
+        _git(workspace, 'update-index', '--add', '-z', '--index-info', input_text=''.join(
+            f'{mode} {blob}\t{target}\0' for mode, blob, target in entries),
+            env={'GIT_INDEX_FILE': str(recovery_index)} if recovery_index is not None else None)
+    if recovery_index is not None:
+        return len(entries)
     if not entries:
         # Looked and found nothing to take (every record over the cap, say):
         # that settles this interval too, or each call would look and log again.
         captured_marker(home, tag).touch()
         return 0
-    _git(workspace, 'update-index', '--add', '-z', '--index-info', input_text=''.join(
-        f'{mode} {blob}\t{target}\0' for mode, blob, target in entries))
     _git(workspace, 'update-index', '-z', '--skip-worktree', '--stdin',
          input_text=''.join(f'{target}\0' for _, _, target in entries))
     # A checkout from before capture may still hold an older copy. The home is
@@ -275,6 +291,36 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
             stale.unlink()
     captured_marker(home, tag).touch()
     return len(entries)
+
+
+def _recover_scratch(workspace: Path, marker: Path, sources: list) -> None:
+    if not sources:
+        return
+    if None in sources:
+        raise RuntimeError("legacy native evidence has no recorded source home")
+
+    # An interrupted rebase/merge can leave an unmerged index. Keep the
+    # records through a local ref before clearing custody or removing scratch.
+    ref = _RECOVERED_REFS + hashlib.sha256(workspace.name.encode()).hexdigest()
+    actor = dict(GIT_AUTHOR_NAME="Steward", GIT_AUTHOR_EMAIL="steward@localhost",
+                 GIT_COMMITTER_NAME="Steward", GIT_COMMITTER_EMAIL="steward@localhost")
+    tip = None
+    with tempfile.TemporaryDirectory(dir=marker.parent, prefix="steward-recovery-") as temporary:
+        index = Path(temporary) / "index"
+        for home, mappings in sources:
+            home = Path(home)
+            if not home.is_absolute() or home.is_symlink() or not home.is_dir():
+                raise RuntimeError("native evidence source home is unavailable")
+            index.unlink(missing_ok=True)
+            if not capture(home, mappings, workspace, recovery_index=index):
+                continue
+            tree = _git(workspace, "write-tree", env={"GIT_INDEX_FILE": str(index)}, durable=True).strip()
+            parents = ("-p", tip) if tip else ()
+            tip = _git(workspace, "commit-tree", tree, *parents, "-m",
+                       f"steward: recover native records from {workspace.name}", env=actor, durable=True).strip()
+        if tip is not None:
+            _git(workspace, "update-ref", ref, tip, durable=True)
+    _save_custody(marker, [])
 
 
 def leave_to_git(workspace: Path) -> int:
@@ -344,7 +390,7 @@ def _main() -> None:
         except RuntimeError as error:
             print(error, file=sys.stderr)
             sys.exit(75)  # EX_TEMPFAIL: admission deferred, nothing started.
-    elif operation in {'pending', 'begin', 'capture'}:
+    elif operation in {'pending', 'begin', 'capture', 'recover'}:
         with _custody(Path(workspace)) as (marker, sources):
             source = [home, records]
             if operation == 'pending':
@@ -352,6 +398,8 @@ def _main() -> None:
             elif operation == 'begin':
                 if source not in sources:
                     _save_custody(marker, [*sources, source])
+            elif operation == 'recover':
+                _recover_scratch(Path(workspace), marker, sources)
             else:
                 capture(Path(home), records, Path(workspace), force=policy.get('force', True))
                 if source in sources:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from state_fixtures import prepare_turn
 
+import hashlib
 import json
 import os
 import sys
@@ -840,6 +841,49 @@ def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
 
     assert not integration.exists()
     assert (world.root / marker).is_file()
+
+
+def test_cleanup_recovers_native_records_before_retiring_scratch(tmp_path):
+    from steward_harness.runtime.native_evidence import run_evidence
+
+    world = _git_world(tmp_path / "world")
+    (world.root / "note").write_text("base\n")
+    _commit_all(world.root, "base")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-recovery"
+    checkpoint._add_worktree(path, world.input_cursor())
+    (path / "note").write_text("candidate\n")
+    _commit_all(path, "candidate")
+    (world.root / "note").write_text("concurrent\n")
+    other = _commit_all(world.root, "concurrent")
+    assert checkpoint._git(path, "-c", "user.name=T", "-c", "user.email=t@x",
+                           "merge", other, check=False).returncode == 1
+    conflicted = _git("ls-files", "--unmerged", cwd=path)
+    assert conflicted
+    home = tmp_path / "native-home"
+    (home / "sessions").mkdir(parents=True)
+    (home / "sessions/record.jsonl").write_text("original native record\n")
+    run_evidence(checkpoint.broker, "begin", path, home=home,
+                 records={"sessions": "artefacts/codex/sessions"})
+    with pytest.raises(WorldUpdatePending, match="native evidence preservation is pending"):
+        checkpoint._remove_worktree(path)
+
+    restarted = _checkpoint(world, tmp_path)
+    ref = "refs/steward/native-evidence/" + hashlib.sha256(path.name.encode()).hexdigest()
+    lock = _git_path(world.root, ref + ".lock")
+    lock.parent.mkdir(parents=True)
+    lock.touch()
+    restarted.cleanup_integrations()
+    assert _git("ls-files", "--unmerged", cwd=path) == conflicted
+    assert (home / "sessions/record.jsonl").is_file()
+
+    lock.unlink()
+    restarted.cleanup_integrations()
+    assert not path.exists()
+    _git("gc", "--prune=now", cwd=world.root)
+    assert _git("show", f"{ref}:artefacts/codex/sessions/record.jsonl",
+                cwd=world.root) == "original native record"
+    assert _head(world.root) == other
 
 
 def _git(*args: str, cwd: Path) -> str:
