@@ -554,6 +554,12 @@ fence as the workspace itself. A retained workspace keeps its homes. Read-only
 owners without a world are never retired, because their home holds their only
 records.
 
+Before creating `.steward-native-evidence-pending`, the execution identity registers
+it in `info/exclude` in the common Git directory, shared by all linked worktrees.
+An exclude does nothing for a path already tracked in `HEAD`. A checkout from a
+commit tracking the marker still carries it, and the marker still prevents removal.
+`git clean -x` removes ignored files, including an untracked marker.
+
 Conversation/rhythm checkouts use `session-<owner-hash>` while their owner is
 executing. Native originals and memory are committed into the candidate; once
 accepted, the Git world is their source and the materialized checkout is removed.
