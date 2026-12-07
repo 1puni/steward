@@ -969,7 +969,7 @@ class _Inline(Dispatch):
             self.reap()
 
 
-def _result_pass(tmp_path, config, state, checkpoint=None):
+def _result_pass(tmp_path, config, state, checkpoint=None, *, checkpoints=None):
     """Real pass, receipt service and attempt rule, on this thread and with no network."""
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
     dispatch = _Inline(state.attempts)
@@ -980,7 +980,8 @@ def _result_pass(tmp_path, config, state, checkpoint=None):
     state.tasks.sync = lambda: None
     service = object.__new__(ConversationService)
     service._state = state
-    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint)
+    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint,
+                        checkpoints=checkpoints)
     return daemon, dispatch.ran, step
 
 
@@ -1362,6 +1363,68 @@ def test_world_exchange_follows_remote_notices_and_new_local_commits(tmp_path, m
     assert exchanged()
     assert exchanges == ['a', 'a', 'b']
     assert not exchanged()
+
+
+def test_missing_head_defers_only_its_exchange_and_reports_once_per_utc_day(tmp_path, monkeypatch):
+    from test_world_remote import _git
+
+    monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+    # Cross a UTC midnight without waiting a day or reaching the exchange fallback.
+    now = [2_000_000_000 // 86_400 * 86_400 - 1]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    config = StewardConfig.model_validate({
+        **_config(tmp_path).model_dump(),
+        "telegram": {"chat_id": 1, "allowed_users": [7], "topics": {"incidents": 42}},
+    })
+    state = StateDatabase(config.provider.state_db)
+    world = make_world(tmp_path / "world")
+    head = world.input_cursor()
+    branch = _git("symbolic-ref", "HEAD", cwd=world.root)
+    notes_head = [head]
+    checkpoints = {
+        name: SimpleNamespace(
+            name=name, world=checkout,
+            transport=SimpleNamespace(observed_tip=lambda: None),
+            converge=checkout.input_cursor,
+        )
+        for name, checkout in {
+            "world": world, "notes": SimpleNamespace(input_cursor=lambda: notes_head[0]),
+        }.items()
+    }
+    daemon, ran, step = _result_pass(tmp_path, config, state, checkpoints=checkpoints)
+    sent = []
+    daemon._telegram = SimpleNamespace(config=config.telegram,
+                                       send_result=lambda *args: sent.append(args))
+    try:
+        step()  # Both exchanges know this SHA already.
+        assert ran.count("world:remote") == 1
+        assert ran.count("notes:remote") == 1
+        _git("update-ref", "-d", branch, cwd=world.root)
+        # Make the other repository due on the same pass as the unreadable one.
+        notes_head[0] = "new"
+        step()
+        step()
+        assert ran.count("world:remote") == 1
+        assert ran.count("notes:remote") == 2
+        assert state.attempts.last("world:remote") is None
+        [(chat, topic, message, receipt)] = sent
+        assert (chat, topic) == (1, 42)
+        assert "world" in message and "could not read HEAD" in message
+        assert receipt == f"hold:world:cursor:{now[0] // 86_400}"
+        assert state.result_receipt(receipt)["done"]
+
+        now[0] += 1
+        step()
+        step()
+        assert len(sent) == 2
+        assert sent[1] == (chat, topic, message, f"hold:world:cursor:{now[0] // 86_400}")
+
+        _git("update-ref", branch, head, cwd=world.root)
+        step()  # Same SHA, same daemon, before the fallback.
+        assert ran.count("world:remote") == 2
+        assert len(sent) == 2
+    finally:
+        daemon._result_dispatch.stop()
 
 
 def test_rhythm_lane_alerts_the_operator_once_when_an_unconditional_rhythm_stalls(tmp_path) -> None:

@@ -1206,11 +1206,21 @@ class StewardDaemon:
             finally:
                 lease.release()
 
+        def report_cursor_failure(name: str, error: BaseException) -> None:
+            exchanges[name].notify()
+            detail = redact_command_output(deferral_cause(error), tail=True)
+            state.attempts.report(
+                f"{name}:cursor", f"⚠️ Deferred {name} remote exchange: could not read HEAD. {detail}")
+
         def world_remote() -> Iterator[Owner]:
             # Publication, like repository publication, continues while paused.
             for name, exchange in exchanges.items():
                 checkpoint = checkpoints[name]
-                head = checkpoint.world.input_cursor()
+                try:
+                    head = checkpoint.world.input_cursor()
+                except OPERATIONAL as error:
+                    report_cursor_failure(name, error)
+                    continue
                 if exchange.due(head):
                     yield (Attempt(f"{name}:remote", head),
                            attempted(lambda c=checkpoint, e=exchange: converge_repository(c, e)))

@@ -57,7 +57,10 @@ exchange of each conversation repository with its remote is its own owner,
 `<name>:remote`: it fetches, takes in what other writers pushed under the
 conversation lease, and publishes accepted turns by a compare-and-swap push.
 A local change or a scoped notice makes it due, with a 30-second fallback until
-a notice confirms the subscription. Its integration and publication are held
+a notice confirms the subscription. If its local HEAD cannot be read during
+discovery, the exchange stays due while the pass continues. The existing
+operator result route reports the condition once per repository per UTC day.
+Its integration and publication are held
 under the [attempt rule](failure-boundaries.md#trying-again) as
 `<name>:integrate` and `<name>:publish`. It takes the repository's lease, so it
 never runs beside that repository's task publication.
