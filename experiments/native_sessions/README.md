@@ -22,6 +22,22 @@ model tokens, and does not prove a deployed release or split-UID enforcement.
 The latter task-call check is in `tests/test_boundary_acceptance.py` and runs
 with the Linux boundary acceptance script.
 
+Claude Code's wait after a turn has a no-inference probe too:
+`uv run python experiments/native_sessions/claude_keepalive_probe.py [claude-executable] [--retain PATH]`.
+It drives the shipped Claude adapter, with the command the adapter builds,
+against a synthetic local API, through a turn that starts a background Bash
+command, schedules a wakeup and then ends with both pending. The CLI keeps
+running and pulses `{"type":"keep_alive"}` on stdout, which carries no session
+identity. The execution must finish with the session it started with and the
+last native result, and no other event may arrive without a session identity.
+It takes about a minute and a half, needs no provider login and spends no
+tokens. It passes on 2.1.337; before the adapter accepted the heartbeat it
+failed there with `emitted an invalid persistent session identity`. On
+2.1.281 it fails at its first assertion: that release exits at the turn's
+result and writes no heartbeat. `--retain` writes the captured events, one per
+line; `tests/claude_stream_fixtures.py` is one such capture, which
+`tests/test_runtime_lifecycle.py` replays.
+
 ## Running them
 
 From the repository root, with Python 3.11+, Git and the provider CLI on `PATH`.

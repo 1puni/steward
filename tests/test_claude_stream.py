@@ -246,6 +246,95 @@ def test_background_notice_cannot_repeat_an_offered_result(tmp_path):
         result(stream, root, text="again")
 
 
+def heartbeat(stream, **fields):
+    stream.consume(json.dumps({"type": "keep_alive", **fields}))
+
+
+def test_heartbeat_is_not_notice_of_finished_work(tmp_path):
+    # Claude Code 2.1.337 pulses while it waits, after a turn, for background
+    # work or a wakeup. Only a task_notification may open a continuation.
+    stream, _, root, _ = start(tmp_path)
+    result(stream, root, text="first account")
+    command(stream, root, "completed")
+    heartbeat(stream)
+    assert not stream.notified
+    with pytest.raises(RuntimeExecutionError, match="no offered command identity"):
+        unattributed(stream, "stray")
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"session_id": SESSION}, {"sessionId": SESSION}, {"startup_mark": "after_init"},
+])
+def test_heartbeat_names_no_session_or_this_one(tmp_path, fields):
+    """As captured the frame is bare; the other spellings are tolerated, not expected."""
+    sessions, senders = [], []
+    request = RuntimeRequest(
+        execution_id="heartbeat", resolved=resolve_model("glm", "fast"), provider_session_id=None,
+        prompt="work", cwd=tmp_path, timeout_seconds=5,
+        on_session_started=sessions.append, on_input_ready=senders.append,
+    )
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, "glm"))
+    wire = Wire()
+    stream.connect(wire)
+    root = wire.messages[0]["uuid"]
+    # A heartbeat cannot seed an identity before the native command/init does.
+    if "session_id" in fields or "sessionId" in fields:
+        with pytest.raises(RuntimeExecutionError, match="session identity"):
+            heartbeat(stream, **fields)
+    else:
+        heartbeat(stream, **fields)
+    assert not sessions and not senders
+    assert stream.session_id is None
+    command(stream, root, "queued")
+    command(stream, root, "started")
+    emit(stream, type="system", subtype="init", model="glm")
+    assert sessions == [SESSION] and len(senders) == 1
+    heartbeat(stream, **fields)
+    emit(stream, type="assistant", message={"content": [{"type": "text", "text": "still here"}]})
+    heartbeat(stream, **fields)
+    result(stream, root)
+    command(stream, root, "completed")
+    assert wire.closed and sessions == [SESSION]
+    stream.finish()
+    assert stream.lifecycle.finish() == ("findings", SESSION, "glm")
+
+
+@pytest.mark.parametrize("fields", [
+    {"session_id": "22222222-2222-4222-8222-222222222222"},
+    {"sessionId": "22222222-2222-4222-8222-222222222222"},
+    {"session_id": "", "sessionId": SESSION},
+    {"sessionId": "not-a-session"},
+    {"session_id": 7},
+    {"session_id": None},
+    {"sessionId": None},
+    {"session_id": SESSION, "sessionId": "22222222-2222-4222-8222-222222222222"},
+    {"session_id": SESSION, "sessionId": None},
+])
+def test_heartbeat_naming_another_or_malformed_session_fails_closed(tmp_path, fields):
+    stream, wire, root, _ = start(tmp_path)
+    sent = len(wire.messages)
+    with pytest.raises(RuntimeExecutionError, match="session identity") as caught:
+        heartbeat(stream, **fields)
+    assert caught.value.session_id == SESSION
+    assert not wire.closed and len(wire.messages) == sent
+    assert stream.session_id == SESSION, "a refused heartbeat moved nothing"
+
+
+def test_heartbeat_in_text_only_inference_opens_nothing(tmp_path):
+    request = RuntimeRequest(
+        execution_id="text", resolved=resolve_model("claude", "fast"), provider_session_id=None,
+        prompt="answer", cwd=tmp_path, timeout_seconds=5, text_only=True,
+    )
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, "Claude"))
+    wire = Wire()
+    stream.connect(wire)
+    for _ in range(2):
+        heartbeat(stream)
+    assert stream.session_id is None and not wire.closed
+    with pytest.raises(RuntimeExecutionError):
+        stream.finish()
+
+
 def test_background_notice_cannot_complete_an_unfinished_offered_command(tmp_path):
     stream, _, _, _ = start(tmp_path)
     notice(stream)

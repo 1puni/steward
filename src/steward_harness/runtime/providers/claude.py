@@ -468,6 +468,10 @@ class ClaudeInputStream:
         # identity. Native queue events can precede system/init, so hold their
         # identity separately until the ordinary lifecycle establishes it.
         event = self.lifecycle.decode(line)
+        if event.get("type") == "keep_alive":
+            # A liveness heartbeat carries no lifecycle; see _keep_alive.
+            self._keep_alive(event)
+            return
         if self.request.text_only:
             reject_claude_tools(event)
             if event.get("type") == "assistant" and self.attest:
@@ -554,6 +558,28 @@ class ClaudeInputStream:
                          or (self.expected_results and self.results == self.expected_results))):
                 self.closed = True
                 self.writer.close()
+
+    def _keep_alive(self, event: dict[str, Any]) -> None:
+        """Accept Claude Code's liveness heartbeat; it carries no lifecycle.
+
+        After a turn the CLI keeps running while background commands, a queued
+        notice or a scheduled wakeup are pending, and about every 30 seconds it
+        writes `{"type":"keep_alive"}` so its reader knows it is alive. The
+        frame has no payload and names no session: one such frame ended a
+        28-minute turn as an invalid session identity, moments after its
+        final result. The CLI's own stream schema says receivers must ignore
+        it, so it is dropped here, before the lifecycle sees it. It is no
+        notice of finished work either: only a `task_notification` may open a
+        continuation. A frame that does name a session must name this one.
+        """
+        with self.lock:
+            for field in ("session_id", "sessionId"):
+                if field in event:
+                    identity = event[field]
+                    if (not isinstance(identity, str) or validated_uuid(identity) is None
+                            or self.session_id is None or identity != self.session_id):
+                        raise RuntimeExecutionError(
+                            "native heartbeat changed session identity", session_id=self.session_id)
 
     def _meter(self, event: dict[str, Any]) -> None:
         """Count a partial message's output; it carries no lifecycle.
