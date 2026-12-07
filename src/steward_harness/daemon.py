@@ -542,7 +542,6 @@ class KernelCommands:
         takes_tasks = name in self.config.task_repositories
         if checkpoint is None and not takes_tasks:
             return f"{name}: nothing owed."
-        retry = f"Retry /git reconcile {name}."
         results = []
         # Manual publication runs beside the pass and shares its repository lease.
         try:
@@ -551,7 +550,7 @@ class KernelCommands:
                     try:
                         published = checkpoint.converge(confirm_push=True)
                     except Busy:
-                        results.append(f"⏳ {name}: conversation exchange is busy. {retry}")
+                        results.append(f"⏳ {name}: conversation exchange is busy.")
                     except GitPushUnconfirmed as error:
                         results.append(f"{name} conversations: {error}.")
                     except (Held, *OPERATIONAL) as error:
@@ -560,23 +559,26 @@ class KernelCommands:
                         if published:
                             results.append(f"🧾 {name} conversations: published {published}.")
                 if takes_tasks:
+                    task_results = []
                     try:
                         self.reconciler.publish_repository(name)
                     except Busy:
-                        results.append(f"⏳ {name}: task publication is busy. {retry}")
+                        task_results.append("Task store lease is busy.")
                     except TASK_PUBLICATION_ERRORS as error:
-                        results.append(f"{name} tasks: publication could not be confirmed. {deferral_cause(error)}")
-                    else:
-                        outcome = self.reconciler.last_outcome[name]
-                        if outcome != "nothing owed":
-                            results.append(f"{name} tasks: {outcome}")
+                        task_results.append(f"Publication check failed. {deferral_cause(error)}")
+                    outcome = self.reconciler.last_outcome.get(name, "nothing owed")
+                    if outcome != "nothing owed":
+                        task_results.append(outcome)
+                    if task_results:
+                        results.append(f"{name} tasks: {' '.join(task_results)}")
         except Busy:
             operations = []
             if checkpoint is not None:
                 operations.append("conversation exchange")
             if takes_tasks:
                 operations.append("task publication")
-            return f"⏳ {name}: {' and '.join(operations)} blocked because the repository lease is busy. {retry}"
+            return (f"⏳ {name}: {' and '.join(operations)} blocked because the repository lease is busy. "
+                    f"Retry /git reconcile {name}.")
         return "\n".join(results) or f"{name}: nothing owed."
 
     def _adapter(

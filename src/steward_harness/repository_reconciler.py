@@ -108,7 +108,8 @@ class RepositoryReconciler:
 
         The caller holds the repository lock. Returns the task that landed, or
         ``None`` when no candidate landed. The operator's report in
-        ``last_outcome`` includes any candidates skipped due to a busy task lock.
+        ``last_outcome`` includes skipped candidates and the rest of the eligible
+        tasks observed before the attempt, even if publication raises.
         """
         repository = self.repositories.get(repository_name)
         transport = self.transports.get(repository_name)
@@ -132,36 +133,48 @@ class RepositoryReconciler:
                     f"{task.task_id}: {task.status.value}" + (f" ({task.reason})" if task.reason else "")
                     for task in outstanding)
             return None
-        base = transport.sync_remote_to_agent(repository.path, self.broker)
-        self.last_outcome[repository_name] = "publication deferred"
+        self.last_outcome[repository_name] = ""
+        remaining = iter(publishable)
         busy_tasks = []
-        landed = None
-        for task in publishable:
-            lock = task_lock(self.state.tasks.locks_root, task.task_id)
-            try:
-                lock.acquire()
-            except Busy:
-                busy_tasks.append(str(task.task_id))
-                continue
-            try:
-                # A retry owes a new slice even if its old tip says idle.
-                task = self.state.tasks.get(task.task_id)
-                if not task.publishable or not task.tip:
+        held_tasks = []
+        attempted = None
+        try:
+            base = transport.sync_remote_to_agent(repository.path, self.broker)
+            for task in remaining:
+                lock = task_lock(self.state.tasks.locks_root, task.task_id)
+                try:
+                    lock.acquire()
+                except Busy:
+                    busy_tasks.append(str(task.task_id))
                     continue
-                attempt = Attempt(f"publish:{task.task_id}", f"{task.tip}:{base}")
-                if not self.state.attempts.due(attempt):
-                    self.last_outcome[repository_name] = (
-                        f"{task.task_id}: publication held until the task or {transport.branch} moves")
-                    continue
-                landed = self._publish_task(task, repository, transport, task.tip, base, attempt)
-                break
-            finally:
-                lock.release()
-        if busy_tasks:
-            self.last_outcome[repository_name] += (
-                f". Task lock busy for {', '.join(busy_tasks)}. Retry /git reconcile {repository_name}."
-            )
-        return landed
+                try:
+                    # A retry owes a new slice even if its old tip says idle.
+                    task = self.state.tasks.get(task.task_id)
+                    if not task.publishable or not task.tip:
+                        continue
+                    attempt = Attempt(f"publish:{task.task_id}", f"{task.tip}:{base}")
+                    if not self.state.attempts.due(attempt):
+                        held_tasks.append(str(task.task_id))
+                        continue
+                    attempted = task.task_id
+                    return self._publish_task(task, repository, transport, task.tip, base, attempt)
+                finally:
+                    lock.release()
+        except (Busy, *TASK_PUBLICATION_ERRORS):
+            if attempted is not None and not self.last_outcome[repository_name]:
+                self.last_outcome[repository_name] = f"Attempted task: {attempted}"
+            raise
+        finally:
+            details = [self.last_outcome[repository_name]]
+            if busy_tasks:
+                details.append(f"Task lock busy for {', '.join(busy_tasks)}")
+            if held_tasks:
+                details.append(f"Publication held on the current input for {', '.join(held_tasks)}")
+            pending = ", ".join(str(task.task_id) for task in remaining)
+            if pending:
+                details.append(f"Eligible tasks remaining: {pending}")
+            self.last_outcome[repository_name] = ". ".join(filter(None, details)) or "publication deferred"
+        return None
 
     def publish_one(self, repository_name: str) -> TaskId | tuple[Outcome, str] | None:
         """A failed publication affects only its own repository."""

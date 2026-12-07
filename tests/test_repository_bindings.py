@@ -315,7 +315,7 @@ def test_git_reconcile_reports_conversation_sha_when_task_publication_fails(
         monkeypatch.setattr(harness.commands.reconciler, "publish_repository", offline)
         response = _reconcile(harness)
         assert f"conversations: published {accepted}" in response
-        assert "world tasks: publication could not be confirmed" in response
+        assert "world tasks: Publication check failed" in response
         assert "task publication failed" in response
 
 
@@ -399,7 +399,6 @@ def test_git_reconcile_retries_a_busy_world_lock_and_reports_the_landed_task(man
         with Lease(lock.parent, lock_name=lock.name):
             response = _reconcile(harness)
             assert "conversation exchange is busy" in response
-            assert "Retry /git reconcile world." in response
             task_commit = _git("rev-parse", "main", cwd=harness.remote)
             assert harness.state.tasks.get(task_id).landed == task_commit
             assert f"{task_id}: published {task_commit}" in response
@@ -428,7 +427,6 @@ def test_git_reconcile_reports_a_skipped_task_lock_and_publishes_conversations(
             response = _reconcile(harness)
             assert f"conversations: published {accepted}" in response
             assert f"Task lock busy for {blocked}" in response
-            assert "Retry /git reconcile world." in response
             assert harness.state.tasks.get(blocked).publishable
             tip = _git("rev-parse", "main", cwd=harness.remote)
             if other is not None:
@@ -443,6 +441,47 @@ def test_git_reconcile_reports_a_skipped_task_lock_and_publishes_conversations(
         assert harness.state.tasks.get(blocked).landed == tip
         assert f"{blocked}: published {tip}" in response
         assert _reconcile(harness) == "world: nothing owed."
+
+
+def test_git_reconcile_reports_eligible_tasks_after_one_attempt(manual_reconcile):
+    with manual_reconcile() as harness:
+        first = _finish_manual_task(harness, priority=1)
+        second = _finish_manual_task(harness)
+        response = _reconcile(harness)
+        tip = _git("rev-parse", "main", cwd=harness.remote)
+        assert f"{first}: published {tip}" in response
+        assert f"Eligible tasks remaining: {second}" in response
+        assert harness.state.tasks.get(second).publishable
+
+        response = _reconcile(harness)
+        tip = _git("rev-parse", "main", cwd=harness.remote)
+        assert f"{second}: published {tip}" in response
+        assert _reconcile(harness) == "world: nothing owed."
+
+
+def test_git_reconcile_keeps_skipped_tasks_when_task_store_is_busy(manual_reconcile, monkeypatch):
+    with manual_reconcile() as harness:
+        first, second, attempted, remaining = [
+            _finish_manual_task(harness, priority=priority) for priority in (3, 2, 1, 0)
+        ]
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+        store_lock = harness.state.tasks.lease.path
+        monkeypatch.setattr(harness.state.tasks, "lease",
+                            Lease(store_lock.parent, lock_name=store_lock.name, timeout_seconds=0))
+        locks = harness.state.tasks.locks_root
+
+        with (Lease(store_lock.parent, lock_name=store_lock.name),
+              task_lock(locks, first), task_lock(locks, second)):
+            response = _reconcile(harness)
+            assert f"conversations: published {accepted}" in response
+            assert "Task store lease is busy" in response
+            assert f"Task lock busy for {first}, {second}" in response
+            assert f"Attempted task: {attempted}" in response
+            assert f"Eligible tasks remaining: {remaining}" in response
+            assert all(harness.state.tasks.get(task).publishable for task in
+                       (first, second, attempted, remaining))
+            assert _git("rev-parse", "main", cwd=harness.remote) == accepted
 
 
 def _published(config):
