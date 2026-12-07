@@ -538,6 +538,9 @@ class KernelCommands:
     def _reconcile_repository(self, name: str) -> str:
         checkpoint = self.checkpoints.get(name)
         takes_tasks = name in self.config.task_repositories
+        if checkpoint is None and not takes_tasks:
+            return f"{name}: nothing owed."
+        retry = f"Retry /git reconcile {name}."
         results = []
         # Manual publication runs beside the pass and shares its repository lease.
         try:
@@ -545,18 +548,29 @@ class KernelCommands:
                 if checkpoint is not None:
                     try:
                         published = checkpoint.converge()
+                    except Busy:
+                        results.append(f"⏳ {name}: conversation exchange is busy. {retry}")
                     except (Held, *OPERATIONAL) as error:
                         results.append(f"{name}: conversation exchange deferred. {deferral_cause(error)}")
                     else:
                         if published:
                             results.append(f"🧾 {name} conversations: published {published}.")
                 if takes_tasks:
-                    self.reconciler.publish_repository(name)
-                    outcome = self.reconciler.last_outcome[name]
-                    if outcome != "nothing owed":
-                        results.append(f"{name} tasks: {outcome}")
+                    try:
+                        self.reconciler.publish_repository(name)
+                    except Busy:
+                        results.append(f"⏳ {name}: task publication is busy. {retry}")
+                    else:
+                        outcome = self.reconciler.last_outcome[name]
+                        if outcome != "nothing owed":
+                            results.append(f"{name} tasks: {outcome}")
         except Busy:
-            return f"⏳ {name} is already being published; it will finish on its own."
+            operations = []
+            if checkpoint is not None:
+                operations.append("conversation exchange")
+            if takes_tasks:
+                operations.append("task publication")
+            return f"⏳ {name}: {' and '.join(operations)} blocked because the repository lease is busy. {retry}"
         return "\n".join(results) or f"{name}: nothing owed."
 
     def _adapter(

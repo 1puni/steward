@@ -11,14 +11,18 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from state_fixtures import admit_task
 from steward_harness.config.schema import StewardConfig, UntrustedExecutionConfig
 from steward_harness.conversations import ConversationService
 from steward_harness.daemon import StewardDaemon
 from steward_harness.git_transport import ControllerGitTransport, controller_transport
+from steward_harness.kernel import repository_lease
+from steward_harness.lease import Lease
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.state import ConversationId, StateDatabase
+from steward_harness.state import ConversationId, StateDatabase, TaskSpec
 from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
+from test_task_runner_kernel import EditingAdapter
 from test_world_durability import EditingCognition
 from test_world_remote import _commit, _git
 from world_fixtures import ReadingAdapter
@@ -228,7 +232,8 @@ def manual_reconcile(tmp_path, monkeypatch):
             return "Saved."
 
         daemon = StewardDaemon(config, tmp_path / "steward.yaml",
-                               adapters={"codex": ReadingAdapter("session", edit)},
+                               adapters={"codex": ReadingAdapter("session", edit),
+                                         "claude": EditingAdapter()},
                                broker=UntrustedExecutionBroker(UntrustedExecutionConfig()))
         operator = []
         monkeypatch.setattr(daemon, "_start_telegram", lambda *args: operator.extend(args[:3]))
@@ -236,7 +241,11 @@ def manual_reconcile(tmp_path, monkeypatch):
             try:
                 daemon._start_owned()  # Start services without running the background pass.
                 state, conversations, commands = operator
-                yield state, conversations, commands, Path(world["path"]), Path(world["remote_url"])
+                yield SimpleNamespace(
+                    state=state, conversations=conversations, commands=commands,
+                    checkout=Path(world["path"]), remote=Path(world["remote_url"]),
+                    tasks=daemon._kernel.tasks,
+                )
             finally:
                 daemon.stop()
 
@@ -253,33 +262,89 @@ def test_git_reconcile_publishes_the_accepted_turn_once(manual_reconcile, monkey
         return push_candidate(transport, candidate, base)
 
     monkeypatch.setattr(ControllerGitTransport, "push_candidate", record_push)
-    with manual_reconcile(legacy=legacy) as (state, conversations, commands, checkout, remote):
-        before = _git("rev-parse", "main", cwd=remote)
-        turn = _turn(conversations, "manual")
-        assert state.get_turn(turn.turn_id).state == "completed"
-        accepted = _git("rev-parse", "HEAD", cwd=checkout)
+    with manual_reconcile(legacy=legacy) as harness:
+        before = _git("rev-parse", "main", cwd=harness.remote)
+        turn = _turn(harness.conversations, "manual")
+        assert harness.state.get_turn(turn.turn_id).state == "completed"
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
         assert accepted != before
-        assert _git("rev-parse", "main", cwd=remote) == before
+        assert _git("rev-parse", "main", cwd=harness.remote) == before
 
-        response = commands("git", "reconcile world", 1, 42, 7)
+        response = _reconcile(harness)
         assert f"published {accepted}" in response
-        assert _git("rev-parse", "main", cwd=remote) == accepted
-        assert commands("git", "reconcile world", 1, 42, 7) == "world: nothing owed."
-        assert _git("rev-parse", "main", cwd=remote) == accepted
+        assert _git("rev-parse", "main", cwd=harness.remote) == accepted
+        assert _reconcile(harness) == "world: nothing owed."
+        assert _git("rev-parse", "main", cwd=harness.remote) == accepted
         assert pushes == [accepted]
 
 
 def test_git_reconcile_defers_a_conversation_exchange_refused_by_its_gate(manual_reconcile):
     gate = dict(argv=[sys.executable, "-c", "raise SystemExit(1)"])
-    with manual_reconcile(gates=[gate]) as (_, _, commands, checkout, remote):
-        before = _git("rev-parse", "main", cwd=remote)
-        _commit(checkout, "stray.md", "unchecked\n")
+    with manual_reconcile(gates=[gate]) as harness:
+        before = _git("rev-parse", "main", cwd=harness.remote)
+        _commit(harness.checkout, "stray.md", "unchecked\n")
 
-        response = commands("git", "reconcile world", 1, 42, 7)
+        response = _reconcile(harness)
         assert "conversation exchange deferred" in response
         assert "Gate failed" in response
         assert "nothing owed" not in response
-        assert _git("rev-parse", "main", cwd=remote) == before
+        assert _git("rev-parse", "main", cwd=harness.remote) == before
+
+
+def _reconcile(harness):
+    return harness.commands("git", "reconcile world", 1, 42, 7)
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy-world", "explicit-binding"])
+def test_git_reconcile_retries_the_operations_blocked_by_the_repository_lease(manual_reconcile, legacy):
+    with manual_reconcile(legacy=legacy) as harness:
+        before = _git("rev-parse", "main", cwd=harness.remote)
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+
+        with repository_lease(harness.state, "world"):
+            response = _reconcile(harness)
+            assert "conversation exchange" in response
+            assert ("task publication" in response) is (not legacy)
+            assert "repository lease is busy" in response
+            assert "Retry /git reconcile world." in response
+            assert _git("rev-parse", "main", cwd=harness.remote) == before
+
+        assert f"published {accepted}" in _reconcile(harness)
+        assert _git("rev-parse", "main", cwd=harness.remote) == accepted
+
+
+def _finish_manual_task(harness):
+    task = admit_task(harness.state, TaskSpec("world", "Add task result", "Write a result file."),
+                      provider="claude")
+    harness.tasks.prepare(task.task_id)
+    assert harness.state.tasks.get(task.task_id).publishable
+    return task.task_id
+
+
+def test_git_reconcile_retries_a_busy_world_lock_and_reports_the_landed_task(manual_reconcile):
+    with manual_reconcile() as harness:
+        task_id = _finish_manual_task(harness)
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+        lock = harness.commands.config.repositories["world"].lock_path("world", harness.state.path)
+
+        with Lease(lock.parent, lock_name=lock.name):
+            response = _reconcile(harness)
+            assert "conversation exchange is busy" in response
+            assert "Retry /git reconcile world." in response
+            task_commit = _git("rev-parse", "main", cwd=harness.remote)
+            assert harness.state.tasks.get(task_id).landed == task_commit
+            assert f"{task_id}: published {task_commit}" in response
+            assert _git("rev-parse", "HEAD", cwd=harness.checkout) == accepted
+
+        response = _reconcile(harness)
+        merged = _git("rev-parse", "main", cwd=harness.remote)
+        assert f"published {merged}" in response
+        assert set(_git("show", "-s", "--format=%P", merged, cwd=harness.remote).split()) == {
+            accepted, task_commit,
+        }
+        assert _reconcile(harness) == "world: nothing owed."
 
 
 def _published(config):
