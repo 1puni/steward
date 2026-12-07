@@ -872,6 +872,10 @@ def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):
     (world.root / "world.md").write_text("base\n")
     _commit_all(world.root, "base")
     checkpoint = _checkpoint(world, tmp_path)
+    other = WorldTurnCheckpoint(
+        world, Lease(tmp_path / "other-lock"), checkpoint.worktrees_root,
+        execution_broker=checkpoint.broker, state=StateDatabase(tmp_path / "other.db"),
+    )
     turn = checkpoint.checkout(workspace_id="owner")
     (turn.path / "world.md").write_text("candidate edit\n")
     (world.root / "world.md").write_text("concurrent edit\n")
@@ -879,7 +883,7 @@ def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):
     checked = []
 
     def resolve(resolution):
-        checkpoint.cleanup_integrations()
+        other.cleanup_integrations()
         assert resolution.worktree.is_dir()
         (resolution.worktree / "world.md").write_text("resolved edit\n")
         checked.append(resolution.worktree)
@@ -890,6 +894,22 @@ def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):
     path, = checked
     assert not path.exists()
     assert (world.root / "world.md").read_text() == "resolved edit\n"
+
+
+def test_cleanup_bounds_a_batch_and_reaches_scratch_after_persistent_refusals(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    for name in ("a", "b", "c", "d"):
+        path = checkpoint.worktrees_root / f"integration-{name}"
+        checkpoint._add_worktree(path, world.input_cursor())
+        if name != "d":
+            (path / ".steward-native-evidence-pending").touch()
+
+    checkpoint.cleanup_integrations()
+
+    assert path.exists()
+    checkpoint.cleanup_integrations()
+    assert not path.exists()
 
 
 def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):

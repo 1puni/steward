@@ -17,6 +17,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -633,7 +634,7 @@ def run_evidence(broker, operation, workspace, *, cwd=None, home=None, records=N
         [broker.python_executable, "-I", "-c", _SCRIPT], cwd=cwd or workspace, timeout=timeout,
         input_text=json.dumps([operation, str(home) if home else None, records or {},
                                str(workspace) if workspace else None,
-                               {"force": force, "inspection": inspection}]),
+                               {"force": force, "inspection": inspection, "budget": timeout - 2}]),
     )
     if result.returncode == 75 and operation == "check":
         raise NativeStorageDeferred(result.stderr.strip()[-500:])
@@ -645,16 +646,23 @@ def run_evidence(broker, operation, workspace, *, cwd=None, home=None, records=N
     return result.stdout.strip()
 
 
-def evidence_pending(broker, workspace: Path) -> bool:
-    verdict = run_evidence(broker, "pending", workspace)
+def evidence_pending(broker, workspace: Path, *, timeout=300) -> bool:
+    verdict = run_evidence(broker, "pending", workspace, timeout=timeout)
     if verdict not in {"clear", "pending"}:
         raise RuntimeError("native evidence custody check gave no verdict")
     return verdict == "pending"
 
 
+def _deadline(_signal, _frame):
+    raise TimeoutError("native evidence operation exceeded its deadline")
+
+
 def _main() -> None:
     operation, home, records, workspace, *options = json.load(sys.stdin)
     policy = options[0] if options else {}
+    if policy.get("budget", 0) > 0:
+        signal.signal(signal.SIGALRM, _deadline)
+        signal.setitimer(signal.ITIMER_REAL, policy["budget"])
     if operation == 'check':
         try:
             check_headroom([Path(home), *map(Path, records.values())])

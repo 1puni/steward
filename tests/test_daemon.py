@@ -1437,7 +1437,7 @@ def test_task_intake_that_cannot_proceed_is_held_and_one_nobody_answered_is_retr
     assert len(reports(state)) == 1 and state.attempts.held() == []
 
 
-def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: None):
+def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: None, *, worker=None):
     """The real pass, dispatch and ledger around recorded retention steps, on a clock the test turns."""
     import steward_harness.daemon as daemon_module
     config = _config(tmp_path)
@@ -1462,15 +1462,51 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
                 self.reap()
             return accepted
 
-    dispatch = Retaining(state.attempts)
+    dispatch = worker(state.attempts) if worker else Retaining(state.attempts)
     kernel = SimpleNamespace(dispatch=dispatch, owners=lambda: (), reconciler=SimpleNamespace(exchanges={}),
                              tasks=SimpleNamespace(flush_inputs=lambda: None, reconcile_worktrees=lambda: None))
     daemon._result_dispatch = _Inline(state.attempts)
+    if not worker:
+        daemon._storage_dispatch = dispatch
     state.tasks.sync = lambda: None
     service = object.__new__(ConversationService)
     service._state = state
     step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint)
-    return daemon, state, clock, ran, dispatch.ran, step
+    return daemon, state, clock, ran, getattr(dispatch, "ran", []), step
+
+
+def test_storage_reclaim_runs_while_the_only_retention_worker_is_in_scratch(tmp_path, monkeypatch):
+    import threading
+    import steward_harness.daemon as daemon_module
+
+    scratch_started = threading.Event()
+    release_scratch = threading.Event()
+    reclaimed = threading.Event()
+    workers = []
+
+    def scratch():
+        scratch_started.set()
+        assert release_scratch.wait(10)
+
+    def worker(attempts):
+        dispatch = Dispatch(1, attempts)
+        workers.append(dispatch)
+        return dispatch
+
+    daemon, _, _, ran, _, step = _retention_pass(tmp_path, monkeypatch, scratch, worker=worker)
+    try:
+        step()
+        assert scratch_started.wait(5)
+        assert ran == ["reclaim"]
+        monkeypatch.setattr(daemon_module, "prune_world_sessions", lambda *_: reclaimed.set())
+        daemon._storage_short.set()
+        step()
+        assert reclaimed.wait(5)
+    finally:
+        release_scratch.set()
+        workers[0].stop()
+        if daemon._storage_dispatch is not None:
+            daemon._storage_dispatch.stop()
 
 
 def test_a_world_lease_held_by_a_checkout_never_ends_the_controller_or_holds_retention(tmp_path, monkeypatch):

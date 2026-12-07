@@ -625,6 +625,7 @@ class StewardDaemon:
         self._inbox: InboxDrain | None = None
         self._telegram: TelegramService | None = None
         self._result_dispatch: Dispatch | None = None
+        self._storage_dispatch: Dispatch | None = None
         # What an owner with no input of its own is attempted on.
         self._boot = hashlib.sha256(
             (release_sha() + config.model_dump_json()).encode()).hexdigest()[:16]
@@ -993,6 +994,8 @@ class StewardDaemon:
         paused = state.paused
         if self._result_dispatch is None:
             self._result_dispatch = Dispatch(1, state.attempts, self._boot)
+        if self._storage_dispatch is None:
+            self._storage_dispatch = Dispatch(1, state.attempts, self._boot)
 
         def deliver_result(owner: ConversationId) -> None:
             """Report one finished task back to the transport that admitted it."""
@@ -1264,8 +1267,6 @@ class StewardDaemon:
                     try:
                         checkpoint.cleanup_integrations()
                     except Busy:
-                        # A turn materialising its checkout holds the world lease
-                        # for minutes. The next pass finds the scratch again.
                         continue
 
             steps = (
@@ -1315,10 +1316,12 @@ class StewardDaemon:
             if time.monotonic() >= next_retention and dispatch.submit(
                     Attempt("workspace-retention"), retain_workspaces):
                 next_retention = time.monotonic() + 3600
-            elif self._storage_short.is_set():
+            # Even a one-worker controller can reclaim while its retention
+            # worker is recovering scratch. Keep the request if busy.
+            self._storage_dispatch.reap()
+            if self._storage_short.is_set() and self._storage_dispatch.submit(
+                    Attempt("storage-reclaim", f"{time.time():.6f}"), reclaim_for_storage):
                 self._storage_short.clear()
-                # Its own owner, on an input never seen before: no hold applies.
-                dispatch.submit(Attempt("storage-reclaim", f"{time.time():.6f}"), reclaim_for_storage)
             # A branch the remote refuses is held by `sync` itself; what is
             # left to fail here is the store or its remote as a whole.
             dispatch.submit(Attempt("task-intake"), attempted(state.tasks.sync, (*OPERATIONAL, ValueError)))
@@ -1483,6 +1486,8 @@ class StewardDaemon:
             self._kernel.stop()
         if self._result_dispatch is not None:
             self._result_dispatch.stop()
+        if self._storage_dispatch is not None:
+            self._storage_dispatch.stop()
         # Inbound answers reply through Telegram, so they finish before it closes.
         if self._inbox is not None:
             self._inbox.stop()
