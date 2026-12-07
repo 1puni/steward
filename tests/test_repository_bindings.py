@@ -484,6 +484,18 @@ def test_git_reconcile_keeps_skipped_tasks_when_task_store_is_busy(manual_reconc
             assert _git("rev-parse", "main", cwd=harness.remote) == accepted
 
 
+def test_git_reconcile_operator_docs_describe_partial_publication():
+    root = Path(__file__).resolve().parents[1]
+    for path in ("README.md", "docs/ongoing-work.md"):
+        command = next(line for line in (root / path).read_text().splitlines()
+                       if line.startswith("| `/git reconcile <repo>` |"))
+        assert "at most one task" in command, path
+
+    guide = " ".join((root / "docs/ongoing-work.md").read_text().split())
+    assert "partial reply" in guide
+    assert "accepted conversation SHA stays in the merge's ancestry" in guide
+
+
 def _published(config):
     return _git("rev-parse", "main", cwd=Path(config.repositories["notes"].remote_url))
 
