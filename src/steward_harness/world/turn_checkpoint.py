@@ -23,6 +23,7 @@ from steward_harness.attempts import Attempt, Held
 from steward_harness.git import (
     git_operation_paths,
     ISOLATED_GIT_ENV,
+    redact_command_output,
     run_agent_git,
     steward_commit_argv,
 )
@@ -47,6 +48,7 @@ MATERIALIZE_SECONDS = 900
 STALE_INDEX_LOCK_MINUTES = 2 * MATERIALIZE_SECONDS // 60
 
 _INDEX_LOCK = Path(__file__).with_name("index_lock.py").read_text()
+_SCRATCH_FAILURES = (RuntimeError, OSError, subprocess.SubprocessError)
 
 
 class WorldUpdatePending(RuntimeError):
@@ -145,12 +147,24 @@ class WorldTurnCheckpoint:
                     continue
                 try:
                     self._remove_worktree(path, recover_pending=True)
-                except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-                    log.warning("integration scratch %s retained: %s", path, error)
+                except _SCRATCH_FAILURES as error:
+                    self._report_scratch_failure(path, error)
             # Removal falls back to deleting the checkout when Git cannot write
             # its administrative files on a full disk. Prune stale registrations
             # after space has been reclaimed.
             self._git(self.world.root, "worktree", "prune", check=False)
+
+    def _report_scratch_failure(self, path: Path, error: Exception) -> None:
+        detail = redact_command_output(str(getattr(error, "stderr", None) or error), tail=True)
+        cause = hashlib.sha256(f"{type(error).__name__}: {detail}".encode()).hexdigest()
+        try:
+            self.state.attempts.report(
+                f"{self.name}:integration-scratch:{path.name}",
+                f"⚠️ Integration cleanup in {self.name} retained {path.name}. {detail}",
+                cause,
+            )
+        except (OSError, ValueError):
+            log.exception("could not report retained integration scratch %s", path)
 
     def workspace(self, workspace_id: str) -> Path:
         """The owner's retained checkout, whether or not it exists yet."""

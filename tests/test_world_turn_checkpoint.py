@@ -802,6 +802,40 @@ def test_cleanup_finds_new_scratch_and_continues_past_a_refusal(tmp_path):
     assert not obsolete.exists()
 
 
+def test_cleanup_reports_each_path_and_cause_once_across_restart(tmp_path, monkeypatch):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    paths = [
+        checkpoint.worktrees_root / "integration-a",
+        checkpoint.worktrees_root / "integration-b",
+    ]
+    for path in paths:
+        checkpoint._add_worktree(path, world.input_cursor())
+        (path / ".steward-native-evidence-pending").touch()
+    checkpoint.cleanup_integrations()
+    original = checkpoint.state.pending_result_receipts()
+    assert len(original) == 2
+    assert all("no recorded source home" in item["reply"] for item in original)
+
+    restarted = _checkpoint(world, tmp_path)
+    restarted.cleanup_integrations()
+    assert restarted.state.pending_result_receipts() == original
+
+    remove = restarted._remove_worktree
+
+    def refuse_one(path, **kwargs):
+        if path == paths[0]:
+            raise OSError("worktree metadata inaccessible")
+        remove(path, **kwargs)
+
+    monkeypatch.setattr(restarted, "_remove_worktree", refuse_one)
+    restarted.cleanup_integrations()
+    restarted.cleanup_integrations()
+    receipts = restarted.state.pending_result_receipts()
+    assert len(receipts) == 3
+    assert sum("worktree metadata inaccessible" in receipt["reply"] for receipt in receipts) == 1
+
+
 def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):
     world = _git_world(tmp_path / "world")
     (world.root / "world.md").write_text("base\n")
