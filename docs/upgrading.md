@@ -147,7 +147,7 @@ inherited marker without changing its contents.
 | Untracked legacy file | First inspection creates an unknown-source metadata hold, keeps the compatibility file, and protects the registration. |
 | Legacy file on disk with a matching tracked blob | The same unknown-source hold applies until inspection accounts for the records. Identical bytes cannot establish whether the old writer ran. |
 | Metadata hold | The recorded sources remain held. Inspection restores a missing compatibility file. Recover known sources before a rollback rehearsal of any pre-release metadata-only checkout. |
-| Moved or missing checkout with a pending registration | Keep the registration, index and originals. Repair a raw move with `git worktree repair` before inspecting. Restore a missing checkout and inventory it from the recovery copy. |
+| Moved or missing checkout with a pending registration | Maintenance leaves the registration and its index available. Repair a raw move with `git worktree repair` before inspecting. Restore a missing checkout and inventory it from the recovery copy. |
 
 Run `steward native-custody inspect --config CONFIG --checkout CHECKOUT --writers-stopped`
 for each uncertain checkout. The inventory shows the checkout and registration,

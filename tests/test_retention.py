@@ -45,6 +45,32 @@ def test_retention_does_not_migrate_a_foreign_checkouts_marker(tmp_path):
     assert marker.is_file()
 
 
+def test_maintenance_keeps_a_moved_legacy_registration_before_first_inspection(tmp_path, monkeypatch):
+    import steward_harness.retention as retention
+    from test_world_turn_checkpoint import _git
+
+    world = _git_world(tmp_path / "world")
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig())
+    old = tmp_path / "old-checkout"
+    _git("worktree", "add", "--detach", str(old), cwd=world.root)
+    (old / ".steward-native-evidence-pending").touch()
+    record = "artefacts/codex/sessions/record.jsonl"
+    (old / record).parent.mkdir(parents=True)
+    (old / record).write_text("index-only legacy version")
+    _git("add", record, cwd=old)
+    (old / record).unlink()
+    moved = old.with_name("moved-checkout")
+    old.rename(moved)
+    _git("config", "gc.worktreePruneExpire", "now", cwd=world.root)
+    monkeypatch.setattr(retention, "_GC", tuple(option for option in retention._GC if option != "--auto")
+                        + ("--prune=now",))
+
+    retention.maintain_git(broker, [world.root], [])
+
+    _git("worktree", "repair", str(moved), cwd=world.root)
+    assert _git("show", f":{record}", cwd=moved) == "index-only legacy version"
+
+
 @pytest.mark.parametrize("boundary", [
     "published", "cancelled", "unpublished", "locked", "repository_busy",
     "dirty", "ignored", "unaccepted", "merge", "native_pending",

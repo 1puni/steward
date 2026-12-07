@@ -331,8 +331,6 @@ def test_task_runs_in_one_retained_worktree_and_lands_exact_tested_sha(
     assert task_status(runner, admitted.task_id) is TaskStatus.DONE
     retained = tmp_path / "worktrees" / str(admitted.task_id)
     assert (retained / "ignored-cache").read_text() == "survive accepted task"
-    runner.reconcile_worktrees()
-    assert (retained / "ignored-cache").read_text() == "survive accepted task"
     assert not _git("status", "--porcelain", cwd=retained)
     assert (
         _git(f"--git-dir={bare}", "show", "main:result.txt", cwd=tmp_path)
@@ -672,7 +670,6 @@ def test_queued_retained_worktree_is_checkpointed_before_claim(tmp_path: Path) -
         state.tasks.get(admitted.task_id), repository
     )
     (worktree / "retained.txt").write_text("canonical queued work\n")
-    runner.reconcile_worktrees()
     assert (worktree / "retained.txt").read_text() == "canonical queued work\n"
 
     assert run_task(runner) == admitted.task_id
@@ -682,7 +679,7 @@ def test_queued_retained_worktree_is_checkpointed_before_claim(tmp_path: Path) -
     )
 
 
-def test_task_worktree_reconciliation_retains_inactive_environment(
+def test_task_worktree_retention_preserves_an_unregistered_environment(
     tmp_path: Path,
 ) -> None:
     bare, clone = _repository(tmp_path)
@@ -710,7 +707,9 @@ def test_task_worktree_reconciliation_retains_inactive_environment(
         timeout_seconds=30,
     )
 
-    runner.reconcile_worktrees()
+    from steward_harness.retention import prune_tasks
+
+    prune_tasks(runner)
 
     assert (stale / "provider-cache").read_text() == "obsolete\n"
 

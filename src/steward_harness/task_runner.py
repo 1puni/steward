@@ -263,14 +263,6 @@ class TaskRunner:
         finally:
             lock.release()
 
-    def reconcile_worktrees(self) -> None:
-        """Retain task environments; prune only missing Git registrations."""
-        for repository in self.repositories.values():
-            try:
-                run_agent_git(self.broker, "worktree", "prune", cwd=repository.path, timeout=60)
-            except OSError as error:
-                log.warning("repository workspace unavailable: %s", error)
-
     def _run_owned(self, task_id: TaskId, opened_at: str) -> TaskId:
         """Keep containment failure handling outside ordinary error recovery."""
         try:

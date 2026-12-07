@@ -66,7 +66,6 @@ def _remove(broker, repository: Path, path: Path) -> None:
     # No force and no filesystem fallback: Git gets the final refusal. It
     # deletes ignored files and refuses modified or untracked ones.
     agent_git(broker, "worktree", "remove", str(path), cwd=repository, timeout=60)
-    agent_git(broker, "worktree", "prune", cwd=repository, timeout=60)
     log.info("pruned accepted workspace %s", path)
 
 
@@ -323,7 +322,10 @@ def _retire(broker, family, home: Path, target, quiet_seconds: int) -> None:
 # Here it runs in the foreground with its own deadline. Git's thresholds are
 # restored explicitly, since `-c` overrides the environment that turned them off.
 GIT_MAINTENANCE_SECONDS = 1800
+# Before Stage A inspects a moved legacy checkout, its registration can be
+# the only root holding index records. Maintenance must leave it available.
 _GC = ("-c", "gc.auto=6700", "-c", "gc.autoPackLimit=50", "-c", "gc.autoDetach=false",
+       "-c", "gc.worktreePruneExpire=never",
        "gc", "--auto", "--quiet")
 # A world's objects are per-turn session records and media of hundreds of
 # kilobytes each, and every checkpoint of an append-only record stores a whole

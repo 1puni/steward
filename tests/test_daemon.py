@@ -1464,7 +1464,7 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
 
     dispatch = worker(state.attempts) if worker else Retaining(state.attempts)
     kernel = SimpleNamespace(dispatch=dispatch, owners=lambda: (), reconciler=SimpleNamespace(exchanges={}),
-                             tasks=SimpleNamespace(flush_inputs=lambda: None, reconcile_worktrees=lambda: None))
+                             tasks=SimpleNamespace(flush_inputs=lambda: None))
     daemon._result_dispatch = _Inline(state.attempts)
     if not worker:
         daemon._storage_dispatch = dispatch

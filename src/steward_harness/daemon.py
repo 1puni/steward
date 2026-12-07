@@ -1272,7 +1272,6 @@ class StewardDaemon:
             steps = (
                 ("reclaim checkouts", reclaim_sessions),
                 ("integration scratch", scratch),
-                ("task worktrees", kernel.tasks.reconcile_worktrees),
                 ("finished tasks", lambda: prune_tasks(kernel.tasks)),
                 ("native homes", lambda: retire_native_homes(
                     state, self.broker, self.config.provider.native_homes,
