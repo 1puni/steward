@@ -14,10 +14,10 @@ from task_tool_fixtures import TaskCognition as Cognition
 from steward_harness.config.schema import RepositoryConfig, UntrustedExecutionConfig
 from steward_harness.git_transport import ControllerGitTransport
 from steward_harness.kernel import repository_lease
-from steward_harness.retention import prune_tasks, prune_world_sessions
+from steward_harness.retention import _head_if_clean, prune_tasks, prune_world_sessions
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.native_workspace import _owner_prefix
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+from steward_harness.runtime.native_evidence import run_evidence
 from steward_harness.state import ConversationId, StateDatabase, TaskSpec
 from steward_harness.task_runner import TaskRunner
 from steward_harness.task_lock import task_lock
@@ -30,6 +30,45 @@ def _owner_homes(tmp_path, owner):
     for path in (ours, other):
         (path / "cache").mkdir(parents=True)
     return home, ours, other
+
+
+def test_retention_does_not_migrate_a_foreign_checkouts_marker(tmp_path):
+    managed = _git_world(tmp_path / "managed")
+    foreign = _git_world(tmp_path / "foreign")
+    marker = foreign.root / ".steward-native-evidence-pending"
+    marker.touch()
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig())
+
+    with pytest.raises(ValueError, match="checkout belongs to another repository"):
+        _head_if_clean(broker, managed.root, foreign.root)
+
+    assert marker.is_file()
+
+
+def test_maintenance_keeps_a_moved_legacy_registration_before_first_inspection(tmp_path, monkeypatch):
+    import steward_harness.retention as retention
+    from test_world_turn_checkpoint import _git
+
+    world = _git_world(tmp_path / "world")
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig())
+    old = tmp_path / "old-checkout"
+    _git("worktree", "add", "--detach", str(old), cwd=world.root)
+    (old / ".steward-native-evidence-pending").touch()
+    record = "artefacts/codex/sessions/record.jsonl"
+    (old / record).parent.mkdir(parents=True)
+    (old / record).write_text("index-only legacy version")
+    _git("add", record, cwd=old)
+    (old / record).unlink()
+    moved = old.with_name("moved-checkout")
+    old.rename(moved)
+    _git("config", "gc.worktreePruneExpire", "now", cwd=world.root)
+    monkeypatch.setattr(retention, "_GC", tuple(option for option in retention._GC if option != "--auto")
+                        + ("--prune=now",))
+
+    retention.maintain_git(broker, [world.root], [])
+
+    _git("worktree", "repair", str(moved), cwd=world.root)
+    assert _git("show", f":{record}", cwd=moved) == "index-only legacy version"
 
 
 @pytest.mark.parametrize("boundary", [
@@ -63,8 +102,7 @@ def test_task_retention(tmp_path, boundary, caplog):
         lock = repository_lease(state, "app")
         lock.acquire()
     elif boundary == "native_pending":
-        _git_path(path, "info/exclude").write_text(EVIDENCE_PENDING + "\n")
-        (path / EVIDENCE_PENDING).touch()
+        run_evidence(broker, "begin", path, home=tmp_path)
     elif boundary == "dirty":
         (path / "result.txt").write_text("unfinished")
     elif boundary == "ignored":
@@ -202,8 +240,7 @@ def test_world_retention(tmp_path, boundary, caplog):
         receipt.parent.mkdir()
         receipt.write_text("{}")
     elif boundary == "native_pending":
-        _git_path(turn.path, "info/exclude").write_text(EVIDENCE_PENDING + "\n")
-        (turn.path / EVIDENCE_PENDING).touch()
+        run_evidence(checkpoint.broker, "begin", turn.path, home=tmp_path)
     elif boundary == "dirty":
         (turn.path / "unfinished").write_text("local")
     elif boundary == "ignored":

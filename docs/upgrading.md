@@ -125,6 +125,49 @@ Keep the recovery copy until all of that holds. Rollback restores compatible cod
 **and state**, not just an older binary. An old binary that refuses an unfamiliar
 schema is not a rollback target.
 
+## Native evidence custody
+
+Stage A keeps each pending capture in the checkout's Git directory and in
+the legacy working-tree file. The earlier release sees that file during
+automatic rollback. The file is read-only so a rolled-back provider cannot
+open an outstanding hold for writing and then clear it after a throttled
+capture. Keep the native homes, per-worktree Git directories and
+`refs/steward/native-evidence/*` in the rollback snapshot.
+Coordinate upgrade and rollback for controllers sharing a worktree root.
+The earlier release cannot acquire Stage A's scratch locks.
+
+Inventory existing checkouts at the quiescent boundary, including
+integration scratch, retained owner and task checkouts, and registrations
+whose checkout has moved or is missing. Stop every controller and native
+writer that shares those paths or homes. An old writer could open an
+inherited marker without changing its contents.
+
+| Starting state | Stage A behaviour |
+| --- | --- |
+| No file and no metadata hold | The checkout has no recorded custody. Scratch still inventories checkout and index records before removal. |
+| Marker tracked in Git and absent from disk | The tracked blob stays in the tree. Stage A leaves it there when building a worktree. |
+| Untracked legacy file | First inspection creates an unknown-source metadata hold, keeps the compatibility file, and protects the registration. |
+| Legacy file on disk with a matching tracked blob | The same unknown-source hold applies until inspection accounts for the records. Identical bytes cannot establish whether the old writer ran. |
+| Metadata hold | The recorded sources remain held. Inspection restores a missing compatibility file. Recover known sources before a rollback rehearsal of any pre-release metadata-only checkout. |
+| Moved or missing checkout with a pending registration | Maintenance leaves the registration and its index available. Repair a raw move with `git worktree repair` before inspecting. Restore a missing checkout and inventory it from the recovery copy. |
+
+Run `steward native-custody inspect --config CONFIG --checkout CHECKOUT --writers-stopped`
+for each uncertain checkout. The inventory shows the checkout and registration,
+legacy marker, recorded homes, Git status, and records that differ from HEAD
+in the index, conflict stages or working tree. Compare it against the native
+homes and recover the originals before releasing the hold. For a hold with
+no recorded home, use `steward native-custody resolve --config CONFIG --checkout CHECKOUT --writers-stopped --inspection ID`
+only after accounting for those sources. The operation checks the inventory
+ID again and pins checkout and index records before removing the unknown
+hold. Use `native-custody recover` with the same config, checkout and stopped
+writer options for recorded sources. A failed or incomplete recovery keeps
+custody. Both commands use the configured execution identity.
+
+Stage B may remove the legacy reader and writer only after every follower
+runs Stage A and the deploy engine enforces a rollback floor of Stage A or
+later. The floor must cover every automatic predecessor and previously
+retained release eligible for rollback.
+
 ## The epoch-50 converter
 
 One schema change folded world acceptance into the per-turn rows. Its converter

@@ -247,9 +247,9 @@ def _git(cwd, *args):
 
 
 def test_owner_records_reach_the_index_not_the_checkout(setup):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+    from steward_harness.runtime.native_evidence import evidence_pending
 
-    _, request, _ = setup
+    broker, request, _ = setup
     record = f'sessions/2026/10/04/rollout-{SESSION}.jsonl'
     with mapped(setup, native_owner='one') as native:
         assert not (native.home / 'sessions').is_symlink()
@@ -258,7 +258,7 @@ def test_owner_records_reach_the_index_not_the_checkout(setup):
         (native.home / 'memories/MEMORY.md').write_text('native interpretation')
     world_path = 'artefacts/codex/' + record
     assert not (request.cwd / 'artefacts').exists()
-    assert not (request.cwd / EVIDENCE_PENDING).exists()
+    assert not evidence_pending(broker, request.cwd)
     # Skip-worktree: the checkout's lack of the file is not a deletion.
     assert _git(request.cwd, 'ls-files', '-v', world_path) == f'S {world_path}\n'
     assert _git(request.cwd, 'show', ':' + world_path) == 'original\n'
@@ -271,34 +271,42 @@ def test_owner_records_reach_the_index_not_the_checkout(setup):
         assert resumed.home == native.home
         assert resumed.resume == str(native.home / record)
         (native.home / record).write_text('original\nresumed\n')
-    # A running session's records are not re-captured after every invocation:
-    # the first reached Git, the next waits for the daily interval or the end.
-    assert _git(request.cwd, 'diff', '--cached', '--name-only') == ''
-    assert capture_records(request.execution_id)
-    assert _git(request.cwd, 'diff', '--cached', '--name-only') == world_path + '\n'
+        companion = resumed.home / Path(record).with_suffix('') / 'child.jsonl'
+        companion.parent.mkdir()
+        companion.write_text('companion from the resumed turn')
     assert _git(request.cwd, 'show', ':' + world_path) == 'original\nresumed\n'
+    child_path = 'artefacts/codex/' + companion.relative_to(resumed.home).as_posix()
+    assert _git(request.cwd, 'show', ':' + child_path) == 'companion from the resumed turn'
+    assert not evidence_pending(broker, request.cwd)
+
+    # A later companion can be picked up from the stopped home before closure.
+    late = companion.with_name('late.jsonl')
+    late.write_text('late companion')
+    assert capture_records(request.execution_id)
+    assert _git(request.cwd, 'show', ':artefacts/codex/' + late.relative_to(resumed.home).as_posix()) == 'late companion'
     assert not capture_records(request.execution_id)  # consumed
 
 
 def test_a_superseded_home_is_captured_when_its_successor_starts(setup):
-    _, request, _ = setup
+    broker, request, _ = setup
     record = f'sessions/rollout-{SESSION}.jsonl'
     world_path = 'artefacts/codex/' + record
     with mapped(setup, native_owner='one') as first:
         (first.home / record).write_text('first\n')
     with mapped(setup, native_owner='one', provider_session_id=SESSION) as resumed:
         (resumed.home / record).write_text('first\nsecond\n')
-    # Inside the interval a running session's growth waits.
-    assert _git(request.cwd, 'show', ':' + world_path) == 'first\n'
+    # A companion that arrived after final capture must survive supersession.
+    assert _git(request.cwd, 'show', ':' + world_path) == 'first\nsecond\n'
+    (resumed.home / record).write_text('first\nsecond\nlate\n')
     with mapped(setup, native_owner='one', native_generation=2) as successor:
         assert successor.home != first.home
         # Its successor's start ends the first home: the records are in the index.
-        assert _git(request.cwd, 'show', ':' + world_path) == 'first\nsecond\n'
+    assert _git(request.cwd, 'show', ':' + world_path) == 'first\nsecond\nlate\n'
 
 
 @pytest.mark.parametrize('checkout', ['released', 'uncaptured'])
 def test_home_that_wrote_into_a_checkout_resumes_from_the_world(setup, checkout):
-    _, request, _ = setup
+    broker, request, _ = setup
     record = f'artefacts/codex/sessions/2026/rollout-{SESSION}.jsonl'
     other = 'artefacts/codex/sessions/2026/rollout-22222222-2222-4222-8222-222222222222.jsonl'
     for path, text in [(record, 'committed\n'), (other, 'another owner\n')]:
@@ -799,7 +807,7 @@ def test_complete_owner_evidence_survives_failed_git_capture_and_generation_chan
 def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     import json
     import subprocess
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+    from steward_harness.runtime.native_evidence import evidence_pending
 
     broker, request, _ = setup
     original = broker.run
@@ -813,11 +821,24 @@ def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     monkeypatch.setattr(broker, 'run', fail_final)
     with pytest.raises(RuntimeExecutionError, match='originals retained'):
         with mapped(setup) as native:
+            assert evidence_pending(broker, request.cwd)
+            legacy_marker = request.cwd / '.steward-native-evidence-pending'
+            assert legacy_marker.is_file()
+            assert legacy_marker.stat().st_mode & 0o222 == 0
+            legacy_marker.unlink()
+            assert evidence_pending(broker, request.cwd)
+            assert legacy_marker.is_file()
             (native.home / 'unique.sqlite').write_bytes(b'uncaptured native queue')
             (native.home / 'sessions/latest.jsonl').write_text('last tool result')
     assert (native.home / 'unique.sqlite').read_bytes() == b'uncaptured native queue'
     assert (native.home / 'sessions/latest.jsonl').read_text() == 'last tool result'
-    assert (request.cwd / EVIDENCE_PENDING).exists()
+    assert evidence_pending(broker, request.cwd)
+    with pytest.raises(RuntimeExecutionError):
+        capture_records(request.execution_id)
+    monkeypatch.setattr(broker, 'run', original)
+    assert capture_records(request.execution_id)
+    assert _git(request.cwd, 'show', ':artefacts/codex/sessions/latest.jsonl') == 'last tool result'
+    assert not evidence_pending(broker, request.cwd)
 
 
 @pytest.mark.parametrize('provider', ['claude', 'glm'])

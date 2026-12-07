@@ -18,7 +18,7 @@ from steward_harness.kernel import repository_lease
 from steward_harness.state import ConversationId, TaskId
 from steward_harness.task_lock import task_lock
 from steward_harness.lease import Busy
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING, storage_reserve
+from steward_harness.runtime.native_evidence import evidence_pending, storage_reserve
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +32,6 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     def git(*args, cwd=path):
         return agent_git(broker, *args, cwd=cwd, timeout=60)
 
-    if broker.path_exists(path / EVIDENCE_PENDING):
-        raise ValueError("native evidence preservation is pending")
     if broker.is_symlink(path):
         raise ValueError("symlink checkout")
     if Path(git("rev-parse", "--show-toplevel")) != path:
@@ -41,6 +39,8 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     common_args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
     if git(*common_args) != git(*common_args, cwd=repository):
         raise ValueError("checkout belongs to another repository")
+    if evidence_pending(broker, path):
+        raise ValueError("native evidence preservation is pending")
     # Status and worktree remove both trust these index flags. Native records
     # deliberately absent from disk are safe. A provider can have written back
     # a skipped path during an interrupted turn, including a dangling symlink.
@@ -66,7 +66,6 @@ def _remove(broker, repository: Path, path: Path) -> None:
     # No force and no filesystem fallback: Git gets the final refusal. It
     # deletes ignored files and refuses modified or untracked ones.
     agent_git(broker, "worktree", "remove", str(path), cwd=repository, timeout=60)
-    agent_git(broker, "worktree", "prune", cwd=repository, timeout=60)
     log.info("pruned accepted workspace %s", path)
 
 
@@ -323,7 +322,10 @@ def _retire(broker, family, home: Path, target, quiet_seconds: int) -> None:
 # Here it runs in the foreground with its own deadline. Git's thresholds are
 # restored explicitly, since `-c` overrides the environment that turned them off.
 GIT_MAINTENANCE_SECONDS = 1800
+# Before Stage A inspects a moved legacy checkout, its registration can be
+# the only root holding index records. Maintenance must leave it available.
 _GC = ("-c", "gc.auto=6700", "-c", "gc.autoPackLimit=50", "-c", "gc.autoDetach=false",
+       "-c", "gc.worktreePruneExpire=never",
        "gc", "--auto", "--quiet")
 # A world's objects are per-turn session records and media of hundreds of
 # kilobytes each, and every checkpoint of an append-only record stores a whole

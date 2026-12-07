@@ -147,7 +147,33 @@ afresh from the same source.
 
 Owner checkouts are retained between turns, including ignored files such as an
 installed environment, until [idle retention](#idle-session-retention) retires a
-clean one. Integration checkouts are always disposable.
+clean one. Integration checkouts can be retired once native records are safe.
+
+The execution broker records the source home and record paths in the
+checkout's own Git directory before starting the provider. During Stage A it
+also keeps a read-only `.steward-native-evidence-pending` file in the checkout
+for rollback, and keeps the linked worktree registration locked while custody
+is pending. After the provider and descendants stop, final capture bypasses
+the daily throttle, hashes the record files, checks that the inventory stayed
+stable, and verifies the resulting index before clearing that source. Closure
+can retry after a failed capture or pick up a late companion. The last source
+clears both forms. Fresh worktrees leave a committed marker in Git. An existing
+marker on disk with no metadata hold, including one identical to HEAD, needs
+[quiescent inspection](upgrading.md#native-evidence-custody).
+
+Each retention pass discovers scratch and attempts at most three paths per
+checkpoint, rotating past refusals. A lock on each scratch directory
+coordinates active integrations and cleanup across controllers. Verification,
+recovery and deletion leave the world lease available. Recovery has a
+45-second broker deadline per path, independent of the storage-short worker.
+File removal has a 30-second deadline and keeps the gitfile for retry until
+the files have been reclaimed.
+It captures known homes through temporary indexes and pins checkout and index
+versions, including conflict stages, under local
+`refs/steward/native-evidence/*`. Each update compares against the previous
+tip and keeps it reachable. Missing, empty or incomplete recovery sources
+retain the hold. Include these refs in backups. Failed cleanup reports once
+per path, operation and error code, independently of the apply's outcome.
 
 Cancellation cannot erase applied world edits. It does not withdraw an independently admitted task. Clearing a session must not orphan its prepared update. Dirty or
 unrelated operator work is not permission to reset the world.
@@ -207,9 +233,9 @@ provider receives the source. The turn records that specific interruption and
 replay reclaims the same turn identity, including after restart. Other interrupted
 executions remain non-replayable without inspecting their retained work. Accepted
 turns do not reacquire the world lease for workspace sweeping: owner workspaces
-persist until eligible for background retention, application owns its integration
-cleanup, and the first maintenance pass removes the orphan scratch seen at startup. Unrelated cleanup contention
-therefore cannot replace a valid reply.
+persist until eligible for background retention, and application releases
+its scratch lock after cleanup. The first post-health maintenance pass starts
+discovering abandoned scratch. Cleanup contention cannot replace a valid reply.
 
 [World checkpoint tests](../tests/test_world_turn_checkpoint.py) and
 [world durability tests](../tests/test_world_durability.py) exercise real Git

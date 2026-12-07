@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from state_fixtures import prepare_turn
 
+import hashlib
+import errno
 import json
 import os
 import sys
@@ -23,7 +25,7 @@ from steward_harness.state import StateDatabase
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Lease
 from steward_harness.world.turn_checkpoint import (
-    STALE_INDEX_LOCK_MINUTES, WorldTurnCheckpoint, WorldUpdatePending,
+    STALE_INDEX_LOCK_MINUTES, WorldContentConflict, WorldTurnCheckpoint, WorldUpdatePending,
 )
 
 
@@ -148,7 +150,7 @@ def _finish(checkpoint, turn, event, user, reply):
         provider_session_id=None,
         profile="balanced",
     )
-    checkpoint.apply(
+    return checkpoint.apply(
         event_id,
         lambda: state.accept_turn(event_id),
     )
@@ -292,6 +294,39 @@ def test_finish_rebases_past_a_concurrent_non_conflicting_commit(
     assert episodes[0]["user"] == "hi"
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_apply_preserves_its_outcome_when_scratch_cleanup_fails(tmp_path, monkeypatch, conflict):
+    world = _git_world(tmp_path / "world")
+    (world.root / "note.md").write_text("base\n")
+    _commit_all(world.root, "base")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="owner")
+    (turn.path / "note.md").write_text("candidate\n")
+    concurrent_path = "note.md" if conflict else "other.md"
+    (world.root / concurrent_path).write_text("concurrent\n")
+    _commit_all(world.root, "concurrent")
+
+    remove = checkpoint._remove_worktree
+
+    def refuse_removal(path):
+        (path / ".git").write_bytes(b"gitdir: missing-\xff\n")
+        remove(path)
+
+    monkeypatch.setattr(checkpoint, "_remove_worktree", refuse_removal)
+    if conflict:
+        with pytest.raises(WorldContentConflict, match="world content conflict"):
+            _finish(checkpoint, turn, "apply", "hi", "hello")
+        assert (world.root / "note.md").read_text() == "concurrent\n"
+    else:
+        receipt = _finish(checkpoint, turn, "apply", "hi", "hello")
+        assert receipt["state"] == "completed"
+        assert (world.root / "note.md").read_text() == "candidate\n"
+    path, = checkpoint.worktrees_root.glob("integration-*")
+    notice, = [receipt for receipt in checkpoint.state.pending_result_receipts()
+               if ":integration-scratch:" in receipt["source_key"]]
+    assert path.name in notice["reply"]
+
+
 @pytest.mark.parametrize("filename", ["shared.md", "memories/glm/MEMORY.md"])
 def test_conflict_retains_the_candidate_without_changing_the_world(
     tmp_path: Path, filename: str,
@@ -372,7 +407,7 @@ def test_restart_retains_only_durably_unprepared_owner_work(tmp_path: Path) -> N
     original_head = _head(world.root)
 
     restarted = _checkpoint(world, tmp_path)
-    restarted.cleanup_integrations(restarted.integration_scratch())
+    restarted.cleanup_integrations()
     resumed = restarted.checkout(workspace_id=workspace_id)
 
     assert resumed.path == turn.path
@@ -399,7 +434,7 @@ def test_startup_cleanup_removes_integration_worktree_left_after_acceptance(
     assert integration.is_dir()
 
     restarted = _checkpoint(world, tmp_path)
-    restarted.cleanup_integrations(restarted.integration_scratch())
+    restarted.cleanup_integrations()
 
     assert not integration.exists()
     assert turn.path.exists()
@@ -427,13 +462,13 @@ def test_workspace_reconciliation_reclaims_space_when_git_cleanup_cannot_write(
     (obsolete / "large-provider-record").write_text("reclaim me\n")
     git = checkpoint._git
 
-    def full_disk(cwd, *args, check=True):
-        if args[:2] == ("worktree", "remove"):
+    def full_disk(cwd, *args, **kwargs):
+        if args[:2] == ("worktree", "remove") and obsolete.exists():
             return subprocess.CompletedProcess(args, 1, "", "out of diskspace")
-        return git(cwd, *args, check=check)
+        return git(cwd, *args, **kwargs)
 
     monkeypatch.setattr(checkpoint, "_git", full_disk)
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
 
     assert not obsolete.exists()
 
@@ -498,7 +533,7 @@ def test_completed_sessions_retain_environment_and_refresh_accepted_world(tmp_pa
     (second.path / "second.svg").write_text("second")
     _finish(checkpoint, first, "first", "create first", "done")
     _finish(checkpoint, second, "second", "create second", "done")
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert first.path.exists() and second.path.exists()
     assert artifact.stat().st_ino == inode
     resumed = checkpoint.checkout(workspace_id="conversation-second")
@@ -508,7 +543,7 @@ def test_completed_sessions_retain_environment_and_refresh_accepted_world(tmp_pa
     assert (world.root / "first.svg").read_text() == "first"
     assert (world.root / "second.svg").read_text() == "revised"
     assert len(_episodes(world.root)) == 3
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert first.path.exists() and second.path.exists()
     assert artifact.read_text() == "keep this environment"
     assert artifact.stat().st_ino == inode
@@ -769,18 +804,333 @@ def test_a_rebase_rewrites_only_the_trailer_base_not_the_exchange(tmp_path: Path
 
 
 def test_startup_cleanup_preserves_interrupted_native_evidence(tmp_path):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
-
     world = _git_world(tmp_path / 'world')
     checkpoint = _checkpoint(world, tmp_path)
     integration = checkpoint.worktrees_root / 'integration-interrupted-native'
     subprocess.run(['git', 'worktree', 'add', '--detach', str(integration), 'HEAD'],
                    cwd=world.root, check=True, capture_output=True)
-    (integration / EVIDENCE_PENDING).touch()
+    (integration / ".steward-native-evidence-pending").touch()
     (integration / 'native-result').write_text('not yet archived')
-    with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
-        checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert (integration / 'native-result').read_text() == 'not yet archived'
+    assert (integration / ".steward-native-evidence-pending").is_file()
+    # Later reads see the migrated hold even after the compatibility file is lost.
+    (integration / ".steward-native-evidence-pending").unlink()
+    restarted = _checkpoint(world, tmp_path)
+    with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
+        restarted._remove_worktree(integration)
+
+
+def test_cleanup_finds_new_scratch_and_continues_past_a_refusal(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    checkpoint.cleanup_integrations()
+    refused = checkpoint.worktrees_root / "integration-a"
+    obsolete = checkpoint.worktrees_root / "integration-b"
+    for path in (refused, obsolete):
+        checkpoint._add_worktree(path, world.input_cursor())
+    (refused / ".steward-native-evidence-pending").touch()
+
+    checkpoint.cleanup_integrations()
+
+    assert refused.is_dir()
+    assert not obsolete.exists()
+
+
+def test_cleanup_reports_each_path_and_cause_once_across_restart(tmp_path, monkeypatch):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    paths = [
+        checkpoint.worktrees_root / "integration-a",
+        checkpoint.worktrees_root / "integration-b",
+    ]
+    for path in paths:
+        checkpoint._add_worktree(path, world.input_cursor())
+        (path / ".steward-native-evidence-pending").touch()
+    checkpoint.cleanup_integrations()
+    original = checkpoint.state.pending_result_receipts()
+    assert len(original) == 2
+
+    restarted = _checkpoint(world, tmp_path)
+    restarted.cleanup_integrations()
+    assert restarted.state.pending_result_receipts() == original
+
+    remove = restarted._remove_worktree
+    failures = iter([
+        OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "first-temporary-file"),
+        OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "second-temporary-file"),
+        OSError(errno.EACCES, os.strerror(errno.EACCES), "second-temporary-file"),
+    ])
+
+    def refuse_one(path, **kwargs):
+        if path == paths[0]:
+            raise next(failures)
+        remove(path, **kwargs)
+
+    monkeypatch.setattr(restarted, "_remove_worktree", refuse_one)
+    restarted.cleanup_integrations()
+    after_first_error = restarted.state.pending_result_receipts()
+    assert len(after_first_error) == 3
+    restarted.cleanup_integrations()
+    assert restarted.state.pending_result_receipts() == after_first_error
+    restarted.cleanup_integrations()
+    assert len(restarted.state.pending_result_receipts()) == 4
+
+
+def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):
+    world = _git_world(tmp_path / "world")
+    (world.root / "world.md").write_text("base\n")
+    _commit_all(world.root, "base")
+    checkpoint = _checkpoint(world, tmp_path)
+    other = WorldTurnCheckpoint(
+        world, Lease(tmp_path / "other-lock"), checkpoint.worktrees_root,
+        execution_broker=checkpoint.broker, state=StateDatabase(tmp_path / "other.db"),
+    )
+    turn = checkpoint.checkout(workspace_id="owner")
+    (turn.path / "world.md").write_text("candidate edit\n")
+    (world.root / "world.md").write_text("concurrent edit\n")
+    _commit_all(world.root, "concurrent")
+    checked = []
+
+    def resolve(resolution):
+        other.cleanup_integrations()
+        assert resolution.worktree.is_dir()
+        (resolution.worktree / "world.md").write_text("resolved edit\n")
+        checked.append(resolution.worktree)
+
+    checkpoint.resolve_turn = resolve
+    _finish(checkpoint, turn, "active-scratch", "save", "saved")
+
+    path, = checked
+    assert not path.exists()
+    assert (world.root / "world.md").read_text() == "resolved edit\n"
+
+
+def test_cleanup_bounds_a_batch_and_reaches_scratch_after_persistent_refusals(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    for name in ("a", "b", "c", "d"):
+        path = checkpoint.worktrees_root / f"integration-{name}"
+        checkpoint._add_worktree(path, world.input_cursor())
+        if name != "d":
+            (path / ".steward-native-evidence-pending").touch()
+
+    checkpoint.cleanup_integrations()
+
+    assert path.exists()
+    checkpoint.cleanup_integrations()
+    assert not path.exists()
+
+
+def test_cleanup_respects_an_operator_worktree_lock(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-operator-locked"
+    checkpoint._add_worktree(path, world.input_cursor())
+    (path / "scratch").write_text("held by the operator")
+    _git("worktree", "lock", str(path), cwd=world.root)
+
+    checkpoint.cleanup_integrations()
+
+    assert (path / "scratch").read_text() == "held by the operator"
+    _git("worktree", "unlock", str(path), cwd=world.root)
+    checkpoint.cleanup_integrations()
+    assert not path.exists()
+
+
+def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
+    world = _git_world(tmp_path / "world")
+    marker = ".steward-native-evidence-pending"
+    (world.root / marker).touch()
+    _commit_all(world.root, "historical marker")
+    checkpoint = _checkpoint(world, tmp_path)
+    integration = checkpoint.worktrees_root / "integration-committed-marker"
+    checkpoint._add_worktree(integration, world.input_cursor())
+    assert not (integration / marker).exists()
+    assert _git("ls-files", "--", marker, cwd=integration) == marker
+
+    checkpoint.cleanup_integrations()
+
+    assert not integration.exists()
+    assert (world.root / marker).is_file()
+
+
+def test_upgrade_retains_a_capture_hidden_by_committed_marker(tmp_path):
+    world = _git_world(tmp_path / "world")
+    marker = ".steward-native-evidence-pending"
+    (world.root / marker).touch()
+    _commit_all(world.root, "historical marker")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-before-upgrade"
+    _git("worktree", "add", "--detach", str(path), "HEAD", cwd=world.root)
+    with (path / marker).open("ab"):
+        pass  # The previous writer opened the inherited file without truncating it.
+    native = path / "artefacts/codex/sessions/only-copy.jsonl"
+    native.parent.mkdir(parents=True)
+    native.write_text("unfinished record")
+
+    checkpoint.cleanup_integrations()
+
+    assert native.read_text() == "unfinished record"
+    assert (path / marker).exists()
+
+
+def test_pending_registration_survives_a_raw_move_and_git_prune(tmp_path):
+    from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-interrupted"
+    checkpoint._add_worktree(path, world.input_cursor())
+    home = tmp_path / "native"
+    run_evidence(checkpoint.broker, "begin", path, home=home, records={"sessions": "artefacts/sessions"})
+    moved = path.with_name("operator-moved")
+    path.rename(moved)
+
+    _git("worktree", "prune", "--expire=now", cwd=world.root)
+    _git("worktree", "repair", str(moved), cwd=world.root)
+
+    assert evidence_pending(checkpoint.broker, moved)
+    assert (moved / ".steward-native-evidence-pending").is_file()
+
+
+def test_cleanup_recovers_native_records_before_retiring_scratch(tmp_path):
+    from steward_harness.runtime.native_evidence import run_evidence
+
+    world = _git_world(tmp_path / "world")
+    (world.root / "note").write_text("base\n")
+    _commit_all(world.root, "base")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-recovery"
+    checkpoint._add_worktree(path, world.input_cursor())
+    (path / "note").write_text("candidate\n")
+    _commit_all(path, "candidate")
+    (world.root / "note").write_text("concurrent\n")
+    other = _commit_all(world.root, "concurrent")
+    assert checkpoint._git(path, "-c", "user.name=T", "-c", "user.email=t@x",
+                           "merge", other, check=False).returncode == 1
+    conflicted = _git("ls-files", "--unmerged", cwd=path)
+    assert conflicted
+    home = tmp_path / "native-home"
+    (home / "sessions").mkdir(parents=True)
+    (home / "sessions/record.jsonl").write_text("original native record\n")
+    run_evidence(checkpoint.broker, "begin", path, home=home,
+                 records={"sessions": "artefacts/codex/sessions"})
+    with pytest.raises(WorldUpdatePending, match="native evidence preservation is pending"):
+        checkpoint._remove_worktree(path)
+
+    restarted = _checkpoint(world, tmp_path)
+    ref = "refs/steward/native-evidence/" + hashlib.sha256(path.name.encode()).hexdigest()
+    lock = _git_path(world.root, ref + ".lock")
+    lock.parent.mkdir(parents=True)
+    lock.touch()
+    restarted.cleanup_integrations()
+    assert _git("ls-files", "--unmerged", cwd=path) == conflicted
+    assert (home / "sessions/record.jsonl").is_file()
+
+    lock.unlink()
+    restarted.cleanup_integrations()
+    assert not path.exists()
+    _git("gc", "--prune=now", cwd=world.root)
+    assert _git("show", f"{ref}:artefacts/codex/sessions/record.jsonl",
+                cwd=world.root) == "original native record"
+    assert _head(world.root) == other
+
+
+def test_scratch_recovery_extends_a_pin_after_interruption(tmp_path, monkeypatch):
+    from steward_harness.runtime import native_evidence
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-pin-retry"
+    checkpoint._add_worktree(path, world.input_cursor())
+    home = tmp_path / "home"
+    (home / "sessions").mkdir(parents=True)
+    record = home / "sessions/round.jsonl"
+    record.write_text("before rotation")
+    mappings = {"sessions": "artefacts/sessions"}
+    native_evidence.run_evidence(checkpoint.broker, "begin", path, home=home, records=mappings)
+    # Kill recovery after the durable ref update and before releasing custody.
+    git = native_evidence._git
+
+    def interrupt_after_pin(workspace, *args, **kwargs):
+        result = git(workspace, *args, **kwargs)
+        if args[0] == "update-ref":
+            raise InterruptedError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(native_evidence, "_git", interrupt_after_pin)
+        with native_evidence._custody(path) as (marker, sources), pytest.raises(InterruptedError):
+            native_evidence._recover_scratch(path, marker, sources)
+    ref = "refs/steward/native-evidence/" + hashlib.sha256(path.name.encode()).hexdigest()
+    first = _git("rev-parse", ref, cwd=world.root)
+    assert path.exists()
+    record.write_text("after rotation")
+
+    checkpoint.cleanup_integrations()
+    _git("gc", "--prune=now", cwd=world.root)
+
+    _git("merge-base", "--is-ancestor", first, ref, cwd=world.root)
+    assert _git("show", f"{first}:artefacts/sessions/round.jsonl", cwd=world.root) == "before rotation"
+    assert _git("show", f"{ref}:artefacts/sessions/round.jsonl", cwd=world.root) == "after rotation"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("partial", ["empty", "missing-root", "skipped", "missing-index", "git-skips"])
+def test_scratch_recovery_refuses_incomplete_source_inventory(tmp_path, partial):
+    from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-missing-records"
+    checkpoint._add_worktree(path, world.input_cursor())
+    home = tmp_path / "home"
+    root = home / "sessions"
+    root.mkdir(parents=True)
+    if partial == "missing-root":
+        root.rmdir()
+    if partial == "skipped":
+        (root / "real.jsonl").write_text("only part of inventory")
+        (root / "link.jsonl").symlink_to("real.jsonl")
+    if partial == "missing-index":
+        (root / "real.jsonl").write_text("known home is readable")
+        _git_path(path, "index").unlink()
+    if partial == "git-skips":
+        (root / ".git").mkdir()
+        (root / ".git/record").write_text("Git can ignore an entry despite a successful return")
+        (root / "real.jsonl").write_text("other record cannot stand in for an omitted one")
+    run_evidence(checkpoint.broker, "begin", path, home=home, records={"sessions": "artefacts/sessions"})
+
+    checkpoint.cleanup_integrations()
+
+    assert path.exists()
+    assert evidence_pending(checkpoint.broker, path)
+    assert not _git("for-each-ref", "refs/steward/native-evidence", cwd=world.root)
+
+
+def test_scratch_recovery_preserves_checkout_and_index_versions_before_removal(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-local-records"
+    checkpoint._add_worktree(path, world.input_cursor())
+    relative = "artefacts/codex/sessions/record.jsonl"
+    file = path / relative
+    file.parent.mkdir(parents=True)
+    file.write_text("index only")
+    _git("add", "--", relative, cwd=path)
+    file.write_text("checkout only")
+
+    checkpoint.cleanup_integrations()
+    _git("gc", "--prune=now", cwd=world.root)
+
+    assert not path.exists()
+    [ref] = _git("for-each-ref", "--format=%(refname)", "refs/steward/native-evidence",
+                 cwd=world.root).splitlines()
+    commits = _git("rev-list", ref, cwd=world.root).splitlines()
+    assert {_git("show", f"{commit}:{relative}", cwd=world.root) for commit in commits} == {
+        "index only", "checkout only",
+    }
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -1020,18 +1370,14 @@ def test_unrelated_nondumpable_process_does_not_hold_every_checkout_lock(tmp_pat
 
 
 def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path, caplog):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
-
     world = _git_world(tmp_path / "world")
     checkpoint = _checkpoint(world, tmp_path)
     turn = checkpoint.checkout(workspace_id="rhythm-over")
     # A clean copy of accepted work costs only time to rebuild: it stays.
     assert checkpoint.discard(workspace_id="rhythm-over") is None
     assert turn.path.exists()
-    # What an unfinished run left goes, pending-evidence marker and all: the
-    # records that marker waits for are in the owner's home, not in this tree.
+    # Unaccepted work can be explicitly discarded when capture is complete.
     (turn.path / "half-written.md").write_text("partial\n")
-    (turn.path / EVIDENCE_PENDING).write_text("")
     with caplog.at_level("WARNING"):
         left = checkpoint.discard(workspace_id="rhythm-over")
     assert not turn.path.exists()
@@ -1050,6 +1396,17 @@ def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean
     assert len(left.commits) == 1 and left.commits[0].endswith(" local digest")
     assert "1 unaccepted commit" in left.summary() and "local digest" in left.summary()
     assert checkpoint.discard(workspace_id="rhythm-over") is None  # Nothing left to remove.
+
+
+def test_discard_keeps_checkout_while_native_capture_is_pending(tmp_path):
+    from steward_harness.runtime.native_evidence import run_evidence
+
+    checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
+    path = checkpoint.checkout(workspace_id="owner").path
+    run_evidence(checkpoint.broker, "begin", path, home=tmp_path)
+    with pytest.raises(WorldUpdatePending, match="native evidence preservation is pending"):
+        checkpoint.discard(workspace_id="owner")
+    assert path.is_dir()
 
 @pytest.mark.parametrize("failure", ["wrong_repository", "inventory_failed", "symlink"])
 def test_discard_preserves_a_checkout_it_cannot_verify_or_inventory(tmp_path, monkeypatch, failure):

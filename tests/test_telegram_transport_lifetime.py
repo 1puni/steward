@@ -1,9 +1,9 @@
 """Polling and file delivery share one transport until all writers drain."""
 from types import SimpleNamespace
-import threading
 
 import httpx
 
+from steward_harness.config.schema import StewardConfig
 from steward_harness.daemon import StewardDaemon
 from steward_harness.telegram import api as api_module
 
@@ -40,10 +40,10 @@ def test_polling_and_downloads_reuse_one_client_and_keep_request_deadlines(tmp_p
     assert clients[0].is_closed
 
 
-def test_shutdown_keeps_telegram_open_until_kernel_results_and_inbound_answers_drain():
+def test_shutdown_keeps_telegram_open_until_kernel_results_and_inbound_answers_drain(tmp_path):
     events = []
-    daemon = object.__new__(StewardDaemon)
-    daemon._stop = threading.Event()
+    config = StewardConfig.model_validate({"identity": {"name": "test", "slug": "test"}})
+    daemon = StewardDaemon(config, tmp_path / "steward.yaml")
     daemon._world_events = SimpleNamespace(close=lambda: events.append('stop world notices'))
     daemon._telegram = SimpleNamespace(
         request_stop=lambda: events.append('stop intake'),
@@ -54,6 +54,7 @@ def test_shutdown_keeps_telegram_open_until_kernel_results_and_inbound_answers_d
         tasks=SimpleNamespace(interrupt_running=lambda: events.append('interrupt task turns')),
     )
     daemon._result_dispatch = SimpleNamespace(stop=lambda: events.append('drain task results'))
+    daemon._storage_dispatch = SimpleNamespace(stop=lambda: events.append('drain storage reclamation'))
     daemon._inbox = SimpleNamespace(
         request_stop=lambda: events.append('stop inbound claims'),
         stop=lambda: events.append('drain inbound answers'),
@@ -61,6 +62,8 @@ def test_shutdown_keeps_telegram_open_until_kernel_results_and_inbound_answers_d
     daemon._health = SimpleNamespace(stop=lambda: events.append('stop health'))
     daemon.stop()
     # Inbound answers reply through Telegram, so they drain before it closes.
-    assert events == ['stop world notices', 'stop intake', 'stop inbound claims', 'interrupt task turns', 'drain cognition',
-                      'drain task results', 'drain inbound answers',
-                      'drain ingress and close transport', 'stop health']
+    assert events == [
+        'stop world notices', 'stop intake', 'stop inbound claims', 'interrupt task turns',
+        'drain cognition', 'drain task results', 'drain storage reclamation', 'drain inbound answers',
+        'drain ingress and close transport', 'stop health',
+    ]

@@ -468,7 +468,7 @@ def test_restart_retains_edits_and_admits_once(tmp_path, monkeypatch, boundary):
     assert prepared is not None
     # Strip transient copies and run GC; the owner's retained workspace and the
     # world branch are what recovery needs.
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     subprocess.run(
         ["git", "reflog", "expire", "--expire=now", "--all"],
         cwd=checkpoint.world.root,
@@ -527,7 +527,7 @@ def test_interrupted_native_records_survive_turn_cleanup_and_restart(tmp_path):
     assert not (checkpoint.world.root / "decision.md").exists()
 
     reopened, recovered, replay, _ = runtime(tmp_path, cognition)
-    recovered.cleanup_integrations(recovered.integration_scratch())
+    recovered.cleanup_integrations()
     assert (retained[0] / "artefacts/codex/sessions/rollout-session.jsonl").read_text() == original
     assert (retained[0] / "decision.md").is_file()
     with pytest.raises(RuntimeError, match="inspect its recorded history"):
@@ -567,7 +567,7 @@ def test_startup_reclaims_only_integration_scratch(tmp_path):
             cwd=checkpoint.world.root, check=True, capture_output=True,
         )
         (path / "partial.md").write_text("only copy of partial work")
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert not (checkpoint.worktrees_root / names[-1]).exists()
     for name in names[:-1]:
         assert (checkpoint.worktrees_root / name / "partial.md").read_text() == "only copy of partial work"
@@ -891,7 +891,7 @@ def test_completed_turn_does_not_acquire_world_for_obsolete_cleanup(tmp_path, mo
     state, checkpoint, service, cognition = runtime(tmp_path)
     def busy(**_kwargs):
         raise Busy("peer now owns the world")
-    monkeypatch.setattr(checkpoint, "integration_scratch", busy)
+    monkeypatch.setattr(checkpoint, "cleanup_integrations", busy)
     accepted = run(service)
     assert state.prepared_turn(str(accepted.turn_id))["state"] == "completed"
     assert cognition.calls == 1
@@ -921,7 +921,7 @@ def test_conversation_retains_accepted_content_and_ignored_environment(tmp_path)
     assert paths[0].is_dir()
     assert (checkpoint.world.root / "allmanningen-qr-50x50mm.svg").is_file()
     _, restarted, inbound, _ = runtime(tmp_path, cognition)
-    restarted.cleanup_integrations(restarted.integration_scratch())
+    restarted.cleanup_integrations()
     run(inbound, "revise-svg")
     assert (checkpoint.world.root / "allmanningen-qr-50x50mm.svg").read_text() == "<svg>revised</svg>"
     assert not (checkpoint.world.root / ".venv").exists()
@@ -947,7 +947,7 @@ def test_new_message_resumes_interrupted_workspace_without_losing_partial_work(t
 
     cognition.before_return = resume
     _, restarted, inbound, _ = runtime(tmp_path, cognition)
-    restarted.cleanup_integrations(restarted.integration_scratch())
+    restarted.cleanup_integrations()
     run(inbound, "continue")
     assert (checkpoint.world.root / "partial.svg").read_text() == "finished"
 

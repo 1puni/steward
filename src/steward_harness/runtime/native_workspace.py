@@ -12,9 +12,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError, RuntimeRequest
+from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeRequest
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.runtime.native_evidence import CAPTURED_ROOT
+from steward_harness.runtime.native_evidence import CAPTURED_ROOT, run_evidence
 
 _PREPARE = r'''
 import json, os, pathlib, shutil, stat, subprocess, sys, tempfile, uuid
@@ -330,10 +330,11 @@ def capture_records(execution_id: str) -> bool:
     The caller is whoever learns the session ended, such as a task slice
     closing with anything but `continue`. Returns whether the id was known.
     """
-    capture = _captures.pop(execution_id, None)
+    capture = _captures.get(execution_id)
     if capture is None:
         return False
     capture()
+    del _captures[execution_id]
     return True
 
 
@@ -432,20 +433,10 @@ def native_workspace(
     # Every run's native records are committed somewhere: its own checkout when
     # it writes, else the checkout its caller names (a read-only task's branch).
     checkout = request.record_checkout or (request.cwd if writable else None)
-    evidence_script = Path(__file__).with_name("native_evidence.py").read_text()
-
-    def evidence(operation, native_home, records, policy=None):
-        result = broker.run(
-            [broker.python_executable, "-I", "-c", evidence_script],
-            cwd=request.cwd, timeout=300,
-            input_text=json.dumps([operation, str(native_home), records,
-                                  str(checkout) if checkout else None, policy or {}]),
-        )
-        if result.returncode == 75 and operation == "check":
-            raise NativeStorageDeferred(result.stderr.strip()[-500:])
-        if result.returncode:
-            raise RuntimeExecutionError("Native evidence preservation failed; originals retained: "
-                                        + result.stderr.strip()[-500:])
+    def evidence(operation, native_home, records, *, force=True):
+        if checkout is not None or operation == "check":
+            run_evidence(broker, operation, checkout, cwd=request.cwd,
+                         home=native_home, records=records, force=force)
 
     def prepare_temporary(native_home):
         if request.resolved.provider not in {"claude", "glm"}:
@@ -529,19 +520,25 @@ def native_workspace(
         prefix = _owner_prefix(request.native_owner)
         for sibling in broker.child_directories(home):
             if sibling.name.startswith(prefix) and sibling != workspace.home:
-                evidence("capture", sibling, captured, {"force": True})
+                evidence("capture", sibling, captured)
     prepare_temporary(workspace.home)
-    if request.execution_id:
-        _captures[request.execution_id] = lambda: evidence("capture", workspace.home, captured, {"force": True})
-        while len(_captures) > 64:
-            del _captures[next(iter(_captures))]
+    evidence("begin", workspace.home, captured)
+
+    def retry_capture():
+        evidence("begin", workspace.home, captured)
+        evidence("capture", workspace.home, captured)
+
     try:
         yield workspace
     finally:
         # ProcessController has already torn down the provider and descendants.
-        # Homes are retained; records reach Git at the session's start, daily
-        # while it runs, and when the caller says it ended (`capture_records`).
-        evidence("capture", workspace.home, captured, {"force": False})
+        # A resumed session can write another companion inside the throttle
+        # interval. Keep the retry available even when final capture fails.
+        if request.execution_id:
+            _captures[request.execution_id] = retry_capture
+            while len(_captures) > 64:
+                del _captures[next(iter(_captures))]
+        evidence("capture", workspace.home, captured)
 
 
 @contextmanager

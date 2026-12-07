@@ -156,13 +156,12 @@ def test_world_stop_guard_bounds_multiple_conflicts(repo):
 @pytest.mark.parametrize('failure', ['return', 'snapshot', 'interrupt'])
 def test_pending_native_evidence_survives_reconciliation_failure(repo, failure):
     from steward_harness.runtime.contracts import RuntimeExecutionError
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+    from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
 
     clone = repo['clone']
     native_path = Path('artefacts/codex/sessions/fixture.jsonl')
     (clone / native_path).parent.mkdir(parents=True)
     (clone / native_path).write_text('old synthetic native evidence\n')
-    (clone / '.gitignore').write_text(EVIDENCE_PENDING + '\n')
     _git('add', '-A', cwd=clone)
     _git('commit', '-qm', 'native fixture', cwd=clone)
     _conflicted(repo, 'branch side\n', 'main side\n')
@@ -174,7 +173,7 @@ def test_pending_native_evidence_survives_reconciliation_failure(repo, failure):
         # Checkouts hold records only by exception, so a direct write makes its directory.
         (turn.worktree / native_path).parent.mkdir(parents=True, exist_ok=True)
         (turn.worktree / native_path).write_text(written)
-        (turn.worktree / EVIDENCE_PENDING).touch()
+        run_evidence(_broker(), "begin", turn.worktree, home=turn.worktree)
         if failure == 'snapshot':
             raise RuntimeExecutionError('synthetic final snapshot failure')
         if failure == 'interrupt':
@@ -188,7 +187,7 @@ def test_pending_native_evidence_survives_reconciliation_failure(repo, failure):
         assert error and ('pending' in error or 'snapshot failure' in error)
     candidate = candidates[0]
     assert (candidate / native_path).read_text() == written
-    assert (candidate / EVIDENCE_PENDING).exists()
+    assert evidence_pending(_broker(), candidate)
     rebase_state = Path(_git('rev-parse', '--path-format=absolute', '--git-path',
                              'rebase-merge', cwd=candidate))
     assert rebase_state.is_dir(), 'abort must not discard unarchived resolver evidence'

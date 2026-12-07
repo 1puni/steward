@@ -625,6 +625,7 @@ class StewardDaemon:
         self._inbox: InboxDrain | None = None
         self._telegram: TelegramService | None = None
         self._result_dispatch: Dispatch | None = None
+        self._storage_dispatch: Dispatch | None = None
         # What an owner with no input of its own is attempted on.
         self._boot = hashlib.sha256(
             (release_sha() + config.model_dump_json()).encode()).hexdigest()[:16]
@@ -877,12 +878,8 @@ class StewardDaemon:
             target=report_withheld_equipment, name="withheld-equipment", daemon=True,
             args=(adapters, frozenset(self.config.tool_servers), misconfigured),
         ).start()
-        # Capture existing scratch before ingress can create an integration.
-        # Removal and Git maintenance run with ordinary workers after health binds.
-        abandoned = {name: item.integration_scratch() for name, item in checkpoints.items()}
         step = self._pass(state, conversations, kernel, incidents, desk_events, checkpoint,
-                          checkpoints=checkpoints,
-                          abandoned=abandoned)
+                          checkpoints=checkpoints)
         self._start_telegram(state, conversations, commands, checkpoint.transport if checkpoint else None)
         sources = [source for source in (
             self._telegram.source if self._telegram is not None else None, desk,
@@ -967,8 +964,7 @@ class StewardDaemon:
         incidents: IncidentProbeLoop,
         desk_events: EventLog | None,
         checkpoint: WorldTurnCheckpoint | None = None,
-        *, abandoned: Mapping[str, tuple[Path, ...]] | None = None,
-        checkpoints: Mapping[str, WorldTurnCheckpoint] | None = None,
+        *, checkpoints: Mapping[str, WorldTurnCheckpoint] | None = None,
     ) -> Callable[[], None]:
         """Build the one pass over every owner this daemon is responsible for.
 
@@ -994,11 +990,12 @@ class StewardDaemon:
         """
         if checkpoints is None:
             checkpoints = {checkpoint.name: checkpoint} if checkpoint is not None else {}
-        abandoned = dict(abandoned or {})
         dispatch = kernel.dispatch
         paused = state.paused
         if self._result_dispatch is None:
             self._result_dispatch = Dispatch(1, state.attempts, self._boot)
+        if self._storage_dispatch is None:
+            self._storage_dispatch = Dispatch(1, state.attempts, self._boot)
 
         def deliver_result(owner: ConversationId) -> None:
             """Report one finished task back to the transport that admitted it."""
@@ -1263,25 +1260,18 @@ class StewardDaemon:
             steps after it: one stuck scratch directory must not keep Git
             maintenance or native-home retirement from running for days.
             """
-            nonlocal abandoned
             failed = []
 
             def scratch() -> None:
-                nonlocal abandoned
-                remaining = {}
-                for name, checkpoint in checkpoints.items():
+                for checkpoint in checkpoints.values():
                     try:
-                        checkpoint.cleanup_integrations(abandoned.get(name, ()))
+                        checkpoint.cleanup_integrations()
                     except Busy:
-                        # A turn materialising its checkout holds the world lease
-                        # for minutes. The scratch is as abandoned next hour.
-                        remaining[name] = abandoned.get(name, ())
-                abandoned = remaining
+                        continue
 
             steps = (
                 ("reclaim checkouts", reclaim_sessions),
                 ("integration scratch", scratch),
-                ("task worktrees", kernel.tasks.reconcile_worktrees),
                 ("finished tasks", lambda: prune_tasks(kernel.tasks)),
                 ("native homes", lambda: retire_native_homes(
                     state, self.broker, self.config.provider.native_homes,
@@ -1325,10 +1315,12 @@ class StewardDaemon:
             if time.monotonic() >= next_retention and dispatch.submit(
                     Attempt("workspace-retention"), retain_workspaces):
                 next_retention = time.monotonic() + 3600
-            elif self._storage_short.is_set():
+            # Even a one-worker controller can reclaim while its retention
+            # worker is recovering scratch. Keep the request if busy.
+            self._storage_dispatch.reap()
+            if self._storage_short.is_set() and self._storage_dispatch.submit(
+                    Attempt("storage-reclaim", f"{time.time():.6f}"), reclaim_for_storage):
                 self._storage_short.clear()
-                # Its own owner, on an input never seen before: no hold applies.
-                dispatch.submit(Attempt("storage-reclaim", f"{time.time():.6f}"), reclaim_for_storage)
             # A branch the remote refuses is held by `sync` itself; what is
             # left to fail here is the store or its remote as a whole.
             dispatch.submit(Attempt("task-intake"), attempted(state.tasks.sync, (*OPERATIONAL, ValueError)))
@@ -1493,6 +1485,8 @@ class StewardDaemon:
             self._kernel.stop()
         if self._result_dispatch is not None:
             self._result_dispatch.stop()
+        if self._storage_dispatch is not None:
+            self._storage_dispatch.stop()
         # Inbound answers reply through Telegram, so they finish before it closes.
         if self._inbox is not None:
             self._inbox.stop()

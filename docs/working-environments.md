@@ -42,9 +42,9 @@ Repository landing and world acceptance use the same configured Git reconciler.
 Resolution runs outside the world lease. Acceptance reacquires the lease and
 rechecks the current world revision; a moved world causes bounded reintegration.
 This preserves concurrent progress without treating checkout directories as a
-second state database. Startup recovers prepared receipts, derives the live
-unprepared owners from SQLite, and removes obsolete session, event, integration,
-and task materializations.
+second state database. Startup recovers prepared receipts and derives the live
+unprepared owners from SQLite. Retention reclaims obsolete materializations
+and [pins native records before retiring integration scratch](world-turn-durability.md#recovery-and-workspace-retention).
 
 ## Permission audit
 

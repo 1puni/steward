@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import json
 import signal
+import subprocess
 from argparse import Namespace
 
 import pytest
@@ -28,6 +30,46 @@ class AvailabilityOnlyRuntime:
 
     def available(self) -> Availability:
         return Availability(self._available, None if self._available else "offline")
+
+
+def test_native_custody_requires_current_inspection_and_pins_local_records(tmp_path, monkeypatch, capsys):
+    config = StewardConfig.model_validate({
+        "identity": {"name": "test", "slug": "test"},
+        "provider": {"state_db": str(tmp_path / "state.db")},
+    })
+    monkeypatch.setattr(cli, "load_config", lambda _path: config)
+
+    def git(root, *args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    git(tmp_path, "init", "-q")
+    marker = ".steward-native-evidence-pending"
+    (tmp_path / marker).touch()
+    git(tmp_path, "add", marker)
+    git(tmp_path, "-c", "user.name=T", "-c", "user.email=t@x", "commit", "-qm", "old marker")
+    checkout = tmp_path / "scratch"
+    git(tmp_path, "worktree", "add", "--detach", str(checkout))
+    record = "artefacts/codex/sessions/record.jsonl"
+    (checkout / record).parent.mkdir(parents=True)
+    (checkout / record).write_text("first inventory")
+    args = ["--checkout", str(checkout), "--config", "fixture", "--writers-stopped"]
+
+    assert cli.main(["native-custody", "inspect", *args]) == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["legacy_in_head"] and inspected["sources"] == [None]
+    assert record in inspected["records"]["checkout"]
+    (checkout / record).write_text("updated record")
+    assert cli.main(["native-custody", "resolve", *args, "--inspection", inspected["inspection"]]) == 1
+    assert (checkout / marker).exists()
+    capsys.readouterr()
+    assert cli.main(["native-custody", "inspect", *args]) == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert cli.main(["native-custody", "resolve", *args, "--inspection", inspected["inspection"]]) == 0
+
+    assert not (checkout / marker).exists()
+    git(tmp_path, "worktree", "remove", "--force", str(checkout))
+    [ref] = git(tmp_path, "for-each-ref", "--format=%(refname)", "refs/steward/native-evidence").splitlines()
+    assert git(tmp_path, "show", f"{ref}:{record}") == "updated record"
 
 
 def test_check_accepts_available_fallback_and_reports_local_prerequisites(

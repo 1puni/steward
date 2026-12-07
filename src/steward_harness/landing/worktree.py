@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from steward_harness.git import git_operation_paths, agent_git, run_agent_git, validate_object_id
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING, held_paths
+from steward_harness.runtime.native_evidence import evidence_pending, held_paths
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 
 
@@ -167,12 +167,12 @@ class WorktreeManager:
         target_path = self.worktrees_root / task_id
         if not self.execution_broker.path_exists(target_path):
             return
-        if self.execution_broker.path_exists(target_path / EVIDENCE_PENDING):
-            raise WorktreeError("native evidence preservation is pending; checkout retained")
         attached_branch = self._registered_worktree_branch(target_path)
         if attached_branch is None:
             raise WorktreeError(
                 f"Refusing to remove unregistered or detached path {target_path}"
             )
         self._validate_attached_worktree(target_path)
+        if evidence_pending(self.execution_broker, target_path):
+            raise WorktreeError("native evidence preservation is pending; checkout retained")
         self._git("worktree", "remove", "--force", str(target_path))
