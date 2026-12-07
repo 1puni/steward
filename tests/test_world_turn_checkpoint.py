@@ -769,18 +769,37 @@ def test_a_rebase_rewrites_only_the_trailer_base_not_the_exchange(tmp_path: Path
 
 
 def test_startup_cleanup_preserves_interrupted_native_evidence(tmp_path):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
-
     world = _git_world(tmp_path / 'world')
     checkpoint = _checkpoint(world, tmp_path)
     integration = checkpoint.worktrees_root / 'integration-interrupted-native'
     subprocess.run(['git', 'worktree', 'add', '--detach', str(integration), 'HEAD'],
                    cwd=world.root, check=True, capture_output=True)
-    (integration / EVIDENCE_PENDING).touch()
+    (integration / ".steward-native-evidence-pending").touch()
     (integration / 'native-result').write_text('not yet archived')
     with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
         checkpoint.cleanup_integrations(checkpoint.integration_scratch())
     assert (integration / 'native-result').read_text() == 'not yet archived'
+    assert not (integration / ".steward-native-evidence-pending").exists()
+    # Later reads still see the hold, now entirely in the worktree's Git directory.
+    restarted = _checkpoint(world, tmp_path)
+    with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
+        restarted._remove_worktree(integration)
+
+
+def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
+    world = _git_world(tmp_path / "world")
+    marker = ".steward-native-evidence-pending"
+    (world.root / marker).touch()
+    _commit_all(world.root, "historical marker")
+    checkpoint = _checkpoint(world, tmp_path)
+    integration = checkpoint.worktrees_root / "integration-committed-marker"
+    checkpoint._add_worktree(integration, world.input_cursor())
+    assert (integration / marker).is_file()
+
+    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+
+    assert not integration.exists()
+    assert (world.root / marker).is_file()
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -1020,18 +1039,14 @@ def test_unrelated_nondumpable_process_does_not_hold_every_checkout_lock(tmp_pat
 
 
 def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean_copy(tmp_path, caplog):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
-
     world = _git_world(tmp_path / "world")
     checkpoint = _checkpoint(world, tmp_path)
     turn = checkpoint.checkout(workspace_id="rhythm-over")
     # A clean copy of accepted work costs only time to rebuild: it stays.
     assert checkpoint.discard(workspace_id="rhythm-over") is None
     assert turn.path.exists()
-    # What an unfinished run left goes, pending-evidence marker and all: the
-    # records that marker waits for are in the owner's home, not in this tree.
+    # Unaccepted work can be explicitly discarded when capture is complete.
     (turn.path / "half-written.md").write_text("partial\n")
-    (turn.path / EVIDENCE_PENDING).write_text("")
     with caplog.at_level("WARNING"):
         left = checkpoint.discard(workspace_id="rhythm-over")
     assert not turn.path.exists()
@@ -1050,6 +1065,17 @@ def test_discarding_an_owners_checkout_removes_unaccepted_work_and_keeps_a_clean
     assert len(left.commits) == 1 and left.commits[0].endswith(" local digest")
     assert "1 unaccepted commit" in left.summary() and "local digest" in left.summary()
     assert checkpoint.discard(workspace_id="rhythm-over") is None  # Nothing left to remove.
+
+
+def test_discard_keeps_checkout_while_native_capture_is_pending(tmp_path):
+    from steward_harness.runtime.native_evidence import run_evidence
+
+    checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
+    path = checkpoint.checkout(workspace_id="owner").path
+    run_evidence(checkpoint.broker, "begin", path, home=tmp_path)
+    with pytest.raises(WorldUpdatePending, match="native evidence preservation is pending"):
+        checkpoint.discard(workspace_id="owner")
+    assert path.is_dir()
 
 @pytest.mark.parametrize("failure", ["wrong_repository", "inventory_failed", "symlink"])
 def test_discard_preserves_a_checkout_it_cannot_verify_or_inventory(tmp_path, monkeypatch, failure):

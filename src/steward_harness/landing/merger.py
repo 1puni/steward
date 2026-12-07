@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -24,12 +23,9 @@ from steward_harness.git_reconcile import (
 from steward_harness.git_transport import ControllerGitTransport, GitTransportError
 from steward_harness.landing.gates import GateResult, GateRunner
 from steward_harness.landing.worktree import WorktreeManager
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
-
-
-_NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py").read_text()
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +171,7 @@ class PromotionEngine:
                                              *(arg for sha in other_parents for arg in ("-p", sha))),
                         cwd=worktree, input_text=message,
                         env={"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
-                    if self.execution_broker.path_exists(worktree / EVIDENCE_PENDING):
+                    if evidence_pending(self.execution_broker, worktree):
                         raise RuntimeExecutionError("native evidence preservation is pending; checkout retained")
                     self._agent_git("reset", "--hard", sha, cwd=worktree)
                     if published and self.session_state:
@@ -183,14 +179,7 @@ class PromotionEngine:
                         self._agent_git("clean", "-f", "-d", "-q", "--", *self.session_state, cwd=worktree)
                     if published:
                         # Rebase/reset can materialize retained base records.
-                        released = self.execution_broker.run(
-                            [self.execution_broker.python_executable, "-I", "-c", _NATIVE_EVIDENCE],
-                            cwd=worktree, timeout=300,
-                            input_text=json.dumps(["release", None, {}, str(worktree)]),
-                        )
-                        if released.returncode:
-                            raise RuntimeExecutionError("could not leave gate records in Git: "
-                                                        + released.stderr.strip()[-500:])
+                        run_evidence(self.execution_broker, "release", worktree)
                     return sha
                 collapse(fork)
                 error = reconcile_git(

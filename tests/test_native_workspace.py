@@ -247,9 +247,9 @@ def _git(cwd, *args):
 
 
 def test_owner_records_reach_the_index_not_the_checkout(setup):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+    from steward_harness.runtime.native_evidence import evidence_pending
 
-    _, request, _ = setup
+    broker, request, _ = setup
     record = f'sessions/2026/10/04/rollout-{SESSION}.jsonl'
     with mapped(setup, native_owner='one') as native:
         assert not (native.home / 'sessions').is_symlink()
@@ -258,7 +258,7 @@ def test_owner_records_reach_the_index_not_the_checkout(setup):
         (native.home / 'memories/MEMORY.md').write_text('native interpretation')
     world_path = 'artefacts/codex/' + record
     assert not (request.cwd / 'artefacts').exists()
-    assert not (request.cwd / EVIDENCE_PENDING).exists()
+    assert not evidence_pending(broker, request.cwd)
     # Skip-worktree: the checkout's lack of the file is not a deletion.
     assert _git(request.cwd, 'ls-files', '-v', world_path) == f'S {world_path}\n'
     assert _git(request.cwd, 'show', ':' + world_path) == 'original\n'
@@ -281,7 +281,7 @@ def test_owner_records_reach_the_index_not_the_checkout(setup):
 
 
 def test_a_superseded_home_is_captured_when_its_successor_starts(setup):
-    _, request, _ = setup
+    broker, request, _ = setup
     record = f'sessions/rollout-{SESSION}.jsonl'
     world_path = 'artefacts/codex/' + record
     with mapped(setup, native_owner='one') as first:
@@ -298,7 +298,7 @@ def test_a_superseded_home_is_captured_when_its_successor_starts(setup):
 
 @pytest.mark.parametrize('checkout', ['released', 'uncaptured'])
 def test_home_that_wrote_into_a_checkout_resumes_from_the_world(setup, checkout):
-    _, request, _ = setup
+    broker, request, _ = setup
     record = f'artefacts/codex/sessions/2026/rollout-{SESSION}.jsonl'
     other = 'artefacts/codex/sessions/2026/rollout-22222222-2222-4222-8222-222222222222.jsonl'
     for path, text in [(record, 'committed\n'), (other, 'another owner\n')]:
@@ -799,7 +799,7 @@ def test_complete_owner_evidence_survives_failed_git_capture_and_generation_chan
 def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     import json
     import subprocess
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+    from steward_harness.runtime.native_evidence import evidence_pending
 
     broker, request, _ = setup
     original = broker.run
@@ -813,11 +813,17 @@ def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     monkeypatch.setattr(broker, 'run', fail_final)
     with pytest.raises(RuntimeExecutionError, match='originals retained'):
         with mapped(setup) as native:
+            assert evidence_pending(broker, request.cwd)
+            assert _git(request.cwd, 'status', '--porcelain') == ''
+            legacy_marker = request.cwd / '.steward-native-evidence-pending'
+            legacy_marker.touch()
+            legacy_marker.unlink()
+            assert evidence_pending(broker, request.cwd)
             (native.home / 'unique.sqlite').write_bytes(b'uncaptured native queue')
             (native.home / 'sessions/latest.jsonl').write_text('last tool result')
     assert (native.home / 'unique.sqlite').read_bytes() == b'uncaptured native queue'
     assert (native.home / 'sessions/latest.jsonl').read_text() == 'last tool result'
-    assert (request.cwd / EVIDENCE_PENDING).exists()
+    assert evidence_pending(broker, request.cwd)
 
 
 @pytest.mark.parametrize('provider', ['claude', 'glm'])

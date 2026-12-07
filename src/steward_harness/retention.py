@@ -18,7 +18,7 @@ from steward_harness.kernel import repository_lease
 from steward_harness.state import ConversationId, TaskId
 from steward_harness.task_lock import task_lock
 from steward_harness.lease import Busy
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING, storage_reserve
+from steward_harness.runtime.native_evidence import evidence_pending, storage_reserve
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +32,6 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     def git(*args, cwd=path):
         return agent_git(broker, *args, cwd=cwd, timeout=60)
 
-    if broker.path_exists(path / EVIDENCE_PENDING):
-        raise ValueError("native evidence preservation is pending")
     if broker.is_symlink(path):
         raise ValueError("symlink checkout")
     if Path(git("rev-parse", "--show-toplevel")) != path:
@@ -41,6 +39,8 @@ def _head_if_clean(broker, repository: Path, path: Path) -> str:
     common_args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
     if git(*common_args) != git(*common_args, cwd=repository):
         raise ValueError("checkout belongs to another repository")
+    if evidence_pending(broker, path):
+        raise ValueError("native evidence preservation is pending")
     # Status and worktree remove both trust these index flags. Native records
     # deliberately absent from disk are safe. A provider can have written back
     # a skipped path during an interrupted turn, including a dangling symlink.

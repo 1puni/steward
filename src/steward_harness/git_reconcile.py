@@ -15,7 +15,7 @@ from steward_harness.git import (
 )
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+from steward_harness.runtime.native_evidence import evidence_pending
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +69,8 @@ def reconcile_git(
             raise RuntimeExecutionError(_git_failure(args[0], result))
         return result.stdout.strip()
 
-    def evidence_pending() -> bool:
-        return broker.path_exists(worktree / EVIDENCE_PENDING)
-
     pending_error = "native evidence preservation is pending; reconciliation retained"
-    if evidence_pending():
+    if evidence_pending(broker, worktree):
         return pending_error
 
     # Cancellation used to be re-asked here between every git
@@ -117,7 +114,7 @@ def reconcile_git(
                 ))
             except (RuntimeExecutionError, RuntimeUnavailable) as exc:
                 return f"Rebase resolver {type(exc).__name__}: {redact_command_output(str(exc))}"
-            if evidence_pending():
+            if evidence_pending(broker, worktree):
                 return pending_error
             # Git validates added conflict markers and supports resolutions
             # that delete files. No parallel filesystem conflict scanner.
@@ -138,7 +135,7 @@ def reconcile_git(
     finally:
         # Abort can overwrite tracked native records written by the resolver.
         # Preserve the in-progress rebase until its evidence copy is recovered.
-        if rebase.returncode != 0 and not evidence_pending():
+        if rebase.returncode != 0 and not evidence_pending(broker, worktree):
             git("rebase", "--abort")
 
 
@@ -162,7 +159,7 @@ def merge_git(
             raise RuntimeExecutionError(_git_failure(args[0], result))
         return result.stdout.strip()
 
-    if broker.path_exists(worktree / EVIDENCE_PENDING):
+    if evidence_pending(broker, worktree):
         return "native evidence preservation is pending; reconciliation retained"
     merge = git("merge", "--no-edit", "--no-ff", ref)
     if merge.returncode == 0:
@@ -178,7 +175,7 @@ def merge_git(
             resolve_turn(ResolverTurn(worktree, files, ref, branch, 1))
         except (RuntimeExecutionError, RuntimeUnavailable) as exc:
             return f"Merge resolver {type(exc).__name__}: {redact_command_output(str(exc))}"
-        if broker.path_exists(worktree / EVIDENCE_PENDING):
+        if evidence_pending(broker, worktree):
             return "native evidence preservation is pending; reconciliation retained"
         checked = git("diff", "--check")
         if checked.returncode:
@@ -188,5 +185,5 @@ def merge_git(
         merge = None
         return None
     finally:
-        if merge is not None and not broker.path_exists(worktree / EVIDENCE_PENDING):
+        if merge is not None and not evidence_pending(broker, worktree):
             git("merge", "--abort")

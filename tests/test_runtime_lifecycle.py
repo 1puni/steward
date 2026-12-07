@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -306,6 +307,8 @@ def test_native_memory_enablement_reaches_provider_environment(tmp_path, monkeyp
 
     monkeypatch.setattr(runtime._controller, "run", capture)
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+    if writable:
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     request = _request(tmp_path, "workspace-write" if writable else "read-only")
     with pytest.raises(RuntimeError, match="captured launch"):
         runtime.execute(request)

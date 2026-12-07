@@ -125,6 +125,21 @@ Keep the recovery copy until all of that holds. Rollback restores compatible cod
 **and state**, not just an older binary. An old binary that refuses an unfamiliar
 schema is not a rollback target.
 
+## Native evidence custody
+
+The [custody migration](world-turn-durability.md#recovery-and-workspace-retention)
+runs when a checkout is inspected. An untracked legacy marker becomes a hold
+in that checkout's Git directory before the legacy file is removed. The
+file contains no recovery source, so the hold stays until the originals can
+be verified. A committed marker is ordinary checkout content.
+
+The previous build only reads the working-tree marker. A rollback makes
+metadata-only holds invisible to it, and committed markers can block
+retention again. Before starting that build, stop writers and resolve
+pending captures or restore legacy protection for each unresolved checkout
+from the custody inventory. Keep the native homes, worktree Git directories
+and recovered Git refs in the rollback snapshot.
+
 ## The epoch-50 converter
 
 One schema change folded world acceptance into the per-turn rows. Its converter

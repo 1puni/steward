@@ -9,19 +9,22 @@ to materialize `artefacts/` or a `steward-held` path; see `held_paths`.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
-# Stop admitting native writers before generation growth exhausts disk.
-# This is admission backpressure, not a quota on an already-running provider.
-EVIDENCE_PENDING = ".steward-native-evidence-pending"
+_CUSTODY = "steward-native-evidence-pending"
+_LEGACY_MARKER = "." + _CUSTODY
 
 #: Provider-written records under this world path live in owner homes and are
 #: captured into Git; world checkouts leave the path out.
@@ -46,6 +49,8 @@ def held_paths(run: Callable[..., str]) -> list[str]:
     held = {path for path, value in zip(marks[::3], marks[2::3]) if value == 'set'}
     return [path for path in listed if path.startswith(CAPTURED_ROOT) or path in held]
 
+# Stop admitting native writers before generation growth exhausts disk.
+# This is admission backpressure, not a quota on an already-running provider.
 MIN_FREE_BYTES = 1024 ** 3
 MIN_FREE_FRACTION = 0.05
 # A fraction alone scales past sense: 5% of a 1.8 TB laptop disk refused
@@ -85,15 +90,93 @@ log = logging.getLogger(__name__)
 MAX_RECORD_BYTES = 90 * 1024 * 1024
 
 
-def _git(workspace: Path, *args: str, input_text: str | None = None,
-         env: dict[str, str] | None = None) -> str:
-    result = subprocess.run(
+def _run_git(workspace: Path, *args: str, input_text: str | None = None,
+             env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         ['git', *args], cwd=workspace, input=input_text, capture_output=True, text=True,
         timeout=240, check=False, env={**os.environ, **_GIT_ENV, **(env or {})},
     )
+
+
+def _git(workspace: Path, *args: str, input_text: str | None = None,
+         env: dict[str, str] | None = None) -> str:
+    result = _run_git(workspace, *args, input_text=input_text, env=env)
     if result.returncode:
         raise RuntimeError(f'native record capture: git {args[0]} failed: {result.stderr.strip()[-500:]}')
     return result.stdout
+
+
+def _sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _save_custody(marker: Path, sources: list) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, prefix=f".{_CUSTODY}-",
+                                     delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(sources, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary.replace(marker)
+            _sync_directory(marker.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _untracked_marker(workspace: Path) -> bool:
+    legacy = workspace / _LEGACY_MARKER
+    try:
+        info = legacy.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or _git(workspace, "ls-files", "--", _LEGACY_MARKER):
+        return False
+    # A staged deletion can leave the committed marker on disk too.
+    head = _run_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD")
+    if head.returncode == 1:  # An unborn checkout has only its index.
+        return True
+    head.check_returncode()
+    return not _git(workspace, "ls-tree", head.stdout.strip(), "--", _LEGACY_MARKER)
+
+
+@contextmanager
+def _custody(workspace: Path):
+    git_dir, top = _git(workspace, "rev-parse", "--absolute-git-dir", "--show-toplevel").splitlines()
+    if Path(top) != workspace.resolve():
+        raise RuntimeError("native evidence requires the root of a Git checkout")
+    marker = Path(git_dir) / _CUSTODY
+    # Serialize migration and source updates across broker invocations. Lock
+    # the directory so even a read on a full disk need not create a lock file.
+    directory = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            descriptor = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            sources = None
+        else:
+            with os.fdopen(descriptor) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("invalid native evidence custody file")
+                sources = json.load(stream)
+                if not isinstance(sources, list):
+                    raise ValueError("invalid native evidence custody state")
+        if (sources is None or None in sources) and _untracked_marker(workspace):
+            # Persist the hold before removing the old name. A null source
+            # records a migrated hold whose legacy file named no native home.
+            if sources is None:
+                sources = [None]
+                _save_custody(marker, sources)
+            (workspace / _LEGACY_MARKER).unlink()
+            _sync_directory(workspace)
+        yield marker, sources or []
+    finally:
+        os.close(directory)
 
 
 #: Touched after each capture into one repository (suffixed with that
@@ -226,29 +309,60 @@ def leave_to_git(workspace: Path) -> int:
     return len(clean)
 
 
-if __name__ == '__main__':
-    operation, home, records, workspace, *rest = json.load(sys.stdin)
-    policy = rest[0] if rest else {}
+def run_evidence(broker, operation, workspace, *, cwd=None, home=None, records=None, force=True):
+    """Run capture and custody operations with the same identity as the provider."""
+    from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError
+
+    result = broker.run(
+        [broker.python_executable, "-I", "-c", _SCRIPT], cwd=cwd or workspace, timeout=300,
+        input_text=json.dumps([operation, str(home) if home else None, records or {},
+                               str(workspace) if workspace else None, {"force": force}]),
+    )
+    if result.returncode == 75 and operation == "check":
+        raise NativeStorageDeferred(result.stderr.strip()[-500:])
+    if result.returncode:
+        errors = result.stderr.strip().splitlines()
+        detail = errors[-1][-500:] if errors else f"capture process exited {result.returncode}"
+        raise RuntimeExecutionError("Native evidence preservation failed; originals retained: "
+                                    + detail)
+    return result.stdout.strip()
+
+
+def evidence_pending(broker, workspace: Path) -> bool:
+    verdict = run_evidence(broker, "pending", workspace)
+    if verdict not in {"clear", "pending"}:
+        raise RuntimeError("native evidence custody check gave no verdict")
+    return verdict == "pending"
+
+
+def _main() -> None:
+    operation, home, records, workspace, *options = json.load(sys.stdin)
+    policy = options[0] if options else {}
     if operation == 'check':
         try:
             check_headroom([Path(home), *map(Path, records.values())])
         except RuntimeError as error:
             print(error, file=sys.stderr)
             sys.exit(75)  # EX_TEMPFAIL: admission deferred, nothing started.
-        if workspace:
-            marker = Path(workspace) / EVIDENCE_PENDING
-            descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            os.fsync(descriptor)
-            os.close(descriptor)
-            descriptor = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
-            os.fsync(descriptor)
-            os.close(descriptor)
-    elif operation == 'capture':
-        # The marker fences the checkout until its records are in the index.
-        if workspace:
-            capture(Path(home), records, Path(workspace), force=policy.get('force', True))
-            (Path(workspace) / EVIDENCE_PENDING).unlink(missing_ok=True)
+    elif operation in {'pending', 'begin', 'capture'}:
+        with _custody(Path(workspace)) as (marker, sources):
+            source = [home, records]
+            if operation == 'pending':
+                print("pending" if sources else "clear")
+            elif operation == 'begin':
+                if source not in sources:
+                    _save_custody(marker, [*sources, source])
+            else:
+                capture(Path(home), records, Path(workspace), force=policy.get('force', True))
+                if source in sources:
+                    _save_custody(marker, [entry for entry in sources if entry != source])
     elif operation == 'release':
         leave_to_git(Path(workspace))
     else:
         raise ValueError('unknown native evidence operation')
+
+
+if __name__ == '__main__':
+    _main()
+else:
+    _SCRIPT = Path(__file__).read_text()

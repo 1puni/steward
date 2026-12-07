@@ -28,7 +28,7 @@ from steward_harness.git import (
 )
 from steward_harness.git_reconcile import ResolveTurn, merge_git, reconcile_git
 from steward_harness.state import StateDatabase
-from steward_harness.runtime.native_evidence import EVIDENCE_PENDING, held_paths
+from steward_harness.runtime.native_evidence import evidence_pending, held_paths, run_evidence
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.world.git_world import BASE_TRAILER, TURN_TRAILER, GitWorld
 from steward_harness.lease import Lease
@@ -47,7 +47,6 @@ MATERIALIZE_SECONDS = 900
 STALE_INDEX_LOCK_MINUTES = 2 * MATERIALIZE_SECONDS // 60
 
 _INDEX_LOCK = Path(__file__).with_name("index_lock.py").read_text()
-_NATIVE_EVIDENCE = (Path(__file__).parents[1] / "runtime" / "native_evidence.py").read_text()
 
 
 class WorldUpdatePending(RuntimeError):
@@ -92,7 +91,7 @@ class Discarded:
         if self.commits:
             parts.append(f"{len(self.commits)} unaccepted commit{'s' if len(self.commits) != 1 else ''} ("
                          + "; ".join(self.commits[:shown]) + (", …" if len(self.commits) > shown else "") + ")")
-        return " and ".join(parts) or "nothing but a pending-records marker"
+        return " and ".join(parts)
 
 
 class WorldTurnCheckpoint:
@@ -183,9 +182,7 @@ class WorldTurnCheckpoint:
         For an owner whose unfinished work is over: its next checkout is then
         built from the accepted world, with none of the files or local commits
         that work left. A clean, accepted checkout stays, since rebuilding it
-        would only cost time. A pending-evidence marker does not keep the
-        checkout here: the records it waits for are files in the owner's
-        native home, not in this tree, and capture stages them from there.
+        would only cost time. A checkout awaiting native record capture stays.
 
         What is removed is read first, logged whole, and returned, so the
         only record of work that is about to stop existing is not the removal.
@@ -195,14 +192,15 @@ class WorldTurnCheckpoint:
             if not self.broker.path_exists(path):
                 return None
             self._verify_workspace(path)
+            if evidence_pending(self.broker, path):
+                raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
             changed = tuple(line for line in self._git(
-                path, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
-                if line[3:] != EVIDENCE_PENDING)
+                path, "status", "--porcelain", "--untracked-files=all").stdout.splitlines())
             unaccepted = self.unaccepted(path, self.world.input_cursor())
             commits = tuple(self._git(
                 path, "log", "--format=%h %s", "--no-walk=unsorted",
                 *unaccepted).stdout.splitlines() if unaccepted else ())
-            if not changed and not commits and not self.broker.path_exists(path / EVIDENCE_PENDING):
+            if not changed and not commits:
                 return None
             left = Discarded(path, changed, commits)
             log.warning("discarding world checkout %s: %d changed or untracked paths, %d unaccepted commits\n%s",
@@ -255,13 +253,7 @@ class WorldTurnCheckpoint:
 
     def _leave_records_to_git(self, path: Path) -> None:
         """A merge or checkout writes the records it changed; take them back out."""
-        result = self.broker.run(
-            [self.broker.python_executable, "-I", "-c", _NATIVE_EVIDENCE], cwd=path, timeout=300,
-            input_text=json.dumps(["release", None, {}, str(path)]),
-        )
-        if result.returncode:
-            raise RuntimeError(f"could not leave native records to Git in {path}: "
-                               + result.stderr.strip()[-500:])
+        run_evidence(self.broker, "release", path)
 
     def _verify_workspace(self, path: Path) -> None:
         common = Path(self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
@@ -276,7 +268,7 @@ class WorldTurnCheckpoint:
         self._clear_stale_index_lock(path)
         # Interrupted tools, ignored environments, and uncommitted edits belong
         # to the session. Resume them as-is; acceptance will reconcile later.
-        if self.broker.path_exists(path / EVIDENCE_PENDING):
+        if evidence_pending(self.broker, path):
             return
         if self._git(path, "status", "--porcelain").stdout.strip():
             return
@@ -610,7 +602,7 @@ class WorldTurnCheckpoint:
     def _remove_worktree(self, path: Path) -> None:
         if not self.broker.path_exists(path):
             return
-        if self.broker.path_exists(path / EVIDENCE_PENDING):
+        if evidence_pending(self.broker, path):
             raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
         self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
         self.broker.run([self.broker.python_executable, "-I", "-c",

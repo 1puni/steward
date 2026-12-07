@@ -147,7 +147,16 @@ afresh from the same source.
 
 Owner checkouts are retained between turns, including ignored files such as an
 installed environment, until [idle retention](#idle-session-retention) retires a
-clean one. Integration checkouts are always disposable.
+clean one. Integration checkouts can be retired once native records are safe.
+
+Native capture holds live in each checkout's own Git directory. The execution
+broker records the source home and record paths before starting the provider,
+then clears that source after capture. The state is outside the versioned tree,
+so commits, checkout materialization and working-file changes cannot carry or
+clear the hold. A legacy untracked `.steward-native-evidence-pending` file is
+moved into that custody state when first encountered. The old file carries no
+source-home identity, so the migrated hold preserves the checkout for
+inspection. A committed marker remains ordinary repository content.
 
 Cancellation cannot erase applied world edits. It does not withdraw an independently admitted task. Clearing a session must not orphan its prepared update. Dirty or
 unrelated operator work is not permission to reset the world.

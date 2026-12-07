@@ -752,12 +752,12 @@ def test_rebase_setup_failure_keeps_stage_and_remote(repo, tmp_path, monkeypatch
 
 
 def test_worktree_removal_refuses_pending_native_archive(repo, tmp_path):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+    from steward_harness.runtime.native_evidence import run_evidence
 
     manager = WorktreeManager(repo['clone'], tmp_path / 'worktrees', execution_broker=_broker())
     path = manager.create_worktree('native-pending', branch_name='tasks/native-pending',
                                    base_sha=_git('rev-parse', 'HEAD', cwd=repo['clone']))
-    (path / EVIDENCE_PENDING).touch()
+    run_evidence(manager.execution_broker, "begin", path, home=tmp_path)
     (path / 'native-result').write_text('unique evidence')
     with pytest.raises(WorktreeError, match='native evidence preservation is pending'):
         manager.remove_worktree('native-pending')
