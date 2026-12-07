@@ -13,11 +13,12 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import uuid
 from bisect import bisect_right
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -51,11 +52,24 @@ MATERIALIZE_SECONDS = 900
 STALE_INDEX_LOCK_MINUTES = 2 * MATERIALIZE_SECONDS // 60
 
 _INDEX_LOCK = Path(__file__).with_name("index_lock.py").read_text()
-_SCRATCH_FAILURES = (RuntimeError, OSError, subprocess.SubprocessError)
+_SCRATCH_FAILURES = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 _SCRATCH_BATCH = 3
 _SCRATCH_GIT_SECONDS = 5
 _SCRATCH_RECOVERY_SECONDS = 45
 _SCRATCH_DELETE_SECONDS = 30
+
+
+@contextmanager
+def _scratch_phase(operation: str):
+    try:
+        yield
+    except UnicodeError as error:
+        failure = ValueError("invalid text in worktree administration")
+        failure.scratch_operation = operation
+        raise failure from error
+    except _SCRATCH_FAILURES as error:
+        error.scratch_operation = operation
+        raise
 
 
 class WorldUpdatePending(RuntimeError):
@@ -194,15 +208,21 @@ class WorldTurnCheckpoint:
         return descriptor
 
     def _report_scratch_failure(self, path: Path, error: Exception) -> None:
-        detail = redact_command_output(str(getattr(error, "stderr", None) or error), tail=True)
-        cause = hashlib.sha256(f"{type(error).__name__}: {detail}".encode()).hexdigest()
+        detail = str(getattr(error, "stderr", None) or error).encode("utf-8", "replace").decode()
+        detail = redact_command_output(detail, tail=True)
+        operation = getattr(error, "scratch_operation", "cleanup")
+        code = getattr(error, "code", type(error).__name__)
+        if isinstance(error, OSError) and error.errno is not None:
+            code = f"errno-{error.errno}"
+        if isinstance(error, subprocess.CalledProcessError):
+            code = f"exit-{error.returncode}"
         try:
             self.state.attempts.report(
                 f"{self.name}:integration-scratch:{path.name}",
                 f"⚠️ Integration cleanup in {self.name} retained {path.name}. {detail}",
-                cause,
+                f"{operation}/{code}",
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             log.exception("could not report retained integration scratch %s", path)
 
     def workspace(self, workspace_id: str) -> Path:
@@ -665,11 +685,15 @@ class WorldTurnCheckpoint:
     def _remove_worktree(self, path: Path, *, recover_pending: bool = False) -> None:
         if not self.broker.path_exists(path):
             return
-        self._verify_workspace(path, timeout=_SCRATCH_GIT_SECONDS)
-        if not recover_pending and evidence_pending(self.broker, path, timeout=_SCRATCH_GIT_SECONDS):
-            raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
-        run_evidence(self.broker, "recover", path, timeout=_SCRATCH_RECOVERY_SECONDS)
-        self._delete_worktree(path)
+        with _scratch_phase("verify"):
+            self._verify_workspace(path, timeout=_SCRATCH_GIT_SECONDS)
+        with _scratch_phase("custody"):
+            if not recover_pending and evidence_pending(self.broker, path, timeout=_SCRATCH_GIT_SECONDS):
+                raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
+        with _scratch_phase("recover"):
+            run_evidence(self.broker, "recover", path, timeout=_SCRATCH_RECOVERY_SECONDS)
+        with _scratch_phase("remove"):
+            self._delete_worktree(path)
 
     def _delete_worktree(self, path: Path) -> None:
         removal = ("worktree", "remove", "--force", str(path))

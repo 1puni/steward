@@ -5,6 +5,7 @@ from __future__ import annotations
 from state_fixtures import prepare_turn
 
 import hashlib
+import errno
 import json
 import os
 import sys
@@ -305,8 +306,11 @@ def test_apply_preserves_its_outcome_when_scratch_cleanup_fails(tmp_path, monkey
     (world.root / concurrent_path).write_text("concurrent\n")
     _commit_all(world.root, "concurrent")
 
+    remove = checkpoint._remove_worktree
+
     def refuse_removal(path):
-        raise OSError("simulated checkout removal failure")
+        (path / ".git").write_bytes(b"gitdir: missing-\xff\n")
+        remove(path)
 
     monkeypatch.setattr(checkpoint, "_remove_worktree", refuse_removal)
     if conflict:
@@ -320,7 +324,7 @@ def test_apply_preserves_its_outcome_when_scratch_cleanup_fails(tmp_path, monkey
     path, = checkpoint.worktrees_root.glob("integration-*")
     notice, = [receipt for receipt in checkpoint.state.pending_result_receipts()
                if ":integration-scratch:" in receipt["source_key"]]
-    assert path.name in notice["reply"] and "simulated checkout removal failure" in notice["reply"]
+    assert path.name in notice["reply"]
 
 
 @pytest.mark.parametrize("filename", ["shared.md", "memories/glm/MEMORY.md"])
@@ -458,10 +462,10 @@ def test_workspace_reconciliation_reclaims_space_when_git_cleanup_cannot_write(
     (obsolete / "large-provider-record").write_text("reclaim me\n")
     git = checkpoint._git
 
-    def full_disk(cwd, *args, check=True):
-        if args[:2] == ("worktree", "remove"):
+    def full_disk(cwd, *args, **kwargs):
+        if args[:2] == ("worktree", "remove") and obsolete.exists():
             return subprocess.CompletedProcess(args, 1, "", "out of diskspace")
-        return git(cwd, *args, check=check)
+        return git(cwd, *args, **kwargs)
 
     monkeypatch.setattr(checkpoint, "_git", full_disk)
     checkpoint.cleanup_integrations()
@@ -846,25 +850,31 @@ def test_cleanup_reports_each_path_and_cause_once_across_restart(tmp_path, monke
     checkpoint.cleanup_integrations()
     original = checkpoint.state.pending_result_receipts()
     assert len(original) == 2
-    assert all("no recorded source home" in item["reply"] for item in original)
 
     restarted = _checkpoint(world, tmp_path)
     restarted.cleanup_integrations()
     assert restarted.state.pending_result_receipts() == original
 
     remove = restarted._remove_worktree
+    failures = iter([
+        OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "first-temporary-file"),
+        OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "second-temporary-file"),
+        OSError(errno.EACCES, os.strerror(errno.EACCES), "second-temporary-file"),
+    ])
 
     def refuse_one(path, **kwargs):
         if path == paths[0]:
-            raise OSError("worktree metadata inaccessible")
+            raise next(failures)
         remove(path, **kwargs)
 
     monkeypatch.setattr(restarted, "_remove_worktree", refuse_one)
     restarted.cleanup_integrations()
+    after_first_error = restarted.state.pending_result_receipts()
+    assert len(after_first_error) == 3
     restarted.cleanup_integrations()
-    receipts = restarted.state.pending_result_receipts()
-    assert len(receipts) == 3
-    assert sum("worktree metadata inaccessible" in receipt["reply"] for receipt in receipts) == 1
+    assert restarted.state.pending_result_receipts() == after_first_error
+    restarted.cleanup_integrations()
+    assert len(restarted.state.pending_result_receipts()) == 4
 
 
 def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):

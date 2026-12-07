@@ -641,8 +641,16 @@ def run_evidence(broker, operation, workspace, *, cwd=None, home=None, records=N
     if result.returncode:
         errors = result.stderr.strip().splitlines()
         detail = errors[-1][-500:] if errors else f"capture process exited {result.returncode}"
-        raise RuntimeExecutionError("Native evidence preservation failed; originals retained: "
-                                    + detail)
+        code = f"exit-{result.returncode}"
+        if errors:
+            try:
+                failure = json.loads(errors[-1])
+                code, detail = failure["code"], failure["detail"][-500:]
+            except (ValueError, TypeError, KeyError):
+                pass
+        error = RuntimeExecutionError("Native evidence preservation failed; originals retained: " + detail)
+        error.code = code
+        raise error
     return result.stdout.strip()
 
 
@@ -715,6 +723,15 @@ def _main() -> None:
 
 
 if __name__ == '__main__':
-    _main()
+    try:
+        _main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        code = type(error).__name__
+        if isinstance(error, OSError) and error.errno is not None:
+            code = f"errno-{error.errno}"
+        if isinstance(error, subprocess.CalledProcessError):
+            code = f"exit-{error.returncode}"
+        print(json.dumps({"code": code, "detail": str(error)}), file=sys.stderr)
+        sys.exit(1)
 else:
     _SCRIPT = Path(__file__).read_text()
