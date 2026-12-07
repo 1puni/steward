@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from functools import partial
 from typing import cast
 from itertools import chain
 from pathlib import Path
@@ -19,7 +20,7 @@ from steward_harness.attempts import Attempt, Held, Outcome, unreachable
 from steward_harness.retention import (
     cap_uv_cache, maintain_git, prune_tasks, prune_world_sessions, retire_native_homes,
 )
-from steward_harness.repository_reconciler import RepositoryReconciler
+from steward_harness.repository_reconciler import TASK_PUBLICATION_ERRORS, RepositoryReconciler
 from steward_harness.cognition import Cognition, CognitionRequest
 from steward_harness.config.schema import (
     StewardConfig,
@@ -30,6 +31,7 @@ from steward_harness.inbox import EventLog, InboundMessage, Inbox, InboxDrain, S
 from steward_harness.git import controller_git_dir, redact_command_output
 from steward_harness.git_transport import (
     ControllerGitTransport,
+    GitPushUnconfirmed,
     GitTransportError,
     controller_transport,
 )
@@ -547,9 +549,11 @@ class KernelCommands:
             with repository_lease(self.state, name):
                 if checkpoint is not None:
                     try:
-                        published = checkpoint.converge()
+                        published = checkpoint.converge(confirm_push=True)
                     except Busy:
                         results.append(f"⏳ {name}: conversation exchange is busy. {retry}")
+                    except GitPushUnconfirmed as error:
+                        results.append(f"{name} conversations: {error}.")
                     except (Held, *OPERATIONAL) as error:
                         results.append(f"{name}: conversation exchange deferred. {deferral_cause(error)}")
                     else:
@@ -560,6 +564,8 @@ class KernelCommands:
                         self.reconciler.publish_repository(name)
                     except Busy:
                         results.append(f"⏳ {name}: task publication is busy. {retry}")
+                    except TASK_PUBLICATION_ERRORS as error:
+                        results.append(f"{name} tasks: publication could not be confirmed. {deferral_cause(error)}")
                     else:
                         outcome = self.reconciler.last_outcome[name]
                         if outcome != "nothing owed":
@@ -832,8 +838,7 @@ class StewardDaemon:
                 # Turns meet the same gates and reviews as the repository's tasks.
                 item.validate_revision = lambda candidate, base, name=name: reconciler.validate_revision(
                     name, candidate, base)
-                item.publish_revision = lambda candidate, base, name=name: reconciler.publish_revision(
-                    name, candidate, base)
+                item.publish_revision = partial(reconciler.publish_revision, name)
         tasks = TaskRunner(
             state=state,
             repositories={name: self.config.repositories[name] for name in transports},

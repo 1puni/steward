@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,10 +17,11 @@ from state_fixtures import admit_task
 from steward_harness.config.schema import StewardConfig, UntrustedExecutionConfig
 from steward_harness.conversations import ConversationService
 from steward_harness.daemon import StewardDaemon
-from steward_harness.git_transport import ControllerGitTransport, controller_transport
+from steward_harness.git_transport import ControllerGitTransport, GitTransportError, controller_transport
 from steward_harness.kernel import repository_lease
 from steward_harness.lease import Lease
 from steward_harness.repository_reconciler import RepositoryReconciler
+from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeUnavailable
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.state import ConversationId, StateDatabase, TaskSpec
 from steward_harness.task_lock import task_lock
@@ -196,8 +199,7 @@ def _gated(tmp_path, **policy):
         worktrees_root=tmp_path / "work" / "gates", broker=checkpoint.broker)
     checkpoint.validate_revision = lambda candidate, base: reconciler.validate_revision(
         "notes", candidate, base)
-    checkpoint.publish_revision = lambda candidate, base: reconciler.publish_revision(
-        "notes", candidate, base)
+    checkpoint.publish_revision = partial(reconciler.publish_revision, "notes")
     cognition = EditingCognition()
     cognition.submit = False
     service = ConversationService(state, cognition, provider_order=("codex",), profile="balanced",
@@ -294,6 +296,70 @@ def test_git_reconcile_defers_a_conversation_exchange_refused_by_its_gate(manual
 
 def _reconcile(harness):
     return harness.commands("git", "reconcile world", 1, 42, 7)
+
+
+@pytest.mark.parametrize("error", [GitTransportError, RuntimeExecutionError, RuntimeUnavailable,
+                                  lambda message: subprocess.TimeoutExpired(message, 1)])
+def test_git_reconcile_reports_conversation_sha_when_task_publication_fails(
+    manual_reconcile, monkeypatch, error,
+):
+    with manual_reconcile() as harness:
+        _finish_manual_task(harness)
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+
+        def offline(_name):
+            assert _git("rev-parse", "main", cwd=harness.remote) == accepted
+            raise error("task publication failed")
+
+        monkeypatch.setattr(harness.commands.reconciler, "publish_repository", offline)
+        response = _reconcile(harness)
+        assert f"conversations: published {accepted}" in response
+        assert "world tasks: publication could not be confirmed" in response
+        assert "task publication failed" in response
+
+
+@pytest.mark.parametrize("mode", ["legacy", "gated", "gated-observation"])
+@pytest.mark.parametrize("observable", [True, False], ids=["visible", "unknown"])
+def test_git_reconcile_observes_a_conversation_push_with_a_lost_response(
+    manual_reconcile, monkeypatch, mode, observable,
+):
+    policy = {} if mode == "legacy" else dict(gates=[dict(argv=[sys.executable, "-c", "pass"])])
+    with manual_reconcile(legacy=mode == "legacy", **policy) as harness:
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+        pushes = []
+        observations = 0
+        push_candidate = ControllerGitTransport.push_candidate
+        fetch = ControllerGitTransport.fetch
+
+        def lose_response(transport, candidate, base):
+            assert push_candidate(transport, candidate, base)
+            pushes.append(candidate)
+            if mode != "gated-observation":
+                raise GitTransportError("push response lost")
+            return True
+
+        def observe(transport):
+            nonlocal observations
+            if pushes:
+                observations += 1
+                if not observable or (mode == "gated-observation" and observations == 1):
+                    raise GitTransportError("remote observation unavailable")
+            return fetch(transport)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(ControllerGitTransport, "push_candidate", lose_response)
+            injected.setattr(ControllerGitTransport, "fetch", observe)
+            response = _reconcile(harness)
+
+        assert _git("rev-parse", "main", cwd=harness.remote) == accepted
+        if observable:
+            assert f"conversations: published {accepted}" in response
+        else:
+            assert f"conversations: publication outcome unknown for {accepted}" in response
+        assert _reconcile(harness) == "world: nothing owed."
+        assert pushes == [accepted]
 
 
 @pytest.mark.parametrize("legacy", [True, False], ids=["legacy-world", "explicit-binding"])
@@ -479,8 +545,7 @@ def _two(tmp_path, gates=()):
     for name, checkpoint in checkpoints.items():
         checkpoint.validate_revision = lambda candidate, base, name=name: reconciler.validate_revision(
             name, candidate, base)
-        checkpoint.publish_revision = lambda candidate, base, name=name: reconciler.publish_revision(
-            name, candidate, base)
+        checkpoint.publish_revision = partial(reconciler.publish_revision, name)
     cognition = EditingCognition()
     cognition.submit = False
     service = ConversationService(state, cognition, provider_order=("codex",), profile="balanced",

@@ -30,6 +30,10 @@ from steward_harness.world.turn_checkpoint import WorldUpdatePending
 
 log = logging.getLogger(__name__)
 
+TASK_PUBLICATION_ERRORS = (
+    GitTransportError, RuntimeExecutionError, RuntimeUnavailable, subprocess.TimeoutExpired,
+)
+
 
 class RepositoryReconciler:
     """Gate and push one candidate per repository, holding its lock throughout."""
@@ -83,13 +87,21 @@ class RepositoryReconciler:
             transport.drop_candidate(candidate)
         return prepared
 
-    def publish_revision(self, name: str, candidate: str, base: str) -> bool:
+    def publish_revision(self, name: str, candidate: str, base: str, confirm_push: bool = False) -> bool:
         """Push a checked revision onto exactly `base`; True once the remote holds it."""
         transport = self.transports[name]
         try:
-            return publish(transport, self.validate_revision(name, candidate, base, retain=True))
+            tested = self.validate_revision(name, candidate, base, retain=True)
+            if confirm_push:
+                return transport.confirm_publication(candidate, lambda: publish(transport, tested))
+            return publish(transport, tested)
         finally:
-            transport.drop_candidate(candidate)
+            try:
+                transport.drop_candidate(candidate)
+            except GitTransportError as error:
+                if not confirm_push:
+                    raise
+                log.warning("Could not drop candidate %s for %s: %s", candidate, name, error)
 
     def publish_repository(self, repository_name: str) -> TaskId | None:
         """Publish this repository's oldest unpublished candidate, if any.
@@ -165,11 +177,7 @@ class RepositoryReconciler:
                 repository_name, error,
             )
             return None
-        except (
-            GitTransportError,
-            RuntimeExecutionError, RuntimeUnavailable,
-            subprocess.TimeoutExpired,
-        ) as error:
+        except TASK_PUBLICATION_ERRORS as error:
             log.error(
                 "Could not publish repository %s: %s", repository_name, error
             )
