@@ -877,12 +877,8 @@ class StewardDaemon:
             target=report_withheld_equipment, name="withheld-equipment", daemon=True,
             args=(adapters, frozenset(self.config.tool_servers), misconfigured),
         ).start()
-        # Capture existing scratch before ingress can create an integration.
-        # Removal and Git maintenance run with ordinary workers after health binds.
-        abandoned = {name: item.integration_scratch() for name, item in checkpoints.items()}
         step = self._pass(state, conversations, kernel, incidents, desk_events, checkpoint,
-                          checkpoints=checkpoints,
-                          abandoned=abandoned)
+                          checkpoints=checkpoints)
         self._start_telegram(state, conversations, commands, checkpoint.transport if checkpoint else None)
         sources = [source for source in (
             self._telegram.source if self._telegram is not None else None, desk,
@@ -967,8 +963,7 @@ class StewardDaemon:
         incidents: IncidentProbeLoop,
         desk_events: EventLog | None,
         checkpoint: WorldTurnCheckpoint | None = None,
-        *, abandoned: Mapping[str, tuple[Path, ...]] | None = None,
-        checkpoints: Mapping[str, WorldTurnCheckpoint] | None = None,
+        *, checkpoints: Mapping[str, WorldTurnCheckpoint] | None = None,
     ) -> Callable[[], None]:
         """Build the one pass over every owner this daemon is responsible for.
 
@@ -994,7 +989,6 @@ class StewardDaemon:
         """
         if checkpoints is None:
             checkpoints = {checkpoint.name: checkpoint} if checkpoint is not None else {}
-        abandoned = dict(abandoned or {})
         dispatch = kernel.dispatch
         paused = state.paused
         if self._result_dispatch is None:
@@ -1263,20 +1257,16 @@ class StewardDaemon:
             steps after it: one stuck scratch directory must not keep Git
             maintenance or native-home retirement from running for days.
             """
-            nonlocal abandoned
             failed = []
 
             def scratch() -> None:
-                nonlocal abandoned
-                remaining = {}
-                for name, checkpoint in checkpoints.items():
+                for checkpoint in checkpoints.values():
                     try:
-                        checkpoint.cleanup_integrations(abandoned.get(name, ()))
+                        checkpoint.cleanup_integrations()
                     except Busy:
                         # A turn materialising its checkout holds the world lease
-                        # for minutes. The scratch is as abandoned next hour.
-                        remaining[name] = abandoned.get(name, ())
-                abandoned = remaining
+                        # for minutes. The next pass finds the scratch again.
+                        continue
 
             steps = (
                 ("reclaim checkouts", reclaim_sessions),

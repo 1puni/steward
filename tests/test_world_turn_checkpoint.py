@@ -372,7 +372,7 @@ def test_restart_retains_only_durably_unprepared_owner_work(tmp_path: Path) -> N
     original_head = _head(world.root)
 
     restarted = _checkpoint(world, tmp_path)
-    restarted.cleanup_integrations(restarted.integration_scratch())
+    restarted.cleanup_integrations()
     resumed = restarted.checkout(workspace_id=workspace_id)
 
     assert resumed.path == turn.path
@@ -399,7 +399,7 @@ def test_startup_cleanup_removes_integration_worktree_left_after_acceptance(
     assert integration.is_dir()
 
     restarted = _checkpoint(world, tmp_path)
-    restarted.cleanup_integrations(restarted.integration_scratch())
+    restarted.cleanup_integrations()
 
     assert not integration.exists()
     assert turn.path.exists()
@@ -433,7 +433,7 @@ def test_workspace_reconciliation_reclaims_space_when_git_cleanup_cannot_write(
         return git(cwd, *args, check=check)
 
     monkeypatch.setattr(checkpoint, "_git", full_disk)
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
 
     assert not obsolete.exists()
 
@@ -498,7 +498,7 @@ def test_completed_sessions_retain_environment_and_refresh_accepted_world(tmp_pa
     (second.path / "second.svg").write_text("second")
     _finish(checkpoint, first, "first", "create first", "done")
     _finish(checkpoint, second, "second", "create second", "done")
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert first.path.exists() and second.path.exists()
     assert artifact.stat().st_ino == inode
     resumed = checkpoint.checkout(workspace_id="conversation-second")
@@ -508,7 +508,7 @@ def test_completed_sessions_retain_environment_and_refresh_accepted_world(tmp_pa
     assert (world.root / "first.svg").read_text() == "first"
     assert (world.root / "second.svg").read_text() == "revised"
     assert len(_episodes(world.root)) == 3
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert first.path.exists() and second.path.exists()
     assert artifact.read_text() == "keep this environment"
     assert artifact.stat().st_ino == inode
@@ -776,14 +776,54 @@ def test_startup_cleanup_preserves_interrupted_native_evidence(tmp_path):
                    cwd=world.root, check=True, capture_output=True)
     (integration / ".steward-native-evidence-pending").touch()
     (integration / 'native-result').write_text('not yet archived')
-    with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
-        checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
     assert (integration / 'native-result').read_text() == 'not yet archived'
     assert not (integration / ".steward-native-evidence-pending").exists()
     # Later reads still see the hold, now entirely in the worktree's Git directory.
     restarted = _checkpoint(world, tmp_path)
     with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
         restarted._remove_worktree(integration)
+
+
+def test_cleanup_finds_new_scratch_and_continues_past_a_refusal(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    checkpoint.cleanup_integrations()
+    refused = checkpoint.worktrees_root / "integration-a"
+    obsolete = checkpoint.worktrees_root / "integration-b"
+    for path in (refused, obsolete):
+        checkpoint._add_worktree(path, world.input_cursor())
+    (refused / ".steward-native-evidence-pending").touch()
+
+    checkpoint.cleanup_integrations()
+
+    assert refused.is_dir()
+    assert not obsolete.exists()
+
+
+def test_cleanup_leaves_integration_running_outside_world_lease(tmp_path):
+    world = _git_world(tmp_path / "world")
+    (world.root / "world.md").write_text("base\n")
+    _commit_all(world.root, "base")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="owner")
+    (turn.path / "world.md").write_text("candidate edit\n")
+    (world.root / "world.md").write_text("concurrent edit\n")
+    _commit_all(world.root, "concurrent")
+    checked = []
+
+    def resolve(resolution):
+        checkpoint.cleanup_integrations()
+        assert resolution.worktree.is_dir()
+        (resolution.worktree / "world.md").write_text("resolved edit\n")
+        checked.append(resolution.worktree)
+
+    checkpoint.resolve_turn = resolve
+    _finish(checkpoint, turn, "active-scratch", "save", "saved")
+
+    path, = checked
+    assert not path.exists()
+    assert (world.root / "world.md").read_text() == "resolved edit\n"
 
 
 def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
@@ -796,7 +836,7 @@ def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
     checkpoint._add_worktree(integration, world.input_cursor())
     assert (integration / marker).is_file()
 
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    checkpoint.cleanup_integrations()
 
     assert not integration.exists()
     assert (world.root / marker).is_file()

@@ -126,6 +126,7 @@ class WorldTurnCheckpoint:
         self.broker = execution_broker
         self.state = state
         self.resolve_turn = resolve_turn
+        self._active_integrations: set[Path] = set()
         created = execution_broker.run(
             ["mkdir", "-p", str(self.worktrees_root)],
             cwd=self.world.root,
@@ -136,16 +137,16 @@ class WorldTurnCheckpoint:
                 f"Agent could not create world-turn worktree root: {self.worktrees_root}"
             )
 
-    def integration_scratch(self) -> tuple[Path, ...]:
-        """Snapshot abandoned paths before the daemon starts another integration."""
-        return tuple(path for path in self.broker.child_directories(self.worktrees_root)
-                     if path.name.startswith("integration-"))
-
-    def cleanup_integrations(self, abandoned: tuple[Path, ...]) -> None:
-        """Remove only scratch identified before this daemon started accepting work."""
+    def cleanup_integrations(self) -> None:
+        """Reclaim inactive integration checkouts, including those left since startup."""
         with self.lease:
-            for path in abandoned:
-                self._remove_worktree(path)
+            for path in sorted(self.broker.child_directories(self.worktrees_root)):
+                if not path.name.startswith("integration-") or path in self._active_integrations:
+                    continue
+                try:
+                    self._remove_worktree(path)
+                except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    log.warning("integration scratch %s retained: %s", path, error)
             # Removal falls back to deleting the checkout when Git cannot write
             # its administrative files on a full disk. Prune stale registrations
             # after space has been reclaimed.
@@ -247,7 +248,8 @@ class WorldTurnCheckpoint:
                           input_text="".join(f"{entry}\0" for entry in held))
             self._git(path, "checkout-index", "--all", "--index", timeout=MATERIALIZE_SECONDS)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
-            self._remove_worktree(path)
+            # This checkout never reached a native writer.
+            self._delete_worktree(path)
             self._git(self.world.root, "worktree", "prune", check=False)
             raise WorldUpdatePending(f"world checkout {path.name} was not built: {error}") from error
 
@@ -426,6 +428,7 @@ class WorldTurnCheckpoint:
                     return finalize()
                 integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
                 self._add_worktree(integration, row["candidate_sha"])
+                self._active_integrations.add(integration)
             try:
                 error = reconcile_git(
                     integration, head, event_id, broker=self.broker,
@@ -457,7 +460,7 @@ class WorldTurnCheckpoint:
                         self._forget_integration(event_id)
                     return finalize()
             finally:
-                self._remove_worktree(integration)
+                self._finish_integration(integration)
         raise WorldUpdatePending(f"world moved during reconciliation of {event_id}; candidate retained")
 
     def converge(self) -> str | None:
@@ -496,6 +499,7 @@ class WorldTurnCheckpoint:
                     integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
                     self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
                               timeout=MATERIALIZE_SECONDS)
+                    self._active_integrations.add(integration)
                 try:
                     error = merge_git(integration, remote, "world-remote", broker=self.broker,
                                       resolve_turn=self.resolve_turn)
@@ -509,7 +513,7 @@ class WorldTurnCheckpoint:
                         head = merged
                         break
                 finally:
-                    self._remove_worktree(integration)
+                    self._finish_integration(integration)
         else:
             raise WorldUpdatePending("world moved while taking in its remote; retried next pass")
         if head == remote:
@@ -599,15 +603,28 @@ class WorldTurnCheckpoint:
             index += 1
         return paths
 
+    def _finish_integration(self, path: Path) -> None:
+        try:
+            self._remove_worktree(path)
+        finally:
+            self._active_integrations.remove(path)
+
     def _remove_worktree(self, path: Path) -> None:
         if not self.broker.path_exists(path):
             return
+        self._verify_workspace(path)
         if evidence_pending(self.broker, path):
             raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
+        self._delete_worktree(path)
+
+    def _delete_worktree(self, path: Path) -> None:
         self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
-        self.broker.run([self.broker.python_executable, "-I", "-c",
-            "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(path)],
-            cwd=self.world.root, timeout=30)
+        if self.broker.path_exists(path):
+            self.broker.run([self.broker.python_executable, "-I", "-c",
+                "import shutil,sys; shutil.rmtree(sys.argv[1])", str(path)],
+                cwd=self.world.root, timeout=30).check_returncode()
+        if self.broker.path_exists(path):
+            raise WorldUpdatePending(f"checkout {path.name} could not be removed")
 
     def _git(
         self, cwd: Path, *args: str, check: bool = True, input_text: str | None = None,

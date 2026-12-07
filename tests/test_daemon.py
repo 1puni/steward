@@ -1452,7 +1452,7 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
         monkeypatch.setattr(daemon_module, name, lambda *args, **kwargs: None)
     daemon = StewardDaemon(config, tmp_path / "steward.yaml")
     checkpoint = SimpleNamespace(name="world", cleanup_integrations=cleanup, world=SimpleNamespace(root=tmp_path),
-                                 lease=None, transport=None, integration_scratch=lambda: ())
+                                 lease=None, transport=None)
     class Retaining(_Inline):
         def submit(self, attempt, work) -> bool:
             accepted = Dispatch.submit(self, attempt, work)
@@ -1469,16 +1469,15 @@ def _retention_pass(tmp_path, monkeypatch, cleanup, prune_tasks=lambda runner: N
     state.tasks.sync = lambda: None
     service = object.__new__(ConversationService)
     service._state = state
-    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint,
-                        abandoned={"world": (tmp_path / "integration-old",)})
+    step = daemon._pass(state, service, kernel, SimpleNamespace(), None, checkpoint)
     return daemon, state, clock, ran, dispatch.ran, step
 
 
 def test_a_world_lease_held_by_a_checkout_never_ends_the_controller_or_holds_retention(tmp_path, monkeypatch):
     """A turn materialising a 3.6 GB checkout holds the world lease for minutes, routinely."""
     asked = []
-    def cleanup(scratch):
-        asked.append(scratch)
+    def cleanup():
+        asked.append(clock.now)
         if len(asked) == 1:
             raise Busy("world lease is held")
     daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, cleanup)
@@ -1487,11 +1486,10 @@ def test_a_world_lease_held_by_a_checkout_never_ends_the_controller_or_holds_ret
     assert state.attempts.last("workspace-retention") is None and reports(state) == []
     clock.now += 3600
     step()
-    # The scratch that could not be removed is still the next hour's to remove.
-    assert asked == [(tmp_path / "integration-old",)] * 2 and ran == ["reclaim"] * 2
+    assert len(asked) == 2 and ran == ["reclaim"] * 2
     clock.now += 3600
     step()
-    assert asked[-1] == ()
+    assert len(asked) == 3
 
 
 def test_a_failing_retention_step_is_retried_hourly_said_once_and_never_stops_the_others(tmp_path, monkeypatch):
@@ -1500,7 +1498,7 @@ def test_a_failing_retention_step_is_retried_hourly_said_once_and_never_stops_th
     def broken(runner):
         raise OSError("worktree registry unreadable")
     daemon, state, clock, ran, owners, step = _retention_pass(
-        tmp_path, monkeypatch, lambda scratch: None, prune_tasks=broken)
+        tmp_path, monkeypatch, lambda: None, prune_tasks=broken)
     maintained = []
     monkeypatch.setattr(daemon_module, "maintain_git", lambda *args, **kwargs: maintained.append(1))
     # The ledger reads the same clock, so its backoff is measured in the test's hours.
@@ -1542,7 +1540,7 @@ def test_a_backed_off_retention_is_asked_for_again_on_the_next_poll_not_an_hour_
     def locked(runner):
         raise sqlite3.OperationalError("database is locked")
     daemon, state, clock, ran, owners, step = _retention_pass(
-        tmp_path, monkeypatch, lambda scratch: None, prune_tasks=locked)
+        tmp_path, monkeypatch, lambda: None, prune_tasks=locked)
     monkeypatch.setattr(attempts_module, "time", daemon_module.time)
     step()
     # A locked database is a failed step, not a fault that holds retention for a day.
@@ -1615,7 +1613,7 @@ def test_topics_handles_missing_configuration_and_non_forum_chat(tmp_path):
 
 def test_the_pass_packs_the_world_under_its_lease_not_by_gc_thresholds(tmp_path, monkeypatch):
     import steward_harness.daemon as daemon_module
-    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, lambda scratch: None)
+    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, lambda: None)
     maintained = []
     monkeypatch.setattr(daemon_module, "maintain_git", lambda *args: maintained.append(args))
     step()
@@ -1629,7 +1627,7 @@ def test_the_pass_bounds_only_a_separate_execution_identitys_uv_cache(tmp_path, 
     import steward_harness.daemon as daemon_module
     capped = []
     monkeypatch.setattr(daemon_module, "cap_uv_cache", lambda broker, limit: capped.append(limit))
-    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, lambda scratch: None)
+    daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, lambda: None)
     step()
     assert ran == ["reclaim"] and capped == []
     execution = daemon.config.execution.model_copy(update={"user": "steward"})
