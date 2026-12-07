@@ -370,7 +370,7 @@ the external system actually serves.
 | `/rhythm run <name>` | Request one extra run of that rhythm's procedure over the current input |
 | `/rhythm pause <name>` / `/rhythm resume <name>` | Stop or resume admitting runs of one rhythm; a run in flight finishes |
 | `/git retarget <id> <repo>` | Move never-started work to another managed repository |
-| `/git reconcile <repo>` | Publish whatever that repository owes, now |
+| `/git reconcile <repo>` | Exchange conversation checkpoints and attempt to publish at most one task |
 | `/git target <name>` | Converge a configured target and report the external observation |
 | `/pause`, `/resume` | Stop or resume taking on new work |
 | `/topics` | Identify this conversation and open a configured Telegram topic ([navigation limits](kernel-contract.md#telegram-ingress)) |
@@ -380,6 +380,19 @@ the external system actually serves.
 | `/model_family [provider]` | Inspect or switch the steward conversation's provider |
 | `/clear` | Start a fresh ordinary conversation generation |
 | `/cancel` | Request native interruption of the active conversation turn, followed by bounded containment |
+
+`/git reconcile <repo>` exchanges conversation checkpoints first, then checks
+for eligible tasks where the repository accepts them. The command makes at
+most one task publication attempt and reports the remaining candidates from
+its initial selection and any task locks it skipped. A partial reply can
+report a published SHA alongside a busy or failed operation. If a
+conversation push loses its response, the reply reports the outcome as
+unknown unless a remote observation confirms the SHA. The task publication
+check can confirm it when the branch it observes contains that commit.
+
+If the local and remote histories have diverged, the exchange joins them in a
+merge. The accepted conversation SHA stays in the merge's ancestry, and the
+reply reports the merge SHA once publication is confirmed.
 
 From the host, `steward task add --config C --repository R --title T --owner
 telegram:N --brief-file F [--priority P]` files an operator task; see [operator

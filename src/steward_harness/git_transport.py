@@ -50,6 +50,14 @@ class GitTransportInterrupted(GitTransportError):
     """
 
 
+class GitPushUnconfirmed(GitTransportError):
+    """A push may have landed, but the remote has not confirmed the revision."""
+
+    def __init__(self, candidate: str) -> None:
+        super().__init__(f"publication outcome unknown for {candidate}")
+        self.candidate = candidate
+
+
 class ControllerGitTransport:
     """Fetch remote truth into one controller-owned bare object store."""
 
@@ -396,6 +404,18 @@ class ControllerGitTransport:
             return True
         raise GitTransportError(f"controller Git push received no ref status: "
                                 f"{redact_command_output(result.stderr)}")
+
+    def confirm_publication(self, candidate: str, push: Callable[[], bool]) -> bool:
+        """Recover an ambiguous push for the operator by observing the remote once more."""
+        try:
+            return push()
+        except GitTransportError as error:
+            try:
+                if self._contains(candidate, self.fetch()):
+                    return True
+            except GitTransportError:
+                pass
+            raise GitPushUnconfirmed(candidate) from error
 
     def candidate_ref(self, tested_sha: str) -> str:
         """The ref that keeps an imported candidate reachable until it is pushed."""

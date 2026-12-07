@@ -305,7 +305,7 @@ Start from [the minimal config](config/steward.minimal.yaml); the
 | `/task cancel <id> [more ids] :: [reason]` | Withdraw work |
 | `/task priority <id> <n>` | Reprioritise inactive work |
 | `/rhythm list`, `/rhythm run <id>` | Inspect rhythms, or request a run now |
-| `/git reconcile <repo>` | Publish whatever this repository owes, now |
+| `/git reconcile <repo>` | Exchange conversation checkpoints and attempt to publish at most one task. [Reply details](docs/ongoing-work.md#the-controls-you-have) |
 | `/git target <name>` | Converge a target and report what was observed |
 | `/git retarget <task> <repo>` | Move never-started work to another repository |
 

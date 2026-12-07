@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from functools import partial
 from typing import cast
 from itertools import chain
 from pathlib import Path
@@ -19,7 +20,7 @@ from steward_harness.attempts import Attempt, Held, Outcome, unreachable
 from steward_harness.retention import (
     cap_uv_cache, maintain_git, prune_tasks, prune_world_sessions, retire_native_homes,
 )
-from steward_harness.repository_reconciler import RepositoryReconciler
+from steward_harness.repository_reconciler import TASK_PUBLICATION_ERRORS, RepositoryReconciler
 from steward_harness.cognition import Cognition, CognitionRequest
 from steward_harness.config.schema import (
     StewardConfig,
@@ -30,6 +31,7 @@ from steward_harness.inbox import EventLog, InboundMessage, Inbox, InboxDrain, S
 from steward_harness.git import controller_git_dir, redact_command_output
 from steward_harness.git_transport import (
     ControllerGitTransport,
+    GitPushUnconfirmed,
     GitTransportError,
     controller_transport,
 )
@@ -194,6 +196,7 @@ class KernelCommands:
         transports: Mapping[str, ControllerGitTransport],
         broker: UntrustedExecutionBroker,
         *,
+        checkpoints: Mapping[str, WorldTurnCheckpoint] | None = None,
         procedures: Procedures | None = None,
         targets: Targets | None = None,
     ) -> None:
@@ -203,6 +206,8 @@ class KernelCommands:
         self.reconciler = reconciler
         self.transports = dict(transports)
         self.broker = broker
+        self.checkpoints = {name: checkpoint for name, checkpoint in (checkpoints or {}).items()
+                            if checkpoint.transport is not None}
         self.procedures = procedures or Procedures(config, state, transports)
         self.targets = targets or Targets(config, state, transports, self.procedures)
 
@@ -526,23 +531,65 @@ class KernelCommands:
             except (LookupError, RuntimeError, ValueError) as error:
                 return f"⚠️ {error}"
             return f"🔀 Retargeted {task.task_id} to {task.repository}."
-        repository = self.config.repositories.get(name)
-        if repository is None:
+        if name not in self.config.repositories:
             return f"Unknown repository {name!r}."
         if verb == "reconcile" and not rest:
-            if name not in self.config.task_repositories:
-                return f"{name} does not take tasks."
-            # The operator is a driver like any other, and this runs on the
-            # Telegram thread, beside the pass. It takes the same lock.
-            try:
-                with repository_lease(self.state, name):
-                    landed = self.reconciler.publish_repository(name)
-            except Busy:
-                return f"⏳ {name} is already being published; it will finish on its own."
-            if landed is None:
-                return f"{name}: {self.reconciler.last_outcome.get(name, 'publication deferred')}"
-            return f"🧾 Landed {landed} on {repository.default_branch}."
+            return self._reconcile_repository(name)
         return usage
+
+    def _reconcile_repository(self, name: str) -> str:
+        checkpoint = self.checkpoints.get(name)
+        takes_tasks = name in self.config.task_repositories
+        if checkpoint is None and not takes_tasks:
+            return f"{name}: nothing owed."
+        results = []
+        published = None
+        unconfirmed = None
+        task_results = []
+        # Manual publication runs beside the pass and shares its repository lease.
+        try:
+            with repository_lease(self.state, name):
+                if checkpoint is not None:
+                    try:
+                        published = checkpoint.converge(confirm_push=True)
+                    except Busy:
+                        results.append(f"⏳ {name}: conversation exchange is busy.")
+                    except GitPushUnconfirmed as error:
+                        unconfirmed = error
+                    except (Held, *OPERATIONAL) as error:
+                        results.append(f"{name}: conversation exchange deferred. {deferral_cause(error)}")
+                if takes_tasks:
+                    try:
+                        self.reconciler.publish_repository(name)
+                    except Busy:
+                        task_results.append("Task store lease is busy.")
+                    except TASK_PUBLICATION_ERRORS as error:
+                        task_results.append(f"Publication check failed. {deferral_cause(error)}")
+                    outcome = self.reconciler.last_outcome.get(name, "nothing owed")
+                    if outcome != "nothing owed":
+                        task_results.append(outcome)
+                    if unconfirmed is not None:
+                        # The task path may already have observed the conversation commit.
+                        try:
+                            if self.transports[name].published_contains(unconfirmed.candidate):
+                                published = unconfirmed.candidate
+                        except GitTransportError:
+                            pass  # An unreadable mirror leaves the outcome unknown.
+                if published:
+                    results.append(f"🧾 {name} conversations: published {published}.")
+                elif unconfirmed is not None:
+                    results.append(f"{name} conversations: {unconfirmed}.")
+                if task_results:
+                    results.append(f"{name} tasks: {' '.join(task_results)}")
+        except Busy:
+            operations = []
+            if checkpoint is not None:
+                operations.append("conversation exchange")
+            if takes_tasks:
+                operations.append("task publication")
+            return (f"⏳ {name}: {' and '.join(operations)} blocked because the repository lease is busy. "
+                    f"Retry /git reconcile {name}.")
+        return "\n".join(results) or f"{name}: nothing owed."
 
     def _adapter(
         self,
@@ -803,8 +850,7 @@ class StewardDaemon:
                 # Turns meet the same gates and reviews as the repository's tasks.
                 item.validate_revision = lambda candidate, base, name=name: reconciler.validate_revision(
                     name, candidate, base)
-                item.publish_revision = lambda candidate, base, name=name: reconciler.publish_revision(
-                    name, candidate, base)
+                item.publish_revision = partial(reconciler.publish_revision, name)
         tasks = TaskRunner(
             state=state,
             repositories={name: self.config.repositories[name] for name in transports},
@@ -838,7 +884,7 @@ class StewardDaemon:
             reconciler,
             transports,
             self.broker,
-            procedures=procedures, targets=targets,
+            checkpoints=checkpoints, procedures=procedures, targets=targets,
         )
         desk = self._desk(conversations)
 

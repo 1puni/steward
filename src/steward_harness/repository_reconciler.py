@@ -30,6 +30,10 @@ from steward_harness.world.turn_checkpoint import WorldUpdatePending
 
 log = logging.getLogger(__name__)
 
+TASK_PUBLICATION_ERRORS = (
+    GitTransportError, RuntimeExecutionError, RuntimeUnavailable, subprocess.TimeoutExpired,
+)
+
 
 class RepositoryReconciler:
     """Gate and push one candidate per repository, holding its lock throughout."""
@@ -83,21 +87,29 @@ class RepositoryReconciler:
             transport.drop_candidate(candidate)
         return prepared
 
-    def publish_revision(self, name: str, candidate: str, base: str) -> bool:
+    def publish_revision(self, name: str, candidate: str, base: str, confirm_push: bool = False) -> bool:
         """Push a checked revision onto exactly `base`; True once the remote holds it."""
         transport = self.transports[name]
         try:
-            return publish(transport, self.validate_revision(name, candidate, base, retain=True))
+            tested = self.validate_revision(name, candidate, base, retain=True)
+            if confirm_push:
+                return transport.confirm_publication(candidate, lambda: publish(transport, tested))
+            return publish(transport, tested)
         finally:
-            transport.drop_candidate(candidate)
+            try:
+                transport.drop_candidate(candidate)
+            except GitTransportError as error:
+                if not confirm_push:
+                    raise
+                log.warning("Could not drop candidate %s for %s: %s", candidate, name, error)
 
     def publish_repository(self, repository_name: str) -> TaskId | None:
         """Publish this repository's oldest unpublished candidate, if any.
 
         The caller holds the repository lock. Returns the task that landed, or
-        ``None`` when nothing was owed, the candidate failed its gates, or the
-        remote moved first — all three of which leave the branches saying what
-        is still true, so the next tick asks again and needs nothing carried.
+        ``None`` when no candidate landed. The operator's report in
+        ``last_outcome`` includes skipped candidates and the unattempted tail of
+        the initial selection, even if publication raises.
         """
         repository = self.repositories.get(repository_name)
         transport = self.transports.get(repository_name)
@@ -121,26 +133,47 @@ class RepositoryReconciler:
                     f"{task.task_id}: {task.status.value}" + (f" ({task.reason})" if task.reason else "")
                     for task in outstanding)
             return None
-        base = transport.sync_remote_to_agent(repository.path, self.broker)
-        for task in publishable:
-            lock = task_lock(self.state.tasks.locks_root, task.task_id)
-            try:
-                lock.acquire()
-            except Busy:
-                continue
-            try:
-                # A retry owes a new slice even if its old tip says idle.
-                task = self.state.tasks.get(task.task_id)
-                if not task.publishable or not task.tip:
+        self.last_outcome[repository_name] = ""
+        remaining = iter(publishable)
+        busy_tasks = []
+        held_tasks = []
+        attempted = None
+        try:
+            base = transport.sync_remote_to_agent(repository.path, self.broker)
+            for task in remaining:
+                lock = task_lock(self.state.tasks.locks_root, task.task_id)
+                try:
+                    lock.acquire()
+                except Busy:
+                    busy_tasks.append(str(task.task_id))
                     continue
-                attempt = Attempt(f"publish:{task.task_id}", f"{task.tip}:{base}")
-                if not self.state.attempts.due(attempt):
-                    self.last_outcome[repository_name] = (
-                        f"{task.task_id}: publication held until the task or {transport.branch} moves")
-                    continue
-                return self._publish_task(task, repository, transport, task.tip, base, attempt)
-            finally:
-                lock.release()
+                try:
+                    # A retry owes a new slice even if its old tip says idle.
+                    task = self.state.tasks.get(task.task_id)
+                    if not task.publishable or not task.tip:
+                        continue
+                    attempt = Attempt(f"publish:{task.task_id}", f"{task.tip}:{base}")
+                    if not self.state.attempts.due(attempt):
+                        held_tasks.append(str(task.task_id))
+                        continue
+                    attempted = task.task_id
+                    return self._publish_task(task, repository, transport, task.tip, base, attempt)
+                finally:
+                    lock.release()
+        except (Busy, *TASK_PUBLICATION_ERRORS):
+            if attempted is not None and not self.last_outcome[repository_name]:
+                self.last_outcome[repository_name] = f"Attempted task: {attempted}"
+            raise
+        finally:
+            details = [self.last_outcome[repository_name]]
+            if busy_tasks:
+                details.append(f"Task lock busy for {', '.join(busy_tasks)}")
+            if held_tasks:
+                details.append(f"Publication held on the current input for {', '.join(held_tasks)}")
+            unattempted = ", ".join(str(task.task_id) for task in remaining)
+            if unattempted:
+                details.append(f"Initial candidates not attempted: {unattempted}")
+            self.last_outcome[repository_name] = ". ".join(filter(None, details)) or "publication deferred"
         return None
 
     def publish_one(self, repository_name: str) -> TaskId | tuple[Outcome, str] | None:
@@ -157,11 +190,7 @@ class RepositoryReconciler:
                 repository_name, error,
             )
             return None
-        except (
-            GitTransportError,
-            RuntimeExecutionError, RuntimeUnavailable,
-            subprocess.TimeoutExpired,
-        ) as error:
+        except TASK_PUBLICATION_ERRORS as error:
             log.error(
                 "Could not publish repository %s: %s", repository_name, error
             )

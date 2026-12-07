@@ -110,7 +110,7 @@ class WorldTurnCheckpoint:
         transport: ControllerGitTransport | None = None,
         name: str = "world",
         validate_revision: Callable[[str, str], object] | None = None,
-        publish_revision: Callable[[str, str], bool] | None = None,
+        publish_revision: Callable[[str, str, bool], bool] | None = None,
     ) -> None:
         self.world = world
         # The repository this checkpoint accepts for: its exchange with the
@@ -468,7 +468,7 @@ class WorldTurnCheckpoint:
                 self._remove_worktree(integration)
         raise WorldUpdatePending(f"world moved during reconciliation of {event_id}; candidate retained")
 
-    def converge(self) -> str | None:
+    def converge(self, *, confirm_push: bool = False) -> str | None:
         """Take in what other writers pushed to the world's remote, then publish.
 
         The remote is one more concurrent writer. Its commits join the world
@@ -525,11 +525,15 @@ class WorldTurnCheckpoint:
             return None
         with self.state.attempts.attempting(Attempt(f"{self.name}:publish", f"{head}:{remote}")):
             if self.publish_revision is not None:
-                published = self.publish_revision(head, remote)
+                published = self.publish_revision(head, remote, confirm_push)
             else:
                 self.transport.fetch_from_agent(self.world.root, self.broker,
                                                 f"+{head}:refs/steward/world/published")
-                published = self.transport.push_candidate(head, remote)
+                if confirm_push:
+                    published = self.transport.confirm_publication(
+                        head, lambda: self.transport.push_candidate(head, remote))
+                else:
+                    published = self.transport.push_candidate(head, remote)
             if not published:
                 if self.transport.fetch() != remote:
                     raise WorldUpdatePending("world remote moved during publication; retried next pass")
