@@ -386,8 +386,9 @@ for eligible tasks where the repository accepts them. The command makes at
 most one task publication attempt and reports eligible tasks still waiting
 and any task locks it skipped. A partial reply can report a published SHA
 alongside a busy or failed operation. If a conversation push loses its
-response and a fresh remote observation cannot confirm the SHA, the reply
-reports the outcome as unknown.
+response, the reply reports the outcome as unknown unless a remote
+observation confirms the SHA. The task publication check can confirm it
+when the branch it observes contains that commit.
 
 If the local and remote histories have diverged, the exchange joins them in a
 merge. The accepted conversation SHA stays in the merge's ancestry, and the

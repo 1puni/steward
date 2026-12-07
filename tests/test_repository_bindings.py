@@ -362,6 +362,52 @@ def test_git_reconcile_observes_a_conversation_push_with_a_lost_response(
         assert pushes == [accepted]
 
 
+@pytest.mark.parametrize("delivered", [True, False], ids=["descendant", "unrelated"])
+def test_git_reconcile_checks_conversation_ancestry_after_task_publication(
+    manual_reconcile, monkeypatch, delivered,
+):
+    with manual_reconcile(gates=[dict(argv=[sys.executable, "-c", "pass"])]) as harness:
+        base = _git("rev-parse", "main", cwd=harness.remote)
+        task_id = _finish_manual_task(harness)
+        _turn(harness.conversations, "manual")
+        accepted = _git("rev-parse", "HEAD", cwd=harness.checkout)
+        pushes = []
+        observations = []
+        push_candidate = ControllerGitTransport.push_candidate
+        fetch = ControllerGitTransport.fetch
+
+        def push(transport, candidate, expected_base):
+            pushes.append((candidate, expected_base))
+            if candidate == accepted and not delivered:
+                return False
+            return push_candidate(transport, candidate, expected_base)
+
+        def observe(transport):
+            if pushes and len(observations) < 2:
+                observations.append(None)
+                raise GitTransportError("remote observation unavailable")
+            tip = fetch(transport)
+            if pushes:
+                observations.append(tip)
+            return tip
+
+        monkeypatch.setattr(ControllerGitTransport, "push_candidate", push)
+        monkeypatch.setattr(ControllerGitTransport, "fetch", observe)
+        response = _reconcile(harness)
+
+        tip = _git("rev-parse", "main", cwd=harness.remote)
+        task_base = accepted if delivered else base
+        assert _git("rev-parse", "main^", cwd=harness.remote) == task_base
+        assert f"{task_id}: published {tip}" in response
+        assert pushes == [(accepted, base), (tip, task_base)]
+        assert observations == [None, None, task_base, task_base, tip]
+        if delivered:
+            assert f"conversations: published {accepted}" in response
+            assert "outcome unknown" not in response
+        else:
+            assert f"conversations: publication outcome unknown for {accepted}" in response
+
+
 @pytest.mark.parametrize("legacy", [True, False], ids=["legacy-world", "explicit-binding"])
 def test_git_reconcile_retries_the_operations_blocked_by_the_repository_lease(manual_reconcile, legacy):
     with manual_reconcile(legacy=legacy) as harness:

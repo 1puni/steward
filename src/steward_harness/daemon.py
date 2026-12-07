@@ -543,6 +543,9 @@ class KernelCommands:
         if checkpoint is None and not takes_tasks:
             return f"{name}: nothing owed."
         results = []
+        published = None
+        unconfirmed = None
+        task_results = []
         # Manual publication runs beside the pass and shares its repository lease.
         try:
             with repository_lease(self.state, name):
@@ -552,14 +555,10 @@ class KernelCommands:
                     except Busy:
                         results.append(f"⏳ {name}: conversation exchange is busy.")
                     except GitPushUnconfirmed as error:
-                        results.append(f"{name} conversations: {error}.")
+                        unconfirmed = error
                     except (Held, *OPERATIONAL) as error:
                         results.append(f"{name}: conversation exchange deferred. {deferral_cause(error)}")
-                    else:
-                        if published:
-                            results.append(f"🧾 {name} conversations: published {published}.")
                 if takes_tasks:
-                    task_results = []
                     try:
                         self.reconciler.publish_repository(name)
                     except Busy:
@@ -569,8 +568,19 @@ class KernelCommands:
                     outcome = self.reconciler.last_outcome.get(name, "nothing owed")
                     if outcome != "nothing owed":
                         task_results.append(outcome)
-                    if task_results:
-                        results.append(f"{name} tasks: {' '.join(task_results)}")
+                    if unconfirmed is not None:
+                        # The task path may already have observed the conversation commit.
+                        try:
+                            if self.transports[name].published_contains(unconfirmed.candidate):
+                                published = unconfirmed.candidate
+                        except GitTransportError:
+                            pass  # An unreadable mirror leaves the outcome unknown.
+                if published:
+                    results.append(f"🧾 {name} conversations: published {published}.")
+                elif unconfirmed is not None:
+                    results.append(f"{name} conversations: {unconfirmed}.")
+                if task_results:
+                    results.append(f"{name} tasks: {' '.join(task_results)}")
         except Busy:
             operations = []
             if checkpoint is not None:
