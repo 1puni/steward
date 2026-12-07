@@ -24,7 +24,7 @@ from steward_harness.state import StateDatabase
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Lease
 from steward_harness.world.turn_checkpoint import (
-    STALE_INDEX_LOCK_MINUTES, WorldTurnCheckpoint, WorldUpdatePending,
+    STALE_INDEX_LOCK_MINUTES, WorldContentConflict, WorldTurnCheckpoint, WorldUpdatePending,
 )
 
 
@@ -149,7 +149,7 @@ def _finish(checkpoint, turn, event, user, reply):
         provider_session_id=None,
         profile="balanced",
     )
-    checkpoint.apply(
+    return checkpoint.apply(
         event_id,
         lambda: state.accept_turn(event_id),
     )
@@ -291,6 +291,36 @@ def test_finish_rebases_past_a_concurrent_non_conflicting_commit(
     episodes = _episodes(world.root)
     assert len(episodes) == 1
     assert episodes[0]["user"] == "hi"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_apply_preserves_its_outcome_when_scratch_cleanup_fails(tmp_path, monkeypatch, conflict):
+    world = _git_world(tmp_path / "world")
+    (world.root / "note.md").write_text("base\n")
+    _commit_all(world.root, "base")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="owner")
+    (turn.path / "note.md").write_text("candidate\n")
+    concurrent_path = "note.md" if conflict else "other.md"
+    (world.root / concurrent_path).write_text("concurrent\n")
+    _commit_all(world.root, "concurrent")
+
+    def refuse_removal(path):
+        raise OSError("simulated checkout removal failure")
+
+    monkeypatch.setattr(checkpoint, "_remove_worktree", refuse_removal)
+    if conflict:
+        with pytest.raises(WorldContentConflict, match="world content conflict"):
+            _finish(checkpoint, turn, "apply", "hi", "hello")
+        assert (world.root / "note.md").read_text() == "concurrent\n"
+    else:
+        receipt = _finish(checkpoint, turn, "apply", "hi", "hello")
+        assert receipt["state"] == "completed"
+        assert (world.root / "note.md").read_text() == "candidate\n"
+    path, = checkpoint.worktrees_root.glob("integration-*")
+    notice, = [receipt for receipt in checkpoint.state.pending_result_receipts()
+               if ":integration-scratch:" in receipt["source_key"]]
+    assert path.name in notice["reply"] and "simulated checkout removal failure" in notice["reply"]
 
 
 @pytest.mark.parametrize("filename", ["shared.md", "memories/glm/MEMORY.md"])

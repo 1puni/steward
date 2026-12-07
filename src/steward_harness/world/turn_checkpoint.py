@@ -620,6 +620,8 @@ class WorldTurnCheckpoint:
     def _finish_integration(self, path: Path) -> None:
         try:
             self._remove_worktree(path)
+        except _SCRATCH_FAILURES as error:
+            self._report_scratch_failure(path, error)
         finally:
             self._active_integrations.remove(path)
 

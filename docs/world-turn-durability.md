@@ -166,6 +166,7 @@ retain the recovered records before the hold is cleared and the checkout
 is removed. Those refs are part of the local Git store and its backup. A
 failed cleanup leaves that path available for the next pass and sends an
 operator notice through the attempt ledger once for that path and cause.
+Cleanup reports independently of the apply or convergence outcome.
 
 Cancellation cannot erase applied world edits. It does not withdraw an independently admitted task. Clearing a session must not orphan its prepared update. Dirty or
 unrelated operator work is not permission to reset the world.
