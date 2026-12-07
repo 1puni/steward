@@ -106,7 +106,7 @@ def _result_summary(event: Mapping[str, Any]) -> str:
     return ", ".join(parts) or "an empty result event"
 
 
-def _declines_turn(message: str) -> bool:
+def _declines_turn(provider: str, message: str) -> bool:
     """Whether Claude is declining this turn rather than failing at it.
 
     An expired sign-in or exhausted quota says nothing about the work: another
@@ -121,7 +121,14 @@ def _declines_turn(message: str) -> bool:
     and if nobody can take it the lifecycle still reports every provider's own
     words rather than one provider's raw message.
     """
-    text = message.casefold()
+    text = message.strip().casefold()
+    if (
+        provider == "glm"
+        and text.startswith("api error: request rejected (429)")
+        and "[1308]" in text
+        and "usage limit reached" in text
+    ):
+        return True
     return any(
         marker in text
         for marker in (
@@ -317,7 +324,7 @@ class _ClaudeLifecycle:
         here or fails, and is never replayed from scratch by someone else.
         """
         text = f"{self.provider}: {message}"[:_MAX_RESPONSE_CHARS]
-        if _declines_turn(message) and not self._acted:
+        if _declines_turn(self.provider, message) and not self._acted:
             return RuntimeUnavailable(text)
         return RuntimeExecutionError(text, session_id=self.session_id)
 
