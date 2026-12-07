@@ -133,6 +133,8 @@ automatic rollback. The file is read-only so a rolled-back provider cannot
 open an outstanding hold for writing and then clear it after a throttled
 capture. Keep the native homes, per-worktree Git directories and
 `refs/steward/native-evidence/*` in the rollback snapshot.
+Coordinate upgrade and rollback for controllers sharing a worktree root.
+The earlier release cannot acquire Stage A's scratch locks.
 
 Inventory existing checkouts at the quiescent boundary, including
 integration scratch, retained owner and task checkouts, and registrations
