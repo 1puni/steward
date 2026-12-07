@@ -166,6 +166,8 @@ checkpoint, rotating past refusals. A lock on each scratch directory
 coordinates active integrations and cleanup across controllers. Verification,
 recovery and deletion leave the world lease available. Recovery has a
 45-second broker deadline per path, independent of the storage-short worker.
+File removal has a 30-second deadline and keeps the gitfile for retry until
+the files have been reclaimed.
 It captures known homes through temporary indexes and pins checkout and index
 versions, including conflict stages, under local
 `refs/steward/native-evidence/*`. Each update compares against the previous

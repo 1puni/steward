@@ -57,6 +57,25 @@ _SCRATCH_BATCH = 3
 _SCRATCH_GIT_SECONDS = 5
 _SCRATCH_RECOVERY_SECONDS = 45
 _SCRATCH_DELETE_SECONDS = 30
+_EMPTY_SCRATCH = """
+import os, shutil, stat, sys
+try:
+    root = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in os.listdir(root):
+            if name == ".git":
+                continue
+            mode = os.stat(name, dir_fd=root, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                shutil.rmtree(name, dir_fd=root)
+            else:
+                os.unlink(name, dir_fd=root)
+    finally:
+        os.close(root)
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(error.errno or 1)
+"""
 
 
 @contextmanager
@@ -696,15 +715,20 @@ class WorldTurnCheckpoint:
             self._delete_worktree(path)
 
     def _delete_worktree(self, path: Path) -> None:
+        if not self.broker.path_exists(path):
+            return
         removal = ("worktree", "remove", "--force", str(path))
-        result = self._git(self.world.root, *removal, check=False, timeout=_SCRATCH_DELETE_SECONDS)
+        if self.broker.path_exists(path / ".git"):
+            lock = self._git(path, "rev-parse", "--path-format=absolute", "--git-path", "locked",
+                             timeout=_SCRATCH_GIT_SECONDS).stdout.strip()
+            if self.broker.path_exists(Path(lock)):
+                raise WorldUpdatePending(f"worktree registration is locked: {path.name}")
+        # Reclaim the files first and keep the gitfile until Git removes the
+        # registration. A timed-out erase can still be verified on retry.
+        self.broker.run([self.broker.python_executable, "-I", "-c", _EMPTY_SCRATCH, str(path)],
+                        cwd=self.world.root, timeout=_SCRATCH_DELETE_SECONDS).check_returncode()
+        self._git(self.world.root, *removal, check=False, timeout=_SCRATCH_GIT_SECONDS)
         if self.broker.path_exists(path):
-            if self.broker.path_exists(path / ".git"):
-                lock = self._git(path, "rev-parse", "--path-format=absolute", "--git-path", "locked",
-                                 timeout=_SCRATCH_GIT_SECONDS).stdout.strip()
-                if self.broker.path_exists(Path(lock)):
-                    result.check_returncode()
-                    raise WorldUpdatePending(f"worktree registration is locked: {path.name}")
             self.broker.run([self.broker.python_executable, "-I", "-c",
                 "import shutil,sys; shutil.rmtree(sys.argv[1])", str(path)],
                 cwd=self.world.root, timeout=10).check_returncode()

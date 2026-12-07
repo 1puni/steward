@@ -922,6 +922,22 @@ def test_cleanup_bounds_a_batch_and_reaches_scratch_after_persistent_refusals(tm
     assert not path.exists()
 
 
+def test_cleanup_respects_an_operator_worktree_lock(tmp_path):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-operator-locked"
+    checkpoint._add_worktree(path, world.input_cursor())
+    (path / "scratch").write_text("held by the operator")
+    _git("worktree", "lock", str(path), cwd=world.root)
+
+    checkpoint.cleanup_integrations()
+
+    assert (path / "scratch").read_text() == "held by the operator"
+    _git("worktree", "unlock", str(path), cwd=world.root)
+    checkpoint.cleanup_integrations()
+    assert not path.exists()
+
+
 def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
     world = _git_world(tmp_path / "world")
     marker = ".steward-native-evidence-pending"
@@ -1061,7 +1077,7 @@ def test_scratch_recovery_extends_a_pin_after_interruption(tmp_path, monkeypatch
     assert not path.exists()
 
 
-@pytest.mark.parametrize("partial", ["empty", "missing-root", "skipped"])
+@pytest.mark.parametrize("partial", ["empty", "missing-root", "skipped", "missing-index"])
 def test_scratch_recovery_refuses_incomplete_source_inventory(tmp_path, partial):
     from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
 
@@ -1077,6 +1093,9 @@ def test_scratch_recovery_refuses_incomplete_source_inventory(tmp_path, partial)
     if partial == "skipped":
         (root / "real.jsonl").write_text("only part of inventory")
         (root / "link.jsonl").symlink_to("real.jsonl")
+    if partial == "missing-index":
+        (root / "real.jsonl").write_text("known home is readable")
+        _git_path(path, "index").unlink()
     run_evidence(checkpoint.broker, "begin", path, home=home, records={"sessions": "artefacts/sessions"})
 
     checkpoint.cleanup_integrations()

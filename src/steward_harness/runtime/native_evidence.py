@@ -244,7 +244,11 @@ def _custody(workspace: Path):
                 if not isinstance(sources, list) or not all(map(_valid_source, sources)):
                     raise ValueError("invalid native evidence custody state")
         legacy = workspace / _LEGACY_MARKER
-        if not sources and os.path.lexists(legacy):
+        try:
+            legacy_info = legacy.lstat()
+        except FileNotFoundError:
+            legacy_info = None
+        if not sources and legacy_info is not None:
             # A tracked file on disk is ambiguous: the old writer could
             # have opened it without changing a byte. Only a quiescent
             # inventory can release it. A tracked blob alone is ordinary Git.
@@ -252,13 +256,9 @@ def _custody(workspace: Path):
             _hold(workspace, marker, sources)
         elif sources:
             _lock_registration(marker.parent)
-            try:
-                legacy_info = legacy.lstat()
-            except FileNotFoundError:
+            if (legacy_info is None or not stat.S_ISREG(legacy_info.st_mode)
+                    or stat.S_IMODE(legacy_info.st_mode) != 0o400):
                 _write_legacy(legacy)
-            else:
-                if not stat.S_ISREG(legacy_info.st_mode) or stat.S_IMODE(legacy_info.st_mode) != 0o400:
-                    _write_legacy(legacy)
         else:
             _unlock_registration(marker.parent)
         yield marker, sources or []
@@ -473,7 +473,9 @@ def _checkout_records(workspace: Path, paths: tuple[str, ...], *, write: bool) -
     return records
 
 
-def _checkout_snapshots(workspace: Path, sources: list, *, write: bool) -> tuple[str, list]:
+def _checkout_snapshots(workspace: Path, marker: Path, sources: list, *, write: bool) -> tuple[str, list]:
+    if not stat.S_ISREG((marker.parent / "index").lstat().st_mode):
+        raise IncompleteEvidence("worktree index is unavailable")
     paths = _record_paths(sources)
     head = _head(workspace)
     committed = {}
@@ -505,7 +507,7 @@ def _pin_records(workspace: Path, marker: Path, sources: list, *, recover_homes:
     tip = old_tip
     actor = dict(GIT_AUTHOR_NAME="Steward", GIT_AUTHOR_EMAIL="steward@localhost",
                  GIT_COMMITTER_NAME="Steward", GIT_COMMITTER_EMAIL="steward@localhost")
-    head, snapshots = _checkout_snapshots(workspace, sources, write=True)
+    head, snapshots = _checkout_snapshots(workspace, marker, sources, write=True)
     # HEAD can also hold a scratch-only commit containing native records.
     unique = head and _git(workspace, "rev-list", "-1", head, "--not", "--branches", "--tags",
                            "--remotes", "--", *_record_paths(sources)).strip()
@@ -555,7 +557,7 @@ def _recover_scratch(workspace: Path, marker: Path, sources: list) -> None:
 
 
 def _inspect_hold(workspace: Path, marker: Path, sources: list) -> dict:
-    head, snapshots = _checkout_snapshots(workspace, sources, write=False)
+    head, snapshots = _checkout_snapshots(workspace, marker, sources, write=False)
     legacy = workspace / _LEGACY_MARKER
     legacy_blob = (_git(workspace, "hash-object", "--no-filters", "--", str(legacy)).strip()
                    if legacy.exists() else None)
