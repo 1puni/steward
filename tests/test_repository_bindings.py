@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,13 +14,14 @@ from pydantic import ValidationError
 from steward_harness.config.schema import StewardConfig, UntrustedExecutionConfig
 from steward_harness.conversations import ConversationService
 from steward_harness.daemon import StewardDaemon
-from steward_harness.git_transport import controller_transport
+from steward_harness.git_transport import ControllerGitTransport, controller_transport
 from steward_harness.repository_reconciler import RepositoryReconciler
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.state import ConversationId, StateDatabase
 from steward_harness.world.turn_checkpoint import WorldContentConflict, WorldUpdatePending
 from test_world_durability import EditingCognition
 from test_world_remote import _commit, _git
+from world_fixtures import ReadingAdapter
 
 IDENTITY = dict(name="Test", slug="test")
 PROCEDURE = dict(instructions="/etc/steward/sleep.md", provider="codex", model=dict(model="m"))
@@ -201,6 +203,83 @@ def _gated(tmp_path, **policy):
 def _turn(service, event):
     return service.run_turn(transport="desk", transport_key="operator", source_event_key=event,
                             operator_id="operator", text="Write it down.")
+
+
+@pytest.fixture
+def manual_reconcile(tmp_path, monkeypatch):
+    @contextmanager
+    def start(*, legacy=False, **policy):
+        monkeypatch.delenv("STEWARD_WORLD_EVENTS_URL", raising=False)
+        world = _repository(tmp_path, "world")
+        work = tmp_path / "work"
+        work.mkdir()
+        if legacy:
+            binding = dict(world=dict(root=world["path"], remote_url=world["remote_url"]))
+        else:
+            binding = dict(repositories=dict(world=world | policy),
+                           conversations=dict(repository="world"))
+        config = StewardConfig.model_validate(dict(
+            identity=IDENTITY, provider=dict(workdir=str(work), state_db=str(tmp_path / "state.db")),
+            controller=dict(health_bind="127.0.0.1:0"), **binding,
+        ))
+
+        def edit(request):
+            (request.cwd / "decision.md").write_text("Accepted conversation edit.\n")
+            return "Saved."
+
+        daemon = StewardDaemon(config, tmp_path / "steward.yaml",
+                               adapters={"codex": ReadingAdapter("session", edit)},
+                               broker=UntrustedExecutionBroker(UntrustedExecutionConfig()))
+        operator = []
+        monkeypatch.setattr(daemon, "_start_telegram", lambda *args: operator.extend(args[:3]))
+        with daemon._daemon_lease():
+            try:
+                daemon._start_owned()  # Start services without running the background pass.
+                state, conversations, commands = operator
+                yield state, conversations, commands, Path(world["path"]), Path(world["remote_url"])
+            finally:
+                daemon.stop()
+
+    return start
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy-world", "explicit-binding"])
+def test_git_reconcile_publishes_the_accepted_turn_once(manual_reconcile, monkeypatch, legacy):
+    pushes = []
+    push_candidate = ControllerGitTransport.push_candidate
+
+    def record_push(transport, candidate, base):
+        pushes.append(candidate)
+        return push_candidate(transport, candidate, base)
+
+    monkeypatch.setattr(ControllerGitTransport, "push_candidate", record_push)
+    with manual_reconcile(legacy=legacy) as (state, conversations, commands, checkout, remote):
+        before = _git("rev-parse", "main", cwd=remote)
+        turn = _turn(conversations, "manual")
+        assert state.get_turn(turn.turn_id).state == "completed"
+        accepted = _git("rev-parse", "HEAD", cwd=checkout)
+        assert accepted != before
+        assert _git("rev-parse", "main", cwd=remote) == before
+
+        response = commands("git", "reconcile world", 1, 42, 7)
+        assert f"published {accepted}" in response
+        assert _git("rev-parse", "main", cwd=remote) == accepted
+        assert commands("git", "reconcile world", 1, 42, 7) == "world: nothing owed."
+        assert _git("rev-parse", "main", cwd=remote) == accepted
+        assert pushes == [accepted]
+
+
+def test_git_reconcile_defers_a_conversation_exchange_refused_by_its_gate(manual_reconcile):
+    gate = dict(argv=[sys.executable, "-c", "raise SystemExit(1)"])
+    with manual_reconcile(gates=[gate]) as (_, _, commands, checkout, remote):
+        before = _git("rev-parse", "main", cwd=remote)
+        _commit(checkout, "stray.md", "unchecked\n")
+
+        response = commands("git", "reconcile world", 1, 42, 7)
+        assert "conversation exchange deferred" in response
+        assert "Gate failed" in response
+        assert "nothing owed" not in response
+        assert _git("rev-parse", "main", cwd=remote) == before
 
 
 def _published(config):

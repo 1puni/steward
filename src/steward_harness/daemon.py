@@ -194,6 +194,7 @@ class KernelCommands:
         transports: Mapping[str, ControllerGitTransport],
         broker: UntrustedExecutionBroker,
         *,
+        checkpoints: Mapping[str, WorldTurnCheckpoint] | None = None,
         procedures: Procedures | None = None,
         targets: Targets | None = None,
     ) -> None:
@@ -203,6 +204,8 @@ class KernelCommands:
         self.reconciler = reconciler
         self.transports = dict(transports)
         self.broker = broker
+        self.checkpoints = {name: checkpoint for name, checkpoint in (checkpoints or {}).items()
+                            if checkpoint.transport is not None}
         self.procedures = procedures or Procedures(config, state, transports)
         self.targets = targets or Targets(config, state, transports, self.procedures)
 
@@ -526,23 +529,35 @@ class KernelCommands:
             except (LookupError, RuntimeError, ValueError) as error:
                 return f"⚠️ {error}"
             return f"🔀 Retargeted {task.task_id} to {task.repository}."
-        repository = self.config.repositories.get(name)
-        if repository is None:
+        if name not in self.config.repositories:
             return f"Unknown repository {name!r}."
         if verb == "reconcile" and not rest:
-            if name not in self.config.task_repositories:
-                return f"{name} does not take tasks."
-            # The operator is a driver like any other, and this runs on the
-            # Telegram thread, beside the pass. It takes the same lock.
-            try:
-                with repository_lease(self.state, name):
-                    landed = self.reconciler.publish_repository(name)
-            except Busy:
-                return f"⏳ {name} is already being published; it will finish on its own."
-            if landed is None:
-                return f"{name}: {self.reconciler.last_outcome.get(name, 'publication deferred')}"
-            return f"🧾 Landed {landed} on {repository.default_branch}."
+            return self._reconcile_repository(name)
         return usage
+
+    def _reconcile_repository(self, name: str) -> str:
+        checkpoint = self.checkpoints.get(name)
+        takes_tasks = name in self.config.task_repositories
+        results = []
+        # Manual publication runs beside the pass and shares its repository lease.
+        try:
+            with repository_lease(self.state, name):
+                if checkpoint is not None:
+                    try:
+                        published = checkpoint.converge()
+                    except (Held, *OPERATIONAL) as error:
+                        results.append(f"{name}: conversation exchange deferred. {deferral_cause(error)}")
+                    else:
+                        if published:
+                            results.append(f"🧾 {name} conversations: published {published}.")
+                if takes_tasks:
+                    self.reconciler.publish_repository(name)
+                    outcome = self.reconciler.last_outcome[name]
+                    if outcome != "nothing owed":
+                        results.append(f"{name} tasks: {outcome}")
+        except Busy:
+            return f"⏳ {name} is already being published; it will finish on its own."
+        return "\n".join(results) or f"{name}: nothing owed."
 
     def _adapter(
         self,
@@ -838,7 +853,7 @@ class StewardDaemon:
             reconciler,
             transports,
             self.broker,
-            procedures=procedures, targets=targets,
+            checkpoints=checkpoints, procedures=procedures, targets=targets,
         )
         desk = self._desk(conversations)
 
