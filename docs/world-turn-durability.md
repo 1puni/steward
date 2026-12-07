@@ -207,9 +207,18 @@ provider receives the source. The turn records that specific interruption and
 replay reclaims the same turn identity, including after restart. Other interrupted
 executions remain non-replayable without inspecting their retained work. Accepted
 turns do not reacquire the world lease for workspace sweeping: owner workspaces
-persist until eligible for background retention, application owns its integration
-cleanup, and the first maintenance pass removes the orphan scratch seen at startup. Unrelated cleanup contention
-therefore cannot replace a valid reply.
+persist until eligible for background retention. The controller snapshots scratch
+after health binds and before ingress starts. Hourly retention reclaims sessions
+first, then tries that startup list under the existing world lease. Scratch created
+after startup is handled by the operation that created it. The snapshot gives
+no assurance that an invocation from a prior controller has drained.
+
+Scratch removal requires a detached worktree registered to this repository at a
+harness integration path. Git performs the removal. A pending native-evidence
+marker still holds the checkout. Each path and stable refusal cause is reported
+once through the attempt ledger, and refused startup entries stay eligible for
+retry, including entries Git still lists after the directory is gone. Cleanup
+failures preserve the application result, conflict, or construction error.
 
 [World checkpoint tests](../tests/test_world_turn_checkpoint.py) and
 [world durability tests](../tests/test_world_durability.py) exercise real Git

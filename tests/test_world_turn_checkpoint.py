@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from state_fixtures import prepare_turn
+from state_fixtures import prepare_turn, reports
 
 import json
 import os
@@ -23,7 +23,7 @@ from steward_harness.state import StateDatabase
 from steward_harness.world.git_world import GitWorld
 from steward_harness.lease import Lease
 from steward_harness.world.turn_checkpoint import (
-    STALE_INDEX_LOCK_MINUTES, WorldTurnCheckpoint, WorldUpdatePending,
+    STALE_INDEX_LOCK_MINUTES, WorldContentConflict, WorldTurnCheckpoint, WorldUpdatePending,
 )
 
 
@@ -148,7 +148,7 @@ def _finish(checkpoint, turn, event, user, reply):
         provider_session_id=None,
         profile="balanced",
     )
-    checkpoint.apply(
+    return checkpoint.apply(
         event_id,
         lambda: state.accept_turn(event_id),
     )
@@ -386,6 +386,7 @@ def test_startup_cleanup_removes_integration_worktree_left_after_acceptance(
 ) -> None:
     world = _git_world(tmp_path / "world")
     checkpoint = _checkpoint(world, tmp_path)
+    startup = checkpoint.integration_scratch()
     turn = checkpoint.checkout(workspace_id="conversation-first")
     (turn.path / "note.md").write_text("accepted\n")
     # A concurrent world commit makes acceptance integrate in scratch.
@@ -393,9 +394,10 @@ def test_startup_cleanup_removes_integration_worktree_left_after_acceptance(
     _commit_all(world.root, "concurrent")
     # Reproduce process loss after acceptance, before apply's scratch cleanup.
     with monkeypatch.context() as patch:
-        patch.setattr(checkpoint, "_remove_worktree", lambda _path: None)
+        patch.setattr(checkpoint, "_remove_integration", lambda _path: False)
         _finish(checkpoint, turn, "first", "save", "saved")
     integration, = checkpoint.worktrees_root.glob("integration-*")
+    checkpoint.cleanup_integrations(startup)
     assert integration.is_dir()
 
     restarted = _checkpoint(world, tmp_path)
@@ -414,28 +416,107 @@ def test_startup_cleanup_removes_integration_worktree_left_after_acceptance(
     assert str(turn.path) in leftover
 
 
-def test_workspace_reconciliation_reclaims_space_when_git_cleanup_cannot_write(
-    tmp_path: Path, monkeypatch,
-) -> None:
+def test_startup_cleanup_keeps_git_refusals_and_continues(tmp_path, monkeypatch):
     world = _git_world(tmp_path / "world")
     checkpoint = _checkpoint(world, tmp_path)
-    obsolete = checkpoint.worktrees_root / f"integration-{'f' * 32}"
-    subprocess.run(
-        ["git", "worktree", "add", "--detach", str(obsolete), "HEAD"],
-        cwd=world.root, check=True, capture_output=True,
-    )
-    (obsolete / "large-provider-record").write_text("reclaim me\n")
+    refused, healthy = (checkpoint.worktrees_root / ("integration-" + char * 32) for char in "ab")
+    for path in (refused, healthy):
+        _git("worktree", "add", "--detach", str(path), "HEAD", cwd=world.root)
+    (refused / "record").write_text("only copy")
     git = checkpoint._git
+    filenames = iter(["temp-a", "temp-b"])
 
-    def full_disk(cwd, *args, check=True):
-        if args[:2] == ("worktree", "remove"):
-            return subprocess.CompletedProcess(args, 1, "", "out of diskspace")
-        return git(cwd, *args, check=check)
+    def full_disk(cwd, *args, **kwargs):
+        if args[:2] == ("worktree", "remove") and args[-1] == str(refused):
+            filename = next(filenames)
+            return subprocess.CompletedProcess(args, 1, "", f"cannot write {filename}")
+        return git(cwd, *args, **kwargs)
 
     monkeypatch.setattr(checkpoint, "_git", full_disk)
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    assert checkpoint.cleanup_integrations((refused, healthy)) == (refused,)
+    assert not healthy.exists()
+    assert (refused / "record").read_text() == "only copy"
+    restarted = _checkpoint(world, tmp_path)
+    monkeypatch.setattr(restarted, "_git", full_disk)
+    assert restarted.cleanup_integrations(restarted.integration_scratch()) == (refused,)
+    [notice] = reports(restarted.state)
+    assert "cannot write temp-a" in notice
 
-    assert not obsolete.exists()
+
+def test_startup_cleanup_retries_missing_worktree_still_registered(tmp_path, monkeypatch):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / ("integration-" + "a" * 32)
+    _git("worktree", "add", "--detach", str(path), "HEAD", cwd=world.root)
+    startup = checkpoint.integration_scratch()
+
+    with monkeypatch.context() as patch:
+        git = checkpoint._git
+
+        def leaves_registration(cwd, *args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                if path.exists():
+                    path.rename(tmp_path / "moved")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return git(cwd, *args, **kwargs)
+
+        patch.setattr(checkpoint, "_git", leaves_registration)
+        remaining = checkpoint.cleanup_integrations(startup)
+        assert remaining == checkpoint.cleanup_integrations(remaining) == (path,)
+        [notice] = reports(checkpoint.state)
+        assert "checkout is gone but Git still lists it" in notice
+    assert not path.exists()
+    assert checkpoint.cleanup_integrations(remaining) == ()
+    assert str(path) not in _git("worktree", "list", "--porcelain", cwd=world.root)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_apply_keeps_its_outcome_when_scratch_cleanup_fails(tmp_path, monkeypatch, conflict):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="owner")
+    (turn.path / "candidate").write_text("mine")
+    (world.root / ("candidate" if conflict else "other")).write_text("theirs")
+    _commit_all(world.root, "concurrent")
+    git = checkpoint._git
+
+    def refuse(cwd, *args, **kwargs):
+        if args[:2] == ("worktree", "remove"):
+            return subprocess.CompletedProcess(args, 128, "", "Git refused removal")
+        return git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "_git", refuse)
+    if conflict:
+        with pytest.raises(WorldContentConflict):
+            _finish(checkpoint, turn, "apply", "save", "saved")
+    else:
+        assert _finish(checkpoint, turn, "apply", "save", "saved")["state"] == "completed"
+    assert (world.root / "candidate").read_text() == ("theirs" if conflict else "mine")
+    assert sum("Git refused removal" in notice for notice in reports(checkpoint.state)) == 1
+
+
+def test_failed_scratch_build_keeps_the_construction_error(tmp_path, monkeypatch):
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    turn = checkpoint.checkout(workspace_id="owner")
+    (turn.path / "mine").write_text("mine")
+    (world.root / "other").write_text("theirs")
+    _commit_all(world.root, "concurrent")
+    git = checkpoint._git
+
+    def fail(cwd, *args, **kwargs):
+        if args[0] == "read-tree":
+            raise RuntimeError("read-tree failed")
+        if args[:2] == ("worktree", "remove"):
+            raise subprocess.TimeoutExpired("worktree remove", 60)
+        return git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "_git", fail)
+    with pytest.raises(WorldUpdatePending, match="read-tree failed") as error:
+        _finish(checkpoint, turn, "apply", "save", "saved")
+    assert str(error.value.__cause__) == "read-tree failed"
+    [notice] = reports(checkpoint.state)
+    assert "timed out" in notice
 
 
 def test_concurrent_turns_from_real_threads_both_land(tmp_path: Path) -> None:
@@ -773,14 +854,24 @@ def test_startup_cleanup_preserves_interrupted_native_evidence(tmp_path):
 
     world = _git_world(tmp_path / 'world')
     checkpoint = _checkpoint(world, tmp_path)
-    integration = checkpoint.worktrees_root / 'integration-interrupted-native'
+    integration = checkpoint.worktrees_root / ("integration-" + "a" * 32)
     subprocess.run(['git', 'worktree', 'add', '--detach', str(integration), 'HEAD'],
                    cwd=world.root, check=True, capture_output=True)
     (integration / EVIDENCE_PENDING).touch()
     (integration / 'native-result').write_text('not yet archived')
-    with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
-        checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    assert checkpoint.cleanup_integrations(checkpoint.integration_scratch()) == (integration,)
+    [notice] = reports(checkpoint.state)
+    assert "native evidence preservation is pending" in notice
     assert (integration / 'native-result').read_text() == 'not yet archived'
+
+
+def test_cleanup_reports_non_utf8_path(tmp_path):
+    checkpoint = _checkpoint(_git_world(tmp_path / "world"), tmp_path)
+    # Inject the startup entry on filesystems that reject non-UTF-8 names.
+    path = checkpoint.worktrees_root / os.fsdecode(b"integration-\xff")
+    assert checkpoint.cleanup_integrations((path,)) == (path,)
+    [notice] = reports(checkpoint.state)
+    assert r"integration-\xff" in notice
 
 
 def _git(*args: str, cwd: Path) -> str:

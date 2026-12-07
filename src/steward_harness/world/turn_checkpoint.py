@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import sqlite3
 import subprocess
 import uuid
 from collections.abc import Callable
@@ -22,7 +24,9 @@ from typing import TYPE_CHECKING
 from steward_harness.attempts import Attempt, Held
 from steward_harness.git import (
     git_operation_paths,
+    hardened_git_argv,
     ISOLATED_GIT_ENV,
+    redact_command_output,
     run_agent_git,
     steward_commit_argv,
 )
@@ -39,6 +43,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _WORKSPACE_PREFIX = "session-"
+_INTEGRATION_NAME = re.compile(r"integration-[0-9a-f]{32}")
+_CLEANUP_ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 # Writing every file of a multi-gigabyte world takes longer than any other Git step here.
 MATERIALIZE_SECONDS = 900
 # Git never expires `index.lock`: one left by a killed command refuses every
@@ -142,15 +148,79 @@ class WorldTurnCheckpoint:
         return tuple(path for path in self.broker.child_directories(self.worktrees_root)
                      if path.name.startswith("integration-"))
 
-    def cleanup_integrations(self, abandoned: tuple[Path, ...]) -> None:
+    def cleanup_integrations(self, abandoned: tuple[Path, ...]) -> tuple[Path, ...]:
         """Remove only scratch identified before this daemon started accepting work."""
+        if not abandoned:
+            return ()
         with self.lease:
-            for path in abandoned:
-                self._remove_worktree(path)
-            # Removal falls back to deleting the checkout when Git cannot write
-            # its administrative files on a full disk. Prune stale registrations
-            # after space has been reclaimed.
-            self._git(self.world.root, "worktree", "prune", check=False)
+            return tuple(path for path in abandoned if not self._remove_integration(path))
+
+    def _integration_registration(self, path: Path) -> list[bytes]:
+        result = self.broker.run(hardened_git_argv("worktree", "list", "--porcelain", "-z"),
+                                 cwd=self.world.root, timeout=60, extra_env=ISOLATED_GIT_ENV, text=False)
+        result.check_returncode()
+        entry = b"worktree " + os.fsencode(path)
+        # Git lists the main worktree first. Keep paths as bytes, including newlines.
+        for record in result.stdout.split(b"\0\0")[1:]:
+            fields = record.split(b"\0")
+            if fields[0] == entry:
+                return fields
+        return []
+
+    def _remove_integration(self, path: Path) -> bool:
+        """Remove one registered scratch path, returning whether it is fully gone."""
+        step = "ownership"
+        try:
+            if path.parent != self.worktrees_root or self.broker.is_symlink(path):
+                raise ValueError("path is not a real child of the worktree root")
+            if self.broker.path_exists(path / EVIDENCE_PENDING):
+                step = "pending-evidence"
+                raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
+            if not _INTEGRATION_NAME.fullmatch(path.name):
+                raise ValueError("path does not have a harness integration name")
+            step = "registration"
+            registration = self._integration_registration(path)
+            present = self.broker.path_exists(path)
+            if not registration:
+                if not present:
+                    return True
+                raise ValueError("path is not a registered worktree of this repository")
+            if b"detached" not in registration:
+                raise ValueError("registered worktree is attached to a branch")
+            if present:
+                self._verify_workspace(path)
+            step = "remove"
+            self._git(self.world.root, "worktree", "remove", "--force", str(path),
+                      check=False).check_returncode()
+            if self.broker.path_exists(path) or self.broker.is_symlink(path):
+                raise RuntimeError("checkout still exists after Git removal")
+            step = "deregister"
+            if self._integration_registration(path):
+                raise RuntimeError("checkout is gone but Git still lists it")
+        except _CLEANUP_ERRORS as error:
+            self._report_cleanup_failure(path, step, error)
+            return False
+        return True
+
+    def _report_cleanup_failure(self, path: Path, step: str, error: Exception) -> None:
+        cause = type(error).__name__
+        if isinstance(error, OSError) and error.errno is not None:
+            cause += f"/{error.errno}"
+        if isinstance(error, subprocess.CalledProcessError):
+            cause += f"/{error.returncode}"
+        path_key = hashlib.sha256(os.fsencode(path)).hexdigest()
+        name = os.fsencode(path.name).decode("utf-8", "backslashreplace")
+        detail = str(getattr(error, "stderr", None) or error)
+        detail = redact_command_output(detail.encode("utf-8", "backslashreplace").decode(), tail=True)
+        kind = "owner workspace" if path.name.startswith(_WORKSPACE_PREFIX) else "integration scratch"
+        try:
+            self.state.attempts.report(
+                f"{self.name}:{kind.replace(' ', '-')}:{path_key}",
+                f"⚠️ Could not clean up {kind} in {self.name} at {name}. {detail}",
+                f"{step}/{cause}",
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            log.exception("could not report %s cleanup failure at %s", kind, name)
 
     def workspace(self, workspace_id: str) -> Path:
         """The owner's retained checkout, whether or not it exists yet."""
@@ -248,9 +318,15 @@ class WorldTurnCheckpoint:
                 self._git(path, "update-index", "-z", "--skip-worktree", "--stdin",
                           input_text="".join(f"{entry}\0" for entry in held))
             self._git(path, "checkout-index", "--all", "--index", timeout=MATERIALIZE_SECONDS)
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
-            self._remove_worktree(path)
-            self._git(self.world.root, "worktree", "prune", check=False)
+        except _CLEANUP_ERRORS as error:
+            if path.name.startswith(_WORKSPACE_PREFIX):
+                try:
+                    self._cleanup_failed_workspace_build(path)
+                    self._git(self.world.root, "worktree", "prune", check=False).check_returncode()
+                except _CLEANUP_ERRORS as cleanup_error:
+                    self._report_cleanup_failure(path, "remove", cleanup_error)
+            else:
+                self._remove_integration(path)
             raise WorldUpdatePending(f"world checkout {path.name} was not built: {error}") from error
 
     def _leave_records_to_git(self, path: Path) -> None:
@@ -465,7 +541,7 @@ class WorldTurnCheckpoint:
                         self._forget_integration(event_id)
                     return finalize()
             finally:
-                self._remove_worktree(integration)
+                self._remove_integration(integration)
         raise WorldUpdatePending(f"world moved during reconciliation of {event_id}; candidate retained")
 
     def converge(self) -> str | None:
@@ -517,7 +593,7 @@ class WorldTurnCheckpoint:
                         head = merged
                         break
                 finally:
-                    self._remove_worktree(integration)
+                    self._remove_integration(integration)
         else:
             raise WorldUpdatePending("world moved while taking in its remote; retried next pass")
         if head == remote:
@@ -607,12 +683,14 @@ class WorldTurnCheckpoint:
             index += 1
         return paths
 
-    def _remove_worktree(self, path: Path) -> None:
+    def _cleanup_failed_workspace_build(self, path: Path) -> None:
+        """Keep the owner-workspace fallback for a failed materialisation."""
         if not self.broker.path_exists(path):
             return
         if self.broker.path_exists(path / EVIDENCE_PENDING):
             raise WorldUpdatePending("native evidence preservation is pending; checkout retained")
-        self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False)
+        if self._git(self.world.root, "worktree", "remove", "--force", str(path), check=False).returncode == 0:
+            return
         self.broker.run([self.broker.python_executable, "-I", "-c",
             "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(path)],
             cwd=self.world.root, timeout=30)
