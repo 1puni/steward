@@ -559,6 +559,8 @@ def test_startup_reclaims_only_integration_scratch(tmp_path):
         "a" * 32,
         "work-in-progress",
         "integration-not-scratch",
+        "integration-" + "c" * 32,
+        "integration-" + "a" * 32,
     )
     for name in names:
         path = checkpoint.worktrees_root / name
@@ -567,7 +569,16 @@ def test_startup_reclaims_only_integration_scratch(tmp_path):
             cwd=checkpoint.world.root, check=True, capture_output=True,
         )
         (path / "partial.md").write_text("only copy of partial work")
-    checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    unregistered = checkpoint.worktrees_root / ("integration-" + "b" * 32)
+    unregistered.mkdir()
+    (unregistered / "partial.md").write_text("only file")
+    replaced = checkpoint.worktrees_root / ("integration-" + "c" * 32)
+    replaced.rename(tmp_path / "moved")
+    replaced.mkdir()
+    (replaced / "partial.md").write_text("only copy of partial work")
+    remaining = checkpoint.cleanup_integrations(checkpoint.integration_scratch())
+    assert set(remaining) == {unregistered, replaced, checkpoint.worktrees_root / "integration-not-scratch"}
+    assert (unregistered / "partial.md").read_text() == "only file"
     assert not (checkpoint.worktrees_root / names[-1]).exists()
     for name in names[:-1]:
         assert (checkpoint.worktrees_root / name / "partial.md").read_text() == "only copy of partial work"

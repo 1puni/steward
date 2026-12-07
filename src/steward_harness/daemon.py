@@ -1270,12 +1270,15 @@ class StewardDaemon:
                 nonlocal abandoned
                 remaining = {}
                 for name, checkpoint in checkpoints.items():
+                    paths = abandoned.get(name, ())
                     try:
-                        checkpoint.cleanup_integrations(abandoned.get(name, ()))
+                        paths = checkpoint.cleanup_integrations(paths)
                     except Busy:
                         # A turn materialising its checkout holds the world lease
                         # for minutes. The scratch is as abandoned next hour.
-                        remaining[name] = abandoned.get(name, ())
+                        pass
+                    if paths:
+                        remaining[name] = paths
                 abandoned = remaining
 
             steps = (

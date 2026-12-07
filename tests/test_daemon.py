@@ -1478,17 +1478,26 @@ def test_a_world_lease_held_by_a_checkout_never_ends_the_controller_or_holds_ret
     """A turn materialising a 3.6 GB checkout holds the world lease for minutes, routinely."""
     asked = []
     def cleanup(scratch):
+        assert ran.count("reclaim") > len(asked)
         asked.append(scratch)
         if len(asked) == 1:
             raise Busy("world lease is held")
+        return scratch if len(asked) == 2 else ()
     daemon, state, clock, ran, owners, step = _retention_pass(tmp_path, monkeypatch, cleanup)
     step()  # Without the fix, Busy left the worker as a fault here.
     assert ran == ["reclaim"] and owners.count("workspace-retention") == 1
     assert state.attempts.last("workspace-retention") is None and reports(state) == []
-    clock.now += 3600
+    clock.now += 60
+    daemon._storage_short.set()
+    step()
+    assert ran == ["reclaim"] * 2 and owners.count("storage-reclaim") == 1 and len(asked) == 1
+    clock.now += 3540
     step()
     # The scratch that could not be removed is still the next hour's to remove.
-    assert asked == [(tmp_path / "integration-old",)] * 2 and ran == ["reclaim"] * 2
+    assert asked == [(tmp_path / "integration-old",)] * 2 and ran == ["reclaim"] * 3
+    clock.now += 3600
+    step()
+    assert asked == [(tmp_path / "integration-old",)] * 3
     clock.now += 3600
     step()
     assert asked[-1] == ()
