@@ -809,8 +809,9 @@ def test_startup_cleanup_preserves_interrupted_native_evidence(tmp_path):
     (integration / 'native-result').write_text('not yet archived')
     checkpoint.cleanup_integrations()
     assert (integration / 'native-result').read_text() == 'not yet archived'
-    assert not (integration / ".steward-native-evidence-pending").exists()
-    # Later reads still see the hold, now entirely in the worktree's Git directory.
+    assert (integration / ".steward-native-evidence-pending").is_file()
+    # Later reads see the migrated hold even after the compatibility file is lost.
+    (integration / ".steward-native-evidence-pending").unlink()
     restarted = _checkpoint(world, tmp_path)
     with pytest.raises(WorldUpdatePending, match='native evidence preservation is pending'):
         restarted._remove_worktree(integration)
@@ -899,12 +900,52 @@ def test_cleanup_retires_checkout_with_committed_legacy_marker(tmp_path):
     checkpoint = _checkpoint(world, tmp_path)
     integration = checkpoint.worktrees_root / "integration-committed-marker"
     checkpoint._add_worktree(integration, world.input_cursor())
-    assert (integration / marker).is_file()
+    assert not (integration / marker).exists()
+    assert _git("ls-files", "--", marker, cwd=integration) == marker
 
     checkpoint.cleanup_integrations()
 
     assert not integration.exists()
     assert (world.root / marker).is_file()
+
+
+def test_upgrade_retains_a_capture_hidden_by_committed_marker(tmp_path):
+    world = _git_world(tmp_path / "world")
+    marker = ".steward-native-evidence-pending"
+    (world.root / marker).touch()
+    _commit_all(world.root, "historical marker")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-before-upgrade"
+    _git("worktree", "add", "--detach", str(path), "HEAD", cwd=world.root)
+    with (path / marker).open("ab"):
+        pass  # The previous writer opened the inherited file without truncating it.
+    native = path / "artefacts/codex/sessions/only-copy.jsonl"
+    native.parent.mkdir(parents=True)
+    native.write_text("unfinished record")
+
+    checkpoint.cleanup_integrations()
+
+    assert native.read_text() == "unfinished record"
+    assert (path / marker).exists()
+
+
+def test_pending_registration_survives_a_raw_move_and_git_prune(tmp_path):
+    from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
+
+    world = _git_world(tmp_path / "world")
+    checkpoint = _checkpoint(world, tmp_path)
+    path = checkpoint.worktrees_root / "integration-interrupted"
+    checkpoint._add_worktree(path, world.input_cursor())
+    home = tmp_path / "native"
+    run_evidence(checkpoint.broker, "begin", path, home=home, records={"sessions": "artefacts/sessions"})
+    moved = path.with_name("operator-moved")
+    path.rename(moved)
+
+    _git("worktree", "prune", "--expire=now", cwd=world.root)
+    _git("worktree", "repair", str(moved), cwd=world.root)
+
+    assert evidence_pending(checkpoint.broker, moved)
+    assert (moved / ".steward-native-evidence-pending").is_file()
 
 
 def test_cleanup_recovers_native_records_before_retiring_scratch(tmp_path):

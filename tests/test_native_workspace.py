@@ -814,11 +814,12 @@ def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     with pytest.raises(RuntimeExecutionError, match='originals retained'):
         with mapped(setup) as native:
             assert evidence_pending(broker, request.cwd)
-            assert _git(request.cwd, 'status', '--porcelain') == ''
             legacy_marker = request.cwd / '.steward-native-evidence-pending'
-            legacy_marker.touch()
+            assert legacy_marker.is_file()
+            assert legacy_marker.stat().st_mode & 0o222 == 0
             legacy_marker.unlink()
             assert evidence_pending(broker, request.cwd)
+            assert legacy_marker.is_file()
             (native.home / 'unique.sqlite').write_bytes(b'uncaptured native queue')
             (native.home / 'sessions/latest.jsonl').write_text('last tool result')
     assert (native.home / 'unique.sqlite').read_bytes() == b'uncaptured native queue'

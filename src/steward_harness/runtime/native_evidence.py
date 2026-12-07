@@ -25,6 +25,7 @@ import time
 
 _CUSTODY = "steward-native-evidence-pending"
 _LEGACY_MARKER = "." + _CUSTODY
+_REGISTRATION_LOCK = b"steward: native evidence pending\n"
 
 #: Provider-written records under this world path live in owner homes and are
 #: captured into Git; world checkouts leave the path out.
@@ -50,7 +51,8 @@ def held_paths(run: Callable[..., str]) -> list[str]:
     marks = run('check-attr', '--cached', '-z', '--stdin', HELD_ATTRIBUTE,
                 input_text=''.join(f'{path}\0' for path in listed)).split('\0')
     held = {path for path, value in zip(marks[::3], marks[2::3]) if value == 'set'}
-    return [path for path in listed if path.startswith(CAPTURED_ROOT) or path in held]
+    return [path for path in listed
+            if path.startswith(CAPTURED_ROOT) or path in held or path == _LEGACY_MARKER]
 
 # Stop admitting native writers before generation growth exhausts disk.
 # This is admission backpressure, not a quota on an already-running provider.
@@ -134,20 +136,67 @@ def _save_custody(marker: Path, sources: list) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _untracked_marker(workspace: Path) -> bool:
-    legacy = workspace / _LEGACY_MARKER
+def _lock_registration(git_dir: Path) -> None:
+    # Git's worktree lock protects the index and registration even when the
+    # path disappears. Keep any lock the operator already owns.
+    if not (git_dir / "commondir").is_file():
+        return
     try:
-        info = legacy.lstat()
+        stream = (git_dir / "locked").open("xb")
+    except FileExistsError:
+        return
+    with stream:
+        stream.write(_REGISTRATION_LOCK)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(git_dir)
+
+
+def _unlock_registration(git_dir: Path) -> None:
+    lock = git_dir / "locked"
+    try:
+        with lock.open("rb") as stream:
+            ours = stream.read(len(_REGISTRATION_LOCK) + 1) == _REGISTRATION_LOCK
     except FileNotFoundError:
-        return False
-    if not stat.S_ISREG(info.st_mode) or _git(workspace, "ls-files", "--", _LEGACY_MARKER):
-        return False
-    # A staged deletion can leave the committed marker on disk too.
-    head = _run_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD")
-    if head.returncode == 1:  # An unborn checkout has only its index.
-        return True
-    head.check_returncode()
-    return not _git(workspace, "ls-tree", head.stdout.strip(), "--", _LEGACY_MARKER)
+        return
+    if ours:
+        lock.unlink()
+        _sync_directory(git_dir)
+
+
+def _write_legacy(legacy: Path) -> None:
+    # The previous build probes existence when reclaiming, and opens the
+    # marker for writing before a provider can start. An outstanding Stage A
+    # hold also refuses that old writer, which could otherwise unlink it
+    # after a throttled capture. Stage A refreshes the witness read-only.
+    descriptor = os.open(legacy, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o400)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("invalid legacy native evidence marker")
+        if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o400:
+            os.fchmod(stream.fileno(), 0o400)
+        os.fsync(stream.fileno())
+    _sync_directory(legacy.parent)
+
+
+def _hold(workspace: Path, marker: Path, sources: list) -> None:
+    _lock_registration(marker.parent)
+    legacy = workspace / _LEGACY_MARKER
+    _write_legacy(legacy)
+    _save_custody(marker, sources)
+
+
+def _clear(workspace: Path, marker: Path) -> None:
+    legacy = workspace / _LEGACY_MARKER
+    # The legacy reader may run as soon as this name disappears. All
+    # evidence must already be reachable before we get here.
+    legacy.unlink(missing_ok=True)
+    _sync_directory(workspace)
+    if _git(workspace, "ls-files", "--", _LEGACY_MARKER):
+        _git(workspace, "update-index", "--skip-worktree", "--", _LEGACY_MARKER, durable=True)
+    marker.unlink(missing_ok=True)
+    _sync_directory(marker.parent)
+    _unlock_registration(marker.parent)
 
 
 @contextmanager
@@ -172,14 +221,24 @@ def _custody(workspace: Path):
                 sources = json.load(stream)
                 if not isinstance(sources, list):
                     raise ValueError("invalid native evidence custody state")
-        if (sources is None or None in sources) and _untracked_marker(workspace):
-            # Persist the hold before removing the old name. A null source
-            # records a migrated hold whose legacy file named no native home.
-            if sources is None:
-                sources = [None]
-                _save_custody(marker, sources)
-            (workspace / _LEGACY_MARKER).unlink()
-            _sync_directory(workspace)
+        legacy = workspace / _LEGACY_MARKER
+        if not sources and os.path.lexists(legacy):
+            # A tracked file on disk is ambiguous: the old writer could
+            # have opened it without changing a byte. Only a quiescent
+            # inventory can release it. A tracked blob alone is ordinary Git.
+            sources = [None]
+            _hold(workspace, marker, sources)
+        elif sources:
+            _lock_registration(marker.parent)
+            try:
+                legacy_info = legacy.lstat()
+            except FileNotFoundError:
+                _write_legacy(legacy)
+            else:
+                if not stat.S_ISREG(legacy_info.st_mode) or stat.S_IMODE(legacy_info.st_mode) != 0o400:
+                    _write_legacy(legacy)
+        else:
+            _unlock_registration(marker.parent)
         yield marker, sources or []
     finally:
         os.close(directory)
@@ -320,7 +379,7 @@ def _recover_scratch(workspace: Path, marker: Path, sources: list) -> None:
                        f"steward: recover native records from {workspace.name}", env=actor, durable=True).strip()
         if tip is not None:
             _git(workspace, "update-ref", ref, tip, durable=True)
-    _save_custody(marker, [])
+    _clear(workspace, marker)
 
 
 def leave_to_git(workspace: Path) -> int:
@@ -396,14 +455,20 @@ def _main() -> None:
             if operation == 'pending':
                 print("pending" if sources else "clear")
             elif operation == 'begin':
+                if None in sources:
+                    raise RuntimeError("legacy native evidence requires inspection before writing")
                 if source not in sources:
-                    _save_custody(marker, [*sources, source])
+                    _hold(Path(workspace), marker, [*sources, source])
             elif operation == 'recover':
                 _recover_scratch(Path(workspace), marker, sources)
             else:
                 capture(Path(home), records, Path(workspace), force=policy.get('force', True))
                 if source in sources:
-                    _save_custody(marker, [entry for entry in sources if entry != source])
+                    remaining = [entry for entry in sources if entry != source]
+                    if remaining:
+                        _save_custody(marker, remaining)
+                    else:
+                        _clear(Path(workspace), marker)
     elif operation == 'release':
         leave_to_git(Path(workspace))
     else:

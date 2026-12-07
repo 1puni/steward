@@ -511,8 +511,7 @@ class WorldTurnCheckpoint:
                         self.state.attempts.settle(Attempt(f"{self.name}:publish"), "moved")
                         return None
                     integration = self.worktrees_root / f"integration-{uuid.uuid4().hex}"
-                    self._git(self.world.root, "worktree", "add", "--detach", str(integration), head,
-                              timeout=MATERIALIZE_SECONDS)
+                    self._add_worktree(integration, head)
                     self._active_integrations.add(integration)
                 try:
                     error = merge_git(integration, remote, "world-remote", broker=self.broker,
