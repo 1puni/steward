@@ -146,7 +146,7 @@ class Attempts:
         #: children with it, so a failure seen from then on established nothing.
         self.stopping = threading.Event()
         self._lock = threading.Lock()
-        self._notice_lock = threading.RLock()
+        self._notice_lock = threading.Lock()
         self._running: set[str] = set()
         #: Per owner, the day of a lasting wait this process already said
         #: again. The receipt is the memory; this only spares asking it hourly.
@@ -304,11 +304,10 @@ class Attempts:
         its findings to cognition fails exactly when cognition does.
         """
         key = f"hold:{owner}:{int(time.time() // 86_400) if input is None else input}"
-        with self._notice_lock:
-            if self._state.result_receipt(key):
-                return False
-            log.warning("operator report %s: %s", owner, text)
-            text = text[:3500]
-            self._state.save_result_receipt({"owner": None, "task_id": None, "source_key": key,
-                                             "result_text": text, "reply": text})
+        if self._state.result_receipt(key):
+            return False
+        log.warning("operator report %s: %s", owner, text)
+        text = text[:3500]
+        self._state.save_result_receipt({"owner": None, "task_id": None, "source_key": key,
+                                         "result_text": text, "reply": text})
         return True

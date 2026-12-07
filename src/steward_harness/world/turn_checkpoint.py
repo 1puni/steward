@@ -12,14 +12,15 @@ import json
 import logging
 import re
 import subprocess
+import time
 import uuid
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from steward_harness.attempts import Attempt, Held
+from steward_harness.attempts import Attempt, Attempts, Held, Wait, decide, unreachable
 from steward_harness.git import (
     git_operation_paths,
     ISOLATED_GIT_ENV,
@@ -75,6 +76,14 @@ def read_world_cursor(world: GitWorld) -> str:
         return world.input_cursor()
     except _CURSOR_ERRORS as error:
         raise WorldCursorUnavailable("Could not read HEAD") from error
+
+
+def world_integration_waiting(attempts: Attempts, name: str, head: str) -> bool:
+    """Pace fetches while the integration attempt on this local commit backs off."""
+    last = attempts.last(f"{name}:integrate")
+    return (last is not None and last.outcome == "unreachable"
+            and json.loads(last.input)[0] == head
+            and isinstance(decide(Attempt(last.owner, last.input), last, time.time()), Wait))
 
 
 class WorldContentConflict(RuntimeError):
@@ -510,7 +519,7 @@ class WorldTurnCheckpoint:
                     fast_forward = self._is_ancestor(head, remote)
                     blocking = sorted(self._blocking_paths(head, remote))
                     attempt = Attempt(owner, json.dumps([head, remote, blocking]), model=not fast_forward)
-                    integration_attempt.enter_context(self.state.attempts.attempting(attempt))
+                    integration_attempt.enter_context(self._integrating_remote(attempt))
                     if fast_forward:
                         self._apply_revision(head, remote)
                         self.state.attempts.settle(Attempt(f"{self.name}:publish"), "moved")
@@ -550,11 +559,26 @@ class WorldTurnCheckpoint:
                 raise WorldContentConflict("world remote refused publication of the same revision")
         return head
 
+    @contextmanager
+    def _integrating_remote(self, attempt: Attempt) -> Iterator[None]:
+        try:
+            with self.state.attempts.attempting(attempt):
+                yield
+        except _CURSOR_ERRORS as error:
+            if not unreachable(error):
+                raise
+            # The inner attempt already owns this backoff. The outer attempt
+            # must not set a second deadline for the same failure.
+            raise Held(f"{attempt.owner} will retry after backoff") from error
+
     def _is_ancestor(self, ancestor: str, descendant: str) -> bool:
-        result = self._git(self.world.root, "merge-base", "--is-ancestor",
-                           ancestor, descendant, check=False)
+        try:
+            result = self._git(self.world.root, "merge-base", "--is-ancestor",
+                               ancestor, descendant, check=False)
+        except _CURSOR_ERRORS as error:
+            raise WorldUpdatePending(f"world ancestry check failed: {error}") from error
         if result.returncode not in {0, 1}:
-            raise RuntimeError(f"world ancestry check failed: {result.stderr.strip()}")
+            raise WorldUpdatePending(f"world ancestry check failed: {result.stderr.strip()}")
         return result.returncode == 0
 
     def _rebase_trailer(self, integration: Path, event_id: str, head: str) -> None:
@@ -575,29 +599,28 @@ class WorldTurnCheckpoint:
             raise WorldUpdatePending("world moved before application; retried next pass")
         if collisions:
             raise WorldPathsUncommitted(
-                "world has uncommitted work on paths this revision applies; "
+                "world has uncommitted work on paths this revision applies or unmerged index entries; "
                 f"application retained: {', '.join(sorted(collisions)[:5])}"
             )
         try:
             self._git(self.world.root, "-c", "core.fsync=all", "merge", "--ff-only", sha)
-        except _CURSOR_ERRORS:
-            # A checkout can become unreadable during Git itself. Keep other
-            # failures as they were when the cursor still answers.
-            read_world_cursor(self.world)
-            raise
+        except _CURSOR_ERRORS as error:
+            # A later cursor read can succeed even if Git lost the checkout.
+            raise WorldUpdatePending(f"world application failed: {error}") from error
 
     def _blocking_paths(self, head: str, sha: str) -> set[str]:
-        """Dirty files the update would replace, including file/directory conflicts."""
+        """Unmerged entries and dirty paths the update would replace."""
         try:
-            dirty = self._dirty_paths()
+            dirty, unmerged = self._dirty_paths()
+            if unmerged:
+                return unmerged
             if not dirty:
                 return set()
             raw = self._git(
                 self.world.root, "diff", "--no-renames", "--name-only", "-z", head, sha
             ).stdout
-        except _CURSOR_ERRORS:
-            read_world_cursor(self.world)
-            raise
+        except _CURSOR_ERRORS as error:
+            raise WorldUpdatePending(f"world path check failed: {error}") from error
         writes = set(raw.split("\0")) - {""}
         def parents(path: str):
             while "/" in path:
@@ -610,7 +633,7 @@ class WorldTurnCheckpoint:
         collisions.update(path for path in dirty if not writes.isdisjoint(parents(path)))
         return collisions
 
-    def _dirty_paths(self) -> set[str]:
+    def _dirty_paths(self) -> tuple[set[str], set[str]]:
         """Name every path the working tree has diverged on, tracked or not.
 
         Only a path that is *both* dirty and applied can be lost, so the
@@ -622,18 +645,21 @@ class WorldTurnCheckpoint:
         raw = self._git(self.world.root, "status", "--porcelain", "--untracked-files=all", "-z").stdout
         fields = [field for field in raw.split("\0") if field]
         paths: set[str] = set()
+        unmerged: set[str] = set()
         index = 0
         while index < len(fields):
             entry = fields[index]
             status, path = entry[:2], entry[3:]
             paths.add(path)
+            if "U" in status or status in {"AA", "DD"}:
+                unmerged.add(path)
             # A rename or copy carries its source in the following field.
             if "R" in status or "C" in status:
                 index += 1
                 if index < len(fields):
                     paths.add(fields[index])
             index += 1
-        return paths
+        return paths, unmerged
 
     def _remove_worktree(self, path: Path) -> None:
         if not self.broker.path_exists(path):

@@ -60,9 +60,13 @@ A local change or a scoped notice makes it due, with a 30-second fallback until
 a notice confirms the subscription. If its local HEAD cannot be read during
 discovery, the exchange stays due while the pass continues. The existing
 operator result route reports the condition once per repository per UTC day.
-The worker compares the incoming revision with the pinned local commit. If it
-loses the cursor, the exchange stays due and retries after the usual backoff,
-including when the same commit becomes readable again.
+If receipt storage is unavailable during discovery or exchange, a later poll
+retries the notice even if the cursor has recovered. The worker compares the
+incoming revision with the pinned local commit and applies it with Git's
+fast-forward under the lease. Unmerged index entries and overlapping local
+edits hold application. If the worker loses the checkout, the exchange stays
+due and retries after backoff, including when the same commit becomes readable
+again. Polls on the same commit wait for the integration retry deadline.
 Integration and publication use the [attempt rule](failure-boundaries.md#trying-again) as
 `<name>:integrate` and `<name>:publish`. It takes the repository's lease, so it
 never runs beside that repository's task publication.

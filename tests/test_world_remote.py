@@ -151,6 +151,33 @@ def test_cleaning_a_dirty_path_releases_held_fast_forward(setup) -> None:
     assert checkpoint.state.attempts.held() == []
 
 
+def test_markerless_unmerged_index_holds_fast_forward_until_resolved(setup) -> None:
+    tmp_path, remote, world, other = setup
+    incoming = _commit(other, "incoming.md", "from remote\n")
+    _git("push", "-q", "origin", "main", cwd=other)
+    head = _git("rev-parse", "HEAD", cwd=world)
+    blob = _git("rev-parse", "HEAD:shared.md", cwd=world)
+    index_info = f"0 {'0' * len(blob)}\tshared.md\n" + "".join(
+        f"100644 {blob} {stage}\tshared.md\n" for stage in (1, 2, 3))
+    subprocess.run(["git", "update-index", "--index-info"], cwd=world,
+                   input=index_info, text=True, check=True)
+    assert _git("status", "--porcelain", cwd=world) == "UU shared.md"
+    checkpoint = _checkpoint(tmp_path, world, remote)
+
+    with pytest.raises(WorldPathsUncommitted, match="unmerged index entries"):
+        checkpoint.converge()
+    with pytest.raises(Held) as failure:
+        checkpoint.converge()
+    assert failure.value.refused
+    assert _git("rev-parse", "HEAD", cwd=world) == head
+    assert _git("status", "--porcelain", cwd=world) == "UU shared.md"
+
+    _git("add", "shared.md", cwd=world)
+    checkpoint.converge()
+    assert _git("rev-parse", "HEAD", cwd=world) == incoming
+    assert checkpoint.state.attempts.held() == []
+
+
 @pytest.mark.parametrize(("dirty", "incoming"), [
     ("nested/file", "nested/file"),
     ("nested", "nested/file"),
