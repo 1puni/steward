@@ -11,10 +11,14 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Lock
 
 from steward_harness.runtime.contracts import NativeStorageDeferred, RuntimeExecutionError, RuntimeRequest
 from steward_harness.runtime.execution import UntrustedExecutionBroker
-from steward_harness.runtime.native_evidence import CAPTURED_ROOT
+from steward_harness.runtime.native_evidence import CAPTURED_ROOT, log
+
+_exclude_notices: set[str] = set()
+_exclude_notice_lock = Lock()
 
 _PREPARE = r'''
 import json, os, pathlib, shutil, stat, subprocess, sys, tempfile, uuid
@@ -446,6 +450,12 @@ def native_workspace(
         if result.returncode:
             raise RuntimeExecutionError("Native evidence preservation failed; originals retained: "
                                         + result.stderr.strip()[-500:])
+        if operation == "check" and result.stdout:
+            scope, detail = json.loads(result.stdout)
+            with _exclude_notice_lock:
+                if scope not in _exclude_notices:
+                    _exclude_notices.add(scope)
+                    log.warning("Could not exclude native evidence marker at %s: %s", scope, detail)
 
     def prepare_temporary(native_home):
         if request.resolved.provider not in {"claude", "glm"}:

@@ -15,8 +15,10 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 # Stop admitting native writers before generation growth exhausts disk.
@@ -94,6 +96,49 @@ def _git(workspace: Path, *args: str, input_text: str | None = None,
     if result.returncode:
         raise RuntimeError(f'native record capture: git {args[0]} failed: {result.stderr.strip()[-500:]}')
     return result.stdout
+
+
+def _exclude_pending_marker(workspace: Path) -> None:
+    scope = workspace
+    entry = EVIDENCE_PENDING.encode()
+    try:
+        inside, location = _git(workspace, 'rev-parse', '--is-inside-work-tree',
+                                '--path-format=absolute', '--git-path', 'info/exclude').split('\n', 1)
+        if inside != 'true':
+            raise RuntimeError('not inside a Git working tree')
+        scope = exclude = Path(location.removesuffix('\n'))
+        try:
+            descriptor = os.open(exclude, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            contents, mode = b'', 0o644
+        else:
+            with os.fdopen(descriptor, 'rb') as stream:
+                mode = os.fstat(stream.fileno()).st_mode
+                if not stat.S_ISREG(mode):
+                    raise OSError('Git exclude is not a regular file')
+                contents = stream.read()
+            if entry in contents.splitlines():
+                return
+            if not mode & 0o222 or not os.access(exclude, os.W_OK):
+                raise PermissionError('Git exclude is read-only')
+        exclude.parent.mkdir(exist_ok=True)
+        # Concurrent registrations of this single rule produce the same bytes.
+        stream = tempfile.NamedTemporaryFile(dir=exclude.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                os.fchmod(stream.fileno(), stat.S_IMODE(mode))
+                stream.write(contents)
+                if contents and not contents.endswith(b'\n'):
+                    stream.write(b'\n')
+                stream.write(entry + b'\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, exclude)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(json.dumps([str(scope), str(error)]))
 
 
 #: Touched after each capture into one repository (suffixed with that
@@ -236,6 +281,7 @@ if __name__ == '__main__':
             print(error, file=sys.stderr)
             sys.exit(75)  # EX_TEMPFAIL: admission deferred, nothing started.
         if workspace:
+            _exclude_pending_marker(Path(workspace))
             marker = Path(workspace) / EVIDENCE_PENDING
             descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             os.fsync(descriptor)

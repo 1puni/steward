@@ -1,14 +1,17 @@
 """Native files belong to candidate Git worlds; launch credentials do not."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 import subprocess
+from threading import Barrier
 
 import pytest
 
 from steward_harness.config.schema import UntrustedExecutionConfig
 from steward_harness.runtime.contracts import RuntimeExecutionError, RuntimeRequest, resolve_model
 from steward_harness.runtime.execution import UntrustedExecutionBroker
+from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
 from steward_harness.runtime.native_workspace import capture_records, native_workspace
 
 SESSION = '11111111-1111-4111-8111-111111111111'
@@ -246,9 +249,97 @@ def _git(cwd, *args):
         cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
-def test_owner_records_reach_the_index_not_the_checkout(setup):
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
+@pytest.fixture
+def pending_worktrees(setup, tmp_path):
+    world = setup[1].cwd
+    (world / 'tracked').touch()
+    _git(world, 'add', 'tracked')
+    _git(world, 'commit', '-qm', 'base')
+    linked = tmp_path / 'linked'
+    _git(world, 'worktree', 'add', '-qd', str(linked))
+    exclude = world / '.git/info/exclude'
+    exclude.write_bytes(b'# existing comment\r\nlocal-cache')
+    return world, linked, exclude
 
+
+def test_pending_marker_stays_out_of_git_in_both_worktrees(setup, pending_worktrees):
+    world, linked, exclude = pending_worktrees
+    for cwd in (world, linked):
+        marker = cwd / EVIDENCE_PENDING
+        with mapped(setup, cwd=cwd):
+            assert 'info/exclude:' in _git(linked, 'check-ignore', '-v', EVIDENCE_PENDING)
+            assert marker.exists()
+            assert _git(cwd, 'status', '--porcelain', '--untracked-files=all') == ''
+            assert _git(cwd, 'ls-files', '--others', '--exclude-standard') == ''
+            for option in ('-A', '.'):
+                _git(cwd, 'add', option)
+                assert _git(cwd, 'ls-files', EVIDENCE_PENDING) == ''
+            with pytest.raises(subprocess.CalledProcessError) as refused:
+                _git(cwd, 'add', '--', EVIDENCE_PENDING)
+            assert 'ignored' in refused.value.stderr
+            (cwd / 'tracked').write_text('changed')
+            _git(cwd, 'commit', '-qam', 'tracked update')
+            assert EVIDENCE_PENDING not in _git(cwd, 'ls-tree', '-r', '--name-only', 'HEAD')
+            untracked = cwd / 'untracked'
+            untracked.touch()
+            _git(cwd, 'stash', 'push', '-u')
+            assert marker.exists() and not untracked.exists()
+            _git(cwd, 'clean', '-f')
+            assert marker.exists()
+        assert not marker.exists()
+        with mapped(setup, cwd=cwd):
+            _git(cwd, 'clean', '-fx')
+            assert not marker.exists()
+    assert exclude.read_bytes() == b'# existing comment\r\nlocal-cache\n' + EVIDENCE_PENDING.encode() + b'\n'
+
+
+def test_concurrent_first_pending_markers_preserve_shared_excludes(setup, pending_worktrees):
+    world, linked, exclude = pending_worktrees
+    ready = Barrier(2, timeout=10)
+
+    def write_marker(cwd):
+        ready.wait()
+        with mapped(setup, cwd=cwd, execution_id=None, native_owner=cwd.name):
+            assert _git(cwd, 'check-ignore', '--', EVIDENCE_PENDING).strip() == EVIDENCE_PENDING
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(write_marker, (world, linked)))
+    assert exclude.read_bytes() == b'# existing comment\r\nlocal-cache\n' + EVIDENCE_PENDING.encode() + b'\n'
+
+
+@pytest.mark.parametrize('in_git', [True, False])
+def test_pending_marker_survives_exclude_failure_with_one_notice(setup, caplog, tmp_path, in_git):
+    cwd = setup[1].cwd if in_git else tmp_path
+    if in_git:
+        exclude = cwd / '.git/info/exclude'
+        exclude.write_text('# read-only\n')
+        exclude.chmod(0o444)
+    for _ in range(2):
+        with mapped(setup, cwd=cwd) as native:
+            assert (cwd / EVIDENCE_PENDING).exists()
+            if in_git:
+                (native.home / 'sessions/record').write_text('native evidence')
+        assert not (cwd / EVIDENCE_PENDING).exists()
+    assert caplog.text.count('Could not exclude native evidence marker') == 1
+    if in_git:
+        assert exclude.read_text() == '# read-only\n'
+        assert _git(cwd, 'show', ':artefacts/codex/sessions/record') == 'native evidence'
+
+
+def test_exclude_leaves_a_marker_already_tracked_in_head_visible(setup, pending_worktrees):
+    world, linked, _ = pending_worktrees
+    (world / EVIDENCE_PENDING).touch()
+    _git(world, 'add', '-f', EVIDENCE_PENDING)
+    _git(world, 'commit', '-qm', 'tracked marker')
+    _git(linked, 'checkout', '-q', '--detach', _git(world, 'rev-parse', 'HEAD').strip())
+    marker = linked / EVIDENCE_PENDING
+    assert marker.exists()
+    with mapped(setup, cwd=linked):
+        marker.write_text('changed')
+        assert _git(linked, 'status', '--porcelain') == f' M {EVIDENCE_PENDING}\n'
+
+
+def test_owner_records_reach_the_index_not_the_checkout(setup):
     _, request, _ = setup
     record = f'sessions/2026/10/04/rollout-{SESSION}.jsonl'
     with mapped(setup, native_owner='one') as native:
@@ -799,7 +890,6 @@ def test_complete_owner_evidence_survives_failed_git_capture_and_generation_chan
 def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     import json
     import subprocess
-    from steward_harness.runtime.native_evidence import EVIDENCE_PENDING
 
     broker, request, _ = setup
     original = broker.run
