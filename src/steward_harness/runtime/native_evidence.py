@@ -343,6 +343,19 @@ def _record_blobs(workspace: Path, root: Path, files: dict[str, os.stat_result],
     return records
 
 
+def _stage_records(workspace: Path, entries: list[tuple[str, str, str]], *,
+                   index: Path | None = None, verify_under: tuple[str, ...] = ()) -> None:
+    env = {"GIT_INDEX_FILE": str(index)} if index is not None else None
+    _git(workspace, "update-index", "--add", "-z", "--index-info",
+         input_text="".join(f"{mode} {blob}\t{path}\0" for mode, blob, path in entries),
+         env=env, durable=bool(verify_under))
+    if verify_under:
+        # update-index can skip an invalid path with a successful exit.
+        indexed = set(_git(workspace, "ls-files", "--stage", "-z", "--", *verify_under, env=env).split("\0"))
+        if any(f"{mode} {blob} 0\t{path}" not in indexed for mode, blob, path in entries):
+            raise IncompleteEvidence("native records did not reach the capture index")
+
+
 def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: bool = True,
             recovery_index: Path | None = None, verify: bool = False) -> int:
     """Stage every record under home/<name> at <relative>/... in `workspace`'s index.
@@ -413,10 +426,8 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
     for name, previous in inventory.items():
         _verify_inventory(roots[name], previous)
     if entries:
-        _git(workspace, 'update-index', '--add', '-z', '--index-info', input_text=''.join(
-            f'{mode} {blob}\t{target}\0' for mode, blob, target in entries),
-            env={'GIT_INDEX_FILE': str(recovery_index)} if recovery_index is not None else None,
-            durable=verify)
+        _stage_records(workspace, entries, index=recovery_index,
+                       verify_under=tuple(mappings.values()) if verify else ())
     if recovery_index is not None:
         return len(entries)
     if not entries:
@@ -426,11 +437,6 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
         return 0
     _git(workspace, 'update-index', '-z', '--skip-worktree', '--stdin',
          input_text=''.join(f'{target}\0' for _, _, target in entries), durable=verify)
-    if verify:
-        indexed = set(_git(workspace, 'ls-files', '--stage', '-z', '--',
-                           *mappings.values()).split('\0'))
-        if any(f'{mode} {blob} 0\t{target}' not in indexed for mode, blob, target in entries):
-            raise IncompleteEvidence("native records did not reach the checkout index")
     # A checkout from before capture may still hold an older copy. The home is
     # the authority now; left in place, a later release would commit it back.
     root = Path(os.path.realpath(workspace))
@@ -529,9 +535,8 @@ def _pin_records(workspace: Path, marker: Path, sources: list, *, recover_homes:
             if not snapshot:
                 continue
             index.unlink(missing_ok=True)
-            _git(workspace, "update-index", "--add", "-z", "--index-info", input_text="".join(
-                f"{mode} {blob}\t{path}\0" for path, (mode, blob) in snapshot.items()),
-                env={"GIT_INDEX_FILE": str(index)}, durable=True)
+            _stage_records(workspace, [(mode, blob, path) for path, (mode, blob) in snapshot.items()],
+                           index=index, verify_under=_record_paths(sources))
             append(index, "steward: retain checkout native records")
         for home, mappings in sources if recover_homes else ():
             index.unlink(missing_ok=True)

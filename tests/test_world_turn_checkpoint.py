@@ -1077,7 +1077,7 @@ def test_scratch_recovery_extends_a_pin_after_interruption(tmp_path, monkeypatch
     assert not path.exists()
 
 
-@pytest.mark.parametrize("partial", ["empty", "missing-root", "skipped", "missing-index"])
+@pytest.mark.parametrize("partial", ["empty", "missing-root", "skipped", "missing-index", "git-skips"])
 def test_scratch_recovery_refuses_incomplete_source_inventory(tmp_path, partial):
     from steward_harness.runtime.native_evidence import evidence_pending, run_evidence
 
@@ -1096,6 +1096,10 @@ def test_scratch_recovery_refuses_incomplete_source_inventory(tmp_path, partial)
     if partial == "missing-index":
         (root / "real.jsonl").write_text("known home is readable")
         _git_path(path, "index").unlink()
+    if partial == "git-skips":
+        (root / ".git").mkdir()
+        (root / ".git/record").write_text("Git can ignore an entry despite a successful return")
+        (root / "real.jsonl").write_text("other record cannot stand in for an omitted one")
     run_evidence(checkpoint.broker, "begin", path, home=home, records={"sessions": "artefacts/sessions"})
 
     checkpoint.cleanup_integrations()
