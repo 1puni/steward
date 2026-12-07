@@ -330,10 +330,11 @@ def capture_records(execution_id: str) -> bool:
     The caller is whoever learns the session ended, such as a task slice
     closing with anything but `continue`. Returns whether the id was known.
     """
-    capture = _captures.pop(execution_id, None)
+    capture = _captures.get(execution_id)
     if capture is None:
         return False
     capture()
+    del _captures[execution_id]
     return True
 
 
@@ -522,17 +523,22 @@ def native_workspace(
                 evidence("capture", sibling, captured)
     prepare_temporary(workspace.home)
     evidence("begin", workspace.home, captured)
-    if request.execution_id:
-        _captures[request.execution_id] = lambda: evidence("capture", workspace.home, captured)
-        while len(_captures) > 64:
-            del _captures[next(iter(_captures))]
+
+    def retry_capture():
+        evidence("begin", workspace.home, captured)
+        evidence("capture", workspace.home, captured)
+
     try:
         yield workspace
     finally:
         # ProcessController has already torn down the provider and descendants.
-        # Homes are retained; records reach Git at the session's start, daily
-        # while it runs, and when the caller says it ended (`capture_records`).
-        evidence("capture", workspace.home, captured, force=False)
+        # A resumed session can write another companion inside the throttle
+        # interval. Keep the retry available even when final capture fails.
+        if request.execution_id:
+            _captures[request.execution_id] = retry_capture
+            while len(_captures) > 64:
+                del _captures[next(iter(_captures))]
+        evidence("capture", workspace.home, captured)
 
 
 @contextmanager

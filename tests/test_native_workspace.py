@@ -271,12 +271,19 @@ def test_owner_records_reach_the_index_not_the_checkout(setup):
         assert resumed.home == native.home
         assert resumed.resume == str(native.home / record)
         (native.home / record).write_text('original\nresumed\n')
-    # A running session's records are not re-captured after every invocation:
-    # the first reached Git, the next waits for the daily interval or the end.
-    assert _git(request.cwd, 'diff', '--cached', '--name-only') == ''
-    assert capture_records(request.execution_id)
-    assert _git(request.cwd, 'diff', '--cached', '--name-only') == world_path + '\n'
+        companion = resumed.home / Path(record).with_suffix('') / 'child.jsonl'
+        companion.parent.mkdir()
+        companion.write_text('companion from the resumed turn')
     assert _git(request.cwd, 'show', ':' + world_path) == 'original\nresumed\n'
+    child_path = 'artefacts/codex/' + companion.relative_to(resumed.home).as_posix()
+    assert _git(request.cwd, 'show', ':' + child_path) == 'companion from the resumed turn'
+    assert not evidence_pending(broker, request.cwd)
+
+    # A later companion can be picked up from the stopped home before closure.
+    late = companion.with_name('late.jsonl')
+    late.write_text('late companion')
+    assert capture_records(request.execution_id)
+    assert _git(request.cwd, 'show', ':artefacts/codex/' + late.relative_to(resumed.home).as_posix()) == 'late companion'
     assert not capture_records(request.execution_id)  # consumed
 
 
@@ -288,12 +295,13 @@ def test_a_superseded_home_is_captured_when_its_successor_starts(setup):
         (first.home / record).write_text('first\n')
     with mapped(setup, native_owner='one', provider_session_id=SESSION) as resumed:
         (resumed.home / record).write_text('first\nsecond\n')
-    # Inside the interval a running session's growth waits.
-    assert _git(request.cwd, 'show', ':' + world_path) == 'first\n'
+    # A companion that arrived after final capture must survive supersession.
+    assert _git(request.cwd, 'show', ':' + world_path) == 'first\nsecond\n'
+    (resumed.home / record).write_text('first\nsecond\nlate\n')
     with mapped(setup, native_owner='one', native_generation=2) as successor:
         assert successor.home != first.home
         # Its successor's start ends the first home: the records are in the index.
-        assert _git(request.cwd, 'show', ':' + world_path) == 'first\nsecond\n'
+    assert _git(request.cwd, 'show', ':' + world_path) == 'first\nsecond\nlate\n'
 
 
 @pytest.mark.parametrize('checkout', ['released', 'uncaptured'])
@@ -825,6 +833,12 @@ def test_failed_capture_retains_home_and_pending_checkout(setup, monkeypatch):
     assert (native.home / 'unique.sqlite').read_bytes() == b'uncaptured native queue'
     assert (native.home / 'sessions/latest.jsonl').read_text() == 'last tool result'
     assert evidence_pending(broker, request.cwd)
+    with pytest.raises(RuntimeExecutionError):
+        capture_records(request.execution_id)
+    monkeypatch.setattr(broker, 'run', original)
+    assert capture_records(request.execution_id)
+    assert _git(request.cwd, 'show', ':artefacts/codex/sessions/latest.jsonl') == 'last tool result'
+    assert not evidence_pending(broker, request.cwd)
 
 
 @pytest.mark.parametrize('provider', ['claude', 'glm'])

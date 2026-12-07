@@ -191,10 +191,10 @@ def _clear(workspace: Path, marker: Path) -> None:
     legacy = workspace / _LEGACY_MARKER
     # The legacy reader may run as soon as this name disappears. All
     # evidence must already be reachable before we get here.
-    legacy.unlink(missing_ok=True)
-    _sync_directory(workspace)
     if _git(workspace, "ls-files", "--", _LEGACY_MARKER):
         _git(workspace, "update-index", "--skip-worktree", "--", _LEGACY_MARKER, durable=True)
+    legacy.unlink(missing_ok=True)
+    _sync_directory(workspace)
     marker.unlink(missing_ok=True)
     _sync_directory(marker.parent)
     _unlock_registration(marker.parent)
@@ -308,6 +308,20 @@ def _verify_inventory(root: Path, previous: dict[str, os.stat_result], *, option
         raise IncompleteEvidence(f"native records changed during capture: {root.name}")
 
 
+def _record_blobs(workspace: Path, root: Path, files: dict[str, os.stat_result], *, write: bool) -> dict:
+    records = {}
+    names = sorted(files)
+    flags = ("-w",) if write else ()
+    for start in range(0, len(names), 128):
+        batch = names[start:start + 128]
+        blobs = _git(workspace, "hash-object", "--no-filters", *flags, "--",
+                     *(str(root / name) for name in batch), durable=write).splitlines()
+        for name, blob in zip(batch, blobs, strict=True):
+            mode = "100755" if files[name].st_mode & stat.S_IXUSR else "100644"
+            records[name] = (mode, blob)
+    return records
+
+
 def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: bool = True,
             recovery_index: Path | None = None, verify: bool = False) -> int:
     """Stage every record under home/<name> at <relative>/... in `workspace`'s index.
@@ -336,20 +350,24 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
     entries: list[tuple[str, str, str]] = []
     for name, relative in mappings.items():
         root = home / name
-        if not verify and (root.is_symlink() or not root.is_dir()):
+        if verify:
+            for path, info in inventory[name].items():
+                if info.st_size > MAX_RECORD_BYTES:
+                    raise IncompleteEvidence(f"native record exceeds the retention cap: {path}")
+            entries.extend((mode, blob, f"{relative}/{path}") for path, (mode, blob) in
+                           _record_blobs(workspace, root, inventory[name], write=True).items())
             continue
-        index = (home / f'.steward-index-{tag}-{name}' if recovery_index is None else
-                 recovery_index.with_name('source-index'))
-        if recovery_index is not None:
-            index.unlink(missing_ok=True)
+        if root.is_symlink() or not root.is_dir():
+            continue
+        index = home / f'.steward-index-{tag}-{name}'
         # Only this capture writes this index; a lock left by a killed one is stale.
         Path(str(index) + '.lock').unlink(missing_ok=True)
         private = {'GIT_DIR': git_dir, 'GIT_WORK_TREE': str(root), 'GIT_INDEX_FILE': str(index)}
         for attempt in range(2):
-            _git(root, 'add', '--all', '--force', '--', '.', env=private, durable=verify)
+            _git(root, 'add', '--all', '--force', '--', '.', env=private)
             # Measure the staged blob even if the provider has since rotated its file.
             try:
-                tree = _git(root, 'write-tree', env=private, durable=verify).strip()
+                tree = _git(root, 'write-tree', env=private).strip()
                 listing = _git(root, 'ls-tree', '-r', '-l', '-z', tree, env=private)
                 break
             except RuntimeError:
@@ -358,27 +376,19 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
                 # A private index is a cache, not a Git root. An abandoned
                 # checkout can leave cached trees/blobs eligible for pruning.
                 index.unlink(missing_ok=True)
-        staged = set()
         for line in listing.split('\0'):
             if not line:
                 continue
             meta, path = line.split('\t', 1)
             mode, _kind, blob, object_size = meta.split()
             if mode not in {'100644', '100755'}:
-                if verify:
-                    raise IncompleteEvidence(f"native record was skipped by Git: {path}")
                 continue
             size = int(object_size)
             if size > MAX_RECORD_BYTES:
-                if verify:
-                    raise IncompleteEvidence(f"native record exceeds the retention cap: {path}")
                 log.warning('native record %s/%s is %d bytes, over the %d byte retention cap; '
                             'left in the home, not captured', name, path, size, MAX_RECORD_BYTES)
                 continue
-            staged.add(path)
             entries.append((mode, blob, f'{relative}/{path}'))
-        if verify and staged != inventory[name].keys():
-            raise IncompleteEvidence(f"native record inventory differs from Git: {name}")
     for name, previous in inventory.items():
         _verify_inventory(roots[name], previous)
     if entries:
@@ -395,6 +405,11 @@ def capture(home: Path, mappings: dict[str, str], workspace: Path, *, force: boo
         return 0
     _git(workspace, 'update-index', '-z', '--skip-worktree', '--stdin',
          input_text=''.join(f'{target}\0' for _, _, target in entries), durable=verify)
+    if verify:
+        indexed = set(_git(workspace, 'ls-files', '--stage', '-z', '--',
+                           *mappings.values()).split('\0'))
+        if any(f'{mode} {blob} 0\t{target}' not in indexed for mode, blob, target in entries):
+            raise IncompleteEvidence("native records did not reach the checkout index")
     # A checkout from before capture may still hold an older copy. The home is
     # the authority now; left in place, a later release would commit it back.
     root = Path(os.path.realpath(workspace))
@@ -431,15 +446,8 @@ def _checkout_records(workspace: Path, paths: tuple[str, ...], *, write: bool) -
         if any(relative.startswith(other + "/") for other in paths):
             continue
         files = _inventory(root, optional=True)
-        names = sorted(files)
-        flags = ("-w",) if write else ()
-        for start in range(0, len(names), 128):
-            batch = names[start:start + 128]
-            blobs = _git(workspace, "hash-object", "--no-filters", *flags,
-                         "--", *(str(root / name) for name in batch), durable=write).splitlines()
-            for name, blob in zip(batch, blobs, strict=True):
-                mode = "100755" if files[name].st_mode & stat.S_IXUSR else "100644"
-                records[f"{relative}/{name}"] = (mode, blob)
+        records.update((f"{relative}/{path}", entry)
+                       for path, entry in _record_blobs(workspace, root, files, write=write).items())
         _verify_inventory(root, files, optional=True)
     return records
 
@@ -605,8 +613,21 @@ def _main() -> None:
             elif operation == 'recover':
                 _recover_scratch(Path(workspace), marker, sources)
             else:
-                capture(Path(home), records, Path(workspace), force=policy.get('force', True))
-                if source in sources:
+                if None in sources:
+                    raise IncompleteEvidence("legacy native evidence requires inspection before capturing")
+                checkout = Path(workspace)
+                held = source in sources
+                scratch = held and checkout.name.startswith("integration-")
+                if scratch:
+                    # The capture can replace a record already on disk or in
+                    # the index. Keep that version before staging the home.
+                    _pin_records(checkout, marker, sources, recover_homes=False)
+                captured = capture(Path(home), records, checkout, force=policy.get('force', True), verify=held)
+                if held and captured >= 0:
+                    if scratch:
+                        # The preceding build can remove clear scratch at
+                        # startup, even before its staged records are accepted.
+                        _pin_records(checkout, marker, sources, recover_homes=False)
                     remaining = [entry for entry in sources if entry != source]
                     if remaining:
                         _save_custody(marker, remaining)
