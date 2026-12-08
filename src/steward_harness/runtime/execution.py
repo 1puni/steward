@@ -811,4 +811,7 @@ class UntrustedExecutionBroker:
         if not self.enabled:
             return {}
         _user, uid, gid, _home = self._resolved_identity()
-        return {"user": uid, "group": gid, "extra_groups": (), "umask": 0o077}
+        # The same groups the launcher gives model-run code, so the boundary
+        # self-check probes exactly the identity that runs.
+        from steward_harness.runtime.ownership_launcher import account_groups
+        return {"user": uid, "group": gid, "extra_groups": account_groups(uid, gid), "umask": 0o077}

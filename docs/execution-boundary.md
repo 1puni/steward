@@ -50,8 +50,13 @@ and the default branch to a private bare store beside the state database; a late
 configuration change cannot silently reuse the store for a different remote.
 
 When this block is enabled, the harness launches provider CLIs, repository gates,
-command probes, and Telegram product adapters with the configured UID and GID, an empty
-supplementary-group list, and umask `077`. Provider children receive only a small
+command probes, and Telegram product adapters with the configured UID and GID, the
+execution account's own supplementary groups (never group 0), and umask `077`.
+The boundary self-check probes access with that same group list, so the account's
+groups are the operating system's grant: `id <agent>` is the whole answer, and an
+operator grants a read capability such as the journal by adding the account to
+`systemd-journal`, never to a group that confers authority (`docker`, `sudo`,
+credential readers). Provider children receive only a small
 locale/network/TLS environment allowlist plus provider-specific API variables. Gates,
 command probes, and product adapters receive the ordinary allowlist and harness-owned
 adapter metadata but never provider API variables. Variables such as `GITHUB_TOKEN`,
@@ -97,8 +102,10 @@ invocation on normal completion, cancellation, or controller death. Other
 invocations have separate units. The trusted launcher and interpreter must have
 root-owned, non-writable namespaces. The launcher uses the resolved interpreter
 with isolated mode and site initialization disabled; credentials travel in a private temporary
-file, never service arguments. The guardian's workload child drops supplementary
-groups, GID and UID before executing model-controlled code.
+file, never service arguments. The guardian's workload child replaces the
+controller's supplementary groups with the execution account's own, then drops
+GID and UID before executing model-controlled code. Controller-selected Git
+transport and metadata queries below still run with no supplementary groups.
 
 A read-only provider run gets its fence from the same unit: `ReadOnlyPaths=/`,
 `ReadWritePaths=` for the provider's own home and scratch, `PrivateTmp=`, `NoNewPrivileges=` so no setuid helper (`crontab`,
