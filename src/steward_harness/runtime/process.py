@@ -120,6 +120,8 @@ class ProcessController:
         over_budget: Callable[[], str | None] | None = None,
         retain_stdout: bool = True,
         storage_paths: Sequence[Path] = (),
+        read_only: Sequence[Path] = (),
+        writable: Sequence[Path] = (),
     ) -> ProcessOutput:
         """Run a bounded child; command-only calls use the broker's credentialless policy.
 
@@ -133,6 +135,8 @@ class ProcessController:
         ``timeout_seconds=None`` means no routine deadline; cancellation still
         takes the same cooperative-then-containment path. ``over_budget``
         names an exhausted budget, and is stopped exactly like a deadline.
+        ``read_only`` paths are mounted read-only for a provider, with
+        ``writable`` re-opened beneath them (see the broker's ``popen``).
         ``retain_stdout=False`` is for callers that consume every line: only
         the current line is held, so a long metered stream cannot exhaust the
         retention limit.
@@ -160,7 +164,8 @@ class ProcessController:
                 process = self._broker.popen_command(command, cwd=cwd, **process_args)
             else:
                 process = self._broker.popen(
-                    command, cwd=cwd, env=child_env, **process_args
+                    command, cwd=cwd, env=child_env, read_only=read_only,
+                    writable=writable, **process_args
                 )
         except (OSError, ValueError) as error:
             if command_only:

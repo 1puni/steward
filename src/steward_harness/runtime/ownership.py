@@ -139,9 +139,29 @@ class OwnedProcess(subprocess.Popen):
         return result
 
 
+def _mount_properties(read_only: Sequence[Path], writable: Sequence[Path],
+                      inaccessible: Sequence[Path]) -> list[str]:
+    """The invocation unit's own mount namespace: the operating system's fence.
+
+    Read-only paths cover everything beneath them, including entries created
+    later and links planted inside; writable paths re-open the provider's own
+    home and scratch beneath them. An absent inaccessible path is ignored.
+    """
+    properties = []
+    for name, paths, prefix in (("ReadOnlyPaths", read_only, ""), ("ReadWritePaths", writable, "-"),
+                                ("InaccessiblePaths", inaccessible, "-")):
+        for path in paths:
+            if not path.is_absolute() or any(char.isspace() for char in str(path)):
+                raise ValueError(f"{name} needs absolute paths without whitespace: {path}")
+            properties += ["-p", f"{name}={prefix}{path}"]
+    return properties
+
+
 def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str],
-          *, uid: int, gid: int, **kwargs: Any) -> OwnedProcess:
+          *, uid: int, gid: int, read_only: Sequence[Path] = (), writable: Sequence[Path] = (),
+          inaccessible: Sequence[Path] = (), **kwargs: Any) -> OwnedProcess:
     prerequisites()
+    fence = _mount_properties(read_only, writable, inaccessible)
     scratch = Path(tempfile.mkdtemp(prefix='steward-exec-', dir='/run'))
     unit = 'steward-exec-' + uuid.uuid4().hex + '.service'
     try:
@@ -154,6 +174,7 @@ def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str
                 '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=5s',
                 '-p', 'Slice=system.slice',
                 '-p', 'ExecStopPost=' + shlex.join(['/bin/rm', '-rf', str(scratch)]),
+                *fence,
                 str(Path(sys.executable).resolve()), '-I', '-S', str(_LAUNCHER), str(payload)]
         return OwnedProcess(argv, unit=unit, payload=payload, cwd='/',
                             env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'}, **kwargs)

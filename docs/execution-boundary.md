@@ -100,6 +100,13 @@ with isolated mode and site initialization disabled; credentials travel in a pri
 file, never service arguments. The guardian's workload child drops supplementary
 groups, GID and UID before executing model-controlled code.
 
+A read-only provider run gets its fence from the same unit: `ReadOnlyPaths=` for
+its working directory, `ReadWritePaths=` for the provider's own home and scratch
+beneath it, and `InaccessiblePaths=` for the execution account's Git, GitHub CLI
+and SSH credential stores. The mount namespace covers entries and links created
+during the run, which a provider sandbox listing paths cannot. A host without
+owned invocations refuses a read-only mount rather than running unbounded.
+
 Controller-selected Git path queries have a narrower direct lane: built-in
 `rev-parse --show-toplevel`, `--git-common-dir`, and `--git-path` for the fixed
 interruption markers, optionally with absolute path output. Interruption guards

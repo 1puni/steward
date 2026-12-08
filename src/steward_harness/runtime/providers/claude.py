@@ -718,6 +718,10 @@ class ClaudeRuntime:
         )
         return ClaudeInputStream(request, lifecycle, attest=self.family == "claude")
 
+    def _fenced(self, request: RuntimeRequest) -> bool:
+        """Whether this read-only run gets an operating-system read-only mount."""
+        return request.sandbox_mode != "workspace-write" and self._controller.broker.fences_read_only
+
     def _execute(self, request, session_id, environment, *, resume=None):
         command = self._command(request, resume or session_id,
                                 native_tmp=environment.get("CLAUDE_CODE_TMPDIR"))
@@ -731,6 +735,12 @@ class ClaudeRuntime:
                 command,
                 cwd=request.cwd,
                 storage_paths=(Path(environment["CLAUDE_CONFIG_DIR"]), request.cwd),
+                # The provider still writes its own home and scratch, even
+                # where they sit beneath the read-only working directory.
+                read_only=(request.cwd,) if self._fenced(request) else (),
+                writable=tuple(Path(environment[name]) for name in (
+                    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR")
+                    if name in environment) if self._fenced(request) else (),
                 env=environment,
                 timeout_seconds=request.timeout_seconds,
                 on_stdout_line=stream.consume,
@@ -830,7 +840,10 @@ class ClaudeRuntime:
             settings["env"] = {"CLAUDE_CODE_TMPDIR": native_tmp}
         # A dropped OS identity is the boundary. Asking the provider to police
         # itself on top of an enforced boundary buys nothing and costs reasoning.
-        unrestricted = self._controller.broker.enabled and request.sandbox_mode == "workspace-write"
+        # A read-only run whose working directory the operating system mounts
+        # read-only is bounded the same way: any command, no command list.
+        unrestricted = self._controller.broker.enabled and (
+            request.sandbox_mode == "workspace-write" or self._fenced(request))
         if unrestricted:
             settings["sandbox"] = {"enabled": False}
         settings.update(

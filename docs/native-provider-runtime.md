@@ -465,7 +465,15 @@ The Codex App Server uses the configured native home without blanket suppression
 of native goals, skills or agents. With a native home, Claude/GLM do not run in
 safe mode and do not suppress settings. Writable turns allow the native Agent
 tool alongside search, file, and shell tools. The native sandbox and request-specific permission mode remain
-enforced. Read-only turns retain their limited tool grants.
+enforced. A read-only Claude/GLM turn on an owned host (Linux with an execution
+user) is bounded by the operating system, not by a list of commands: its
+invocation unit mounts the working directory read-only, re-opens only the
+provider's own home and scratch beneath it, and makes the account's Git, GitHub
+CLI and SSH credentials inaccessible. It may run any command, so `git -C
+<checkout>` reads, unit state and logs it can read work, while touching a
+checkout, committing, planting a file or link, or publishing with the account's
+credentials fails. Elsewhere read-only turns keep their limited tool grants
+inside the provider sandbox.
 
 For writable Claude/GLM conversation turns and ordinary tasks,
 `autoMemoryDirectory` points to `<current-worktree>/memories/<provider>` and

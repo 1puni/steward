@@ -268,6 +268,42 @@ def test_claude_command_enforces_native_sandbox_and_scoped_tools(
         assert _request(tmp_path).prompt not in command
 
 
+def test_fenced_read_only_run_is_bounded_by_the_operating_system(tmp_path: Path, monkeypatch) -> None:
+    """Where the OS mounts the working directory read-only, no command list is needed."""
+    monkeypatch.setattr(UntrustedExecutionBroker, "fences_read_only", property(lambda self: True))
+    controller = ProcessController(UntrustedExecutionBroker(
+        UntrustedExecutionConfig(user="steward", group="steward",
+                                 home="/var/lib/steward-agent")))
+    runtime = ClaudeRuntime(controller=controller, native_home=tmp_path)
+    read_only = runtime._command(_request(tmp_path), None)
+
+    assert read_only[read_only.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--allowed-tools" not in read_only
+    assert json.loads(read_only[read_only.index("--settings") + 1])["sandbox"] == {"enabled": False}
+    assert runtime._fenced(_request(tmp_path))
+    assert not runtime._fenced(_request(tmp_path, "workspace-write"))
+
+
+def test_unfenced_host_refuses_a_read_only_mount_rather_than_running_unbounded(tmp_path: Path) -> None:
+    from steward_harness.runtime.execution import ExecutionBoundaryUnavailable
+
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig())
+    assert not broker.fences_read_only
+    with pytest.raises(ExecutionBoundaryUnavailable):
+        broker.popen([sys.executable, "-c", "pass"], cwd=tmp_path, env={}, read_only=(tmp_path,))
+
+
+def test_invocation_unit_mounts_the_fence() -> None:
+    from steward_harness.runtime.ownership import _mount_properties
+
+    assert _mount_properties([Path("/srv/org")], [Path("/srv/org/.native")], [Path("/home/a/.ssh")]) == [
+        "-p", "ReadOnlyPaths=/srv/org", "-p", "ReadWritePaths=-/srv/org/.native",
+        "-p", "InaccessiblePaths=-/home/a/.ssh"]
+    for bad in (Path("relative"), Path("/with space")):
+        with pytest.raises(ValueError):
+            _mount_properties([bad], [], [])
+
+
 def test_dropped_identity_grants_unrestricted_workspace(tmp_path: Path) -> None:
     """A dropped OS identity is what makes unrestricted workspace execution safe.
 
