@@ -473,7 +473,14 @@ GitHub CLI and SSH credentials (and any `execution.read_only_hidden`)
 inaccessible. It may run any command, so `git -C
 <checkout>` reads, unit state and logs it can read work, while touching a
 checkout, the world or anything else the account owns, committing, planting a
-file or link, or publishing with the account's credentials fails. Elsewhere read-only turns keep their limited tool grants
+file or link, or publishing with the account's credentials fails, provided
+every credential the account can read is a conventional store or declared in
+`execution.read_only_hidden`; the network itself is open. The provider's
+credential store is re-opened so a token refresh can be saved, so a fenced run
+needs that store apart from its native home: a GLM-style routed store inside
+the launch home is, and a Claude OAuth home holding its own `.credentials.json`
+is not until `provider.native_credential_homes` separates it. Until then such a
+run keeps the provider sandbox and its limited tool grants. Elsewhere read-only turns keep their limited tool grants
 inside the provider sandbox.
 
 For writable Claude/GLM conversation turns and ordinary tasks,

@@ -718,13 +718,27 @@ class ClaudeRuntime:
         )
         return ClaudeInputStream(request, lifecycle, attest=self.family == "claude")
 
-    def _fenced(self, request: RuntimeRequest) -> bool:
-        """Whether this read-only run gets an operating-system read-only mount."""
-        return request.sandbox_mode != "workspace-write" and self._controller.broker.fences_read_only
+    def _fenced(self, request: RuntimeRequest, environment: Mapping[str, str] | None = None) -> bool:
+        """Whether this read-only run gets an operating-system read-only mount.
+
+        The fence re-opens the provider's credential store, because a token
+        refresh that cannot be saved can invalidate the stored one. A store
+        that contains the native home would re-open every launch home, its
+        settings and hooks with it, so such a run keeps the provider sandbox
+        and its tool grants; separate the store with `native_credential_homes`.
+        """
+        if request.sandbox_mode == "workspace-write" or not self._controller.broker.fences_read_only:
+            return False
+        if environment is None:
+            return True
+        store = Path(environment.get("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/")).resolve()
+        home = Path(environment.get("CLAUDE_CONFIG_DIR", "/")).resolve()
+        return store != home and store not in home.parents
 
     def _execute(self, request, session_id, environment, *, resume=None):
+        fenced = self._fenced(request, environment)
         command = self._command(request, resume or session_id,
-                                native_tmp=environment.get("CLAUDE_CODE_TMPDIR"))
+                                native_tmp=environment.get("CLAUDE_CODE_TMPDIR"), fenced=fenced)
         if _native_memory(request):
             environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         # Any configured router token must never survive into recorded events.
@@ -737,10 +751,12 @@ class ClaudeRuntime:
                 storage_paths=(Path(environment["CLAUDE_CONFIG_DIR"]), request.cwd),
                 # Nothing the account owns is writable to a read-only run
                 # except the provider's own home and scratch.
-                read_only=(Path("/"),) if self._fenced(request) else (),
-                writable=tuple(Path(environment[name]) for name in (
-                    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR",
-                    "TMPDIR") if environment.get(name)) if self._fenced(request) else (),
+                read_only=(Path("/"),) if fenced else (),
+                writable=(*(Path(environment[name]) for name in (
+                    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR")
+                    if environment.get(name)),
+                    # The child's TMPDIR is the execution tmpdir, not ours.
+                    Path(self._controller.broker.config.tmpdir)) if fenced else (),
                 env=environment,
                 timeout_seconds=request.timeout_seconds,
                 on_stdout_line=stream.consume,
@@ -834,7 +850,7 @@ class ClaudeRuntime:
         return environment
 
     def _command(self, request: RuntimeRequest, session_id: str | None,
-                 *, native_tmp: str | None = None) -> list[str]:
+                 *, native_tmp: str | None = None, fenced: bool = False) -> list[str]:
         settings = json.loads(_SANDBOX_SETTINGS)
         if native_tmp is not None:
             settings["env"] = {"CLAUDE_CODE_TMPDIR": native_tmp}
@@ -843,7 +859,7 @@ class ClaudeRuntime:
         # A read-only run whose working directory the operating system mounts
         # read-only is bounded the same way: any command, no command list.
         unrestricted = self._controller.broker.enabled and (
-            request.sandbox_mode == "workspace-write" or self._fenced(request))
+            request.sandbox_mode == "workspace-write" or fenced)
         if unrestricted:
             settings["sandbox"] = {"enabled": False}
         settings.update(
