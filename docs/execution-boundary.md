@@ -102,9 +102,12 @@ invocation on normal completion, cancellation, or controller death. Other
 invocations have separate units. The trusted launcher and interpreter must have
 root-owned, non-writable namespaces. The launcher uses the resolved interpreter
 with isolated mode and site initialization disabled; credentials travel in a private temporary
-file, never service arguments. The guardian's workload child replaces the
-controller's supplementary groups with the execution account's own, then drops
-GID and UID before executing model-controlled code. Controller-selected Git
+file, never service arguments. The controller resolves the configured
+execution account's supplementary groups by name for each launch and puts them
+in the payload; the guardian's workload child replaces the controller's groups
+with that list, then drops GID and UID before executing model-controlled code.
+The boundary self-check runs once at startup, so a group added later takes
+effect at the next launch but is not re-checked until the controller restarts. Controller-selected Git
 transport and metadata queries below still run with no supplementary groups.
 
 A read-only provider run gets its fence from the same unit: `ReadOnlyPaths=/`,

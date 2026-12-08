@@ -4,7 +4,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import pwd
 import select
 from pathlib import Path
 import sys
@@ -16,16 +15,6 @@ def process_identity(pid: int) -> str:
     if fields[0] == 'Z':
         raise ValueError('controller has exited')
     return fields[19]
-
-
-def account_groups(uid: int, gid: int) -> list[int]:
-    """The execution account's own supplementary groups: the operating system's grant.
-
-    `id <agent>` is then the whole answer to what model-run code may reach,
-    and the boundary self-check tests exactly this list. Group 0 is never
-    inherited, whatever the account database says.
-    """
-    return sorted(set(os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)) - {0})
 
 
 def launch(payload: Path) -> None:
@@ -48,7 +37,8 @@ def launch(payload: Path) -> None:
     child = os.fork()
     if child == 0:
         os.close(controller_fd)
-        os.setgroups(account_groups(invocation['uid'], invocation['gid']))
+        # The controller resolved the account's groups; never group 0.
+        os.setgroups([group for group in invocation.get('groups', ()) if group != 0])
         os.setgid(invocation['gid'])
         os.setuid(invocation['uid'])
         os.umask(0o077)
