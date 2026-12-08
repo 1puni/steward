@@ -293,6 +293,25 @@ def test_unfenced_host_refuses_a_read_only_mount_rather_than_running_unbounded(t
         broker.popen([sys.executable, "-c", "pass"], cwd=tmp_path, env={}, read_only=(tmp_path,))
 
 
+def test_read_only_run_hides_conventional_declared_and_linked_credentials(tmp_path: Path) -> None:
+    home, provisioned = tmp_path / "home", tmp_path / "github-auth" / "org"
+    provisioned.mkdir(parents=True)
+    (home / ".config").mkdir(parents=True)
+    (home / ".config" / "gh").symlink_to(provisioned)
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig(
+        read_only_hidden=(str(tmp_path / "github-auth"),)))
+
+    hidden = broker._read_only_hidden(home)
+
+    assert home / ".config" / "gh" in hidden and provisioned in hidden
+    assert tmp_path / "github-auth" in hidden and home / ".ssh" in hidden
+
+
+def test_read_only_hidden_must_be_absolute() -> None:
+    with pytest.raises(ValueError):
+        UntrustedExecutionConfig(read_only_hidden=("relative",))
+
+
 def test_invocation_unit_mounts_the_fence() -> None:
     from steward_harness.runtime.ownership import _mount_properties
 

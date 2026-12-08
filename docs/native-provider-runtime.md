@@ -469,7 +469,8 @@ enforced. A read-only Claude/GLM turn on an owned host (Linux with an execution
 user) is bounded by the operating system, not by a list of commands: its
 invocation unit mounts the whole filesystem read-only, re-opens only the
 provider's own home and scratch and a private /tmp, and makes the account's Git,
-GitHub CLI and SSH credentials inaccessible. It may run any command, so `git -C
+GitHub CLI and SSH credentials (and any `execution.read_only_hidden`)
+inaccessible. It may run any command, so `git -C
 <checkout>` reads, unit state and logs it can read work, while touching a
 checkout, the world or anything else the account owns, committing, planting a
 file or link, or publishing with the account's credentials fails. Elsewhere read-only turns keep their limited tool grants

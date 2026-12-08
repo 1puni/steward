@@ -99,6 +99,10 @@ class UntrustedExecutionConfig(BaseModel):
     home: str | None = None
     tmpdir: str = "/tmp"
     inherited_environment: tuple[str, ...] = _DEFAULT_UNTRUSTED_ENVIRONMENT
+    # Credentials the account can read that a read-only run must not: the
+    # instance's provisioned Git/GitHub authentication beyond the account
+    # home's conventional stores, which are always hidden.
+    read_only_hidden: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def validates_identity_boundary(self) -> "UntrustedExecutionConfig":
@@ -110,6 +114,8 @@ class UntrustedExecutionConfig(BaseModel):
             if value is None:
                 continue
             _require_bounded_absolute(f"execution {field_name}", value)
+        for value in self.read_only_hidden:
+            _require_bounded_absolute("execution read_only_hidden", value)
         if len(set(self.inherited_environment)) != len(self.inherited_environment):
             raise ValueError("execution inherited_environment must be unique")
         for name in self.inherited_environment:

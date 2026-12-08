@@ -32,7 +32,8 @@ GIT_AUTO_MAINTENANCE_OFF = {
 
 # Credential stores in the execution account's home that a read-only run
 # never needs: Git and GitHub CLI authentication and SSH keys.
-_ACCOUNT_CREDENTIALS = (".config/gh", ".git-credentials", ".config/git/credentials", ".ssh")
+_ACCOUNT_CREDENTIALS = (".config/gh", ".git-credentials", ".config/git/credentials", ".ssh",
+                        ".netrc", ".docker")
 
 _PROVIDER_ENVIRONMENT = frozenset(
     {
@@ -218,6 +219,17 @@ class UntrustedExecutionBroker:
         """
         return self.config.user is not None and sys.platform == "linux"
 
+    def _read_only_hidden(self, home: Path) -> tuple[Path, ...]:
+        """Credential stores hidden from a read-only run, linked ones at their targets too."""
+        paths = [home / name for name in _ACCOUNT_CREDENTIALS]
+        paths += [Path(path) for path in self.config.read_only_hidden]
+        hidden: set[Path] = set()
+        for path in paths:
+            hidden.add(path)
+            if path.is_symlink():
+                hidden.add(path.resolve())
+        return tuple(sorted(hidden))
+
     def _launch(self, command: Sequence[str], *, cwd: str | Path,
                 env: Mapping[str, str], read_only: Sequence[Path] = (),
                 writable: Sequence[Path] = (), **kwargs: Any) -> subprocess.Popen:
@@ -227,7 +239,8 @@ class UntrustedExecutionBroker:
             # A read-only run reads; it does not act on the account's behalf.
             # The account's Git and GitHub credentials are what would let it
             # publish, so they are not there to read.
-            hidden = tuple(Path(home) / name for name in _ACCOUNT_CREDENTIALS) if read_only else ()
+            # The account's user manager would run work outside the fence.
+            hidden = (*self._read_only_hidden(Path(home)), Path(f"/run/user/{uid}")) if read_only else ()
             try:
                 return popen(command, cwd, env, uid=uid, gid=gid, read_only=read_only,
                              writable=writable, inaccessible=hidden, **kwargs)

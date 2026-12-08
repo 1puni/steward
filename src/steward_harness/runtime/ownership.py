@@ -164,10 +164,12 @@ def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str
     scratch = Path(tempfile.mkdtemp(prefix='steward-exec-', dir='/run'))
     unit = 'steward-exec-' + uuid.uuid4().hex + '.service'
     try:
-        # A fenced unit keeps its own payload directory writable (the launcher
-        # removes it) and gets a private /tmp rather than a read-only one.
-        fence = _mount_properties(read_only, (*writable, scratch) if read_only else writable,
-                                  inaccessible) + (['-p', 'PrivateTmp=yes'] if read_only else [])
+        # A fenced unit gets a private /tmp rather than a read-only one. Its
+        # payload directory stays read-only too: re-opening it would make it a
+        # mount point the root cleanup could not remove.
+        fence = _mount_properties(read_only, writable, inaccessible) + (
+            # No setuid helper (crontab, at) can carry work out of the fence.
+            ['-p', 'PrivateTmp=yes', '-p', 'NoNewPrivileges=yes'] if read_only else [])
         payload = scratch / 'invocation.json'
         payload.write_text(json.dumps(dict(argv=list(command), cwd=str(cwd),
                                           env=dict(environment), uid=uid, gid=gid,
@@ -176,7 +178,8 @@ def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str
                 '--unit=' + unit,
                 '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=5s',
                 '-p', 'Slice=system.slice',
-                '-p', 'ExecStopPost=' + shlex.join(['/bin/rm', '-rf', str(scratch)]),
+                # `+`: root's cleanup runs outside the unit's own mount fence.
+                '-p', 'ExecStopPost=+' + shlex.join(['/bin/rm', '-rf', str(scratch)]),
                 *fence,
                 str(Path(sys.executable).resolve()), '-I', '-S', str(_LAUNCHER), str(payload)]
         return OwnedProcess(argv, unit=unit, payload=payload, cwd='/',
