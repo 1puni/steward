@@ -1,6 +1,7 @@
 """Trusted, stdlib-only entry point executed by systemd before dropping UID."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import select
@@ -18,8 +19,15 @@ def process_identity(pid: int) -> str:
 
 def launch(payload: Path) -> None:
     invocation = json.loads(payload.read_text())
-    payload.unlink()
-    payload.parent.rmdir()
+    try:
+        payload.unlink()
+        payload.parent.rmdir()
+    except OSError as error:
+        # Inside a read-only unit /run is read-only. The payload stays in its
+        # root-only directory, unreadable to the dropped identity, until the
+        # unit's root cleanup removes it.
+        if error.errno != errno.EROFS:
+            raise
     if process_identity(invocation['controller_pid']) != invocation['controller_start']:
         raise ValueError('invocation belongs to an expired controller generation')
     controller_fd = os.pidfd_open(invocation['controller_pid'])

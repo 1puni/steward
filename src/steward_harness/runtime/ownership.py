@@ -139,12 +139,37 @@ class OwnedProcess(subprocess.Popen):
         return result
 
 
+def _mount_properties(read_only: Sequence[Path], writable: Sequence[Path],
+                      inaccessible: Sequence[Path]) -> list[str]:
+    """The invocation unit's own mount namespace: the operating system's fence.
+
+    Read-only paths cover everything beneath them, including entries created
+    later and links planted inside; writable paths re-open the provider's own
+    home and scratch beneath them. An absent inaccessible path is ignored.
+    """
+    properties = []
+    for name, paths, prefix in (("ReadOnlyPaths", read_only, ""), ("ReadWritePaths", writable, "-"),
+                                ("InaccessiblePaths", inaccessible, "-")):
+        for path in paths:
+            if not path.is_absolute() or any(char.isspace() for char in str(path)):
+                raise ValueError(f"{name} needs absolute paths without whitespace: {path}")
+            properties += ["-p", f"{name}={prefix}{path}"]
+    return properties
+
+
 def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str],
-          *, uid: int, gid: int, **kwargs: Any) -> OwnedProcess:
+          *, uid: int, gid: int, read_only: Sequence[Path] = (), writable: Sequence[Path] = (),
+          inaccessible: Sequence[Path] = (), **kwargs: Any) -> OwnedProcess:
     prerequisites()
     scratch = Path(tempfile.mkdtemp(prefix='steward-exec-', dir='/run'))
     unit = 'steward-exec-' + uuid.uuid4().hex + '.service'
     try:
+        # A fenced unit gets a private /tmp rather than a read-only one. Its
+        # payload directory stays read-only too: re-opening it would make it a
+        # mount point the root cleanup could not remove.
+        fence = _mount_properties(read_only, writable, inaccessible) + (
+            # No setuid helper (crontab, at) can carry work out of the fence.
+            ['-p', 'PrivateTmp=yes', '-p', 'NoNewPrivileges=yes'] if read_only else [])
         payload = scratch / 'invocation.json'
         payload.write_text(json.dumps(dict(argv=list(command), cwd=str(cwd),
                                           env=dict(environment), uid=uid, gid=gid,
@@ -153,7 +178,9 @@ def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str
                 '--unit=' + unit,
                 '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=5s',
                 '-p', 'Slice=system.slice',
-                '-p', 'ExecStopPost=' + shlex.join(['/bin/rm', '-rf', str(scratch)]),
+                # `+`: root's cleanup runs outside the unit's own mount fence.
+                '-p', 'ExecStopPost=+' + shlex.join(['/bin/rm', '-rf', str(scratch)]),
+                *fence,
                 str(Path(sys.executable).resolve()), '-I', '-S', str(_LAUNCHER), str(payload)]
         return OwnedProcess(argv, unit=unit, payload=payload, cwd='/',
                             env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'}, **kwargs)

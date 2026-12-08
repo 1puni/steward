@@ -30,6 +30,11 @@ GIT_AUTO_MAINTENANCE_OFF = {
     "GIT_CONFIG_VALUE_1": "false",
 }
 
+# Credential stores in the execution account's home that a read-only run
+# never needs: Git and GitHub CLI authentication and SSH keys.
+_ACCOUNT_CREDENTIALS = (".config/gh", ".git-credentials", ".config/git/credentials", ".ssh",
+                        ".netrc", ".docker")
+
 _PROVIDER_ENVIRONMENT = frozenset(
     {
         "ANTHROPIC_API_KEY",
@@ -205,15 +210,44 @@ class UntrustedExecutionBroker:
     def enabled(self) -> bool:
         return self.config.user is not None
 
+    @property
+    def fences_read_only(self) -> bool:
+        """Whether a read-only run gets an operating-system read-only mount.
+
+        Only owned invocations have their own unit, and so their own mount
+        namespace. Elsewhere read-only means what the provider enforces.
+        """
+        return self.config.user is not None and sys.platform == "linux"
+
+    def _read_only_hidden(self, home: Path) -> tuple[Path, ...]:
+        """Credential stores hidden from a read-only run, linked ones at their targets too."""
+        paths = [home / name for name in _ACCOUNT_CREDENTIALS]
+        paths += [Path(path) for path in self.config.read_only_hidden]
+        hidden: set[Path] = set()
+        for path in paths:
+            hidden.add(path)
+            if path.is_symlink():
+                hidden.add(path.resolve())
+        return tuple(sorted(hidden))
+
     def _launch(self, command: Sequence[str], *, cwd: str | Path,
-                env: Mapping[str, str], **kwargs: Any) -> subprocess.Popen:
-        if self.config.user is not None and sys.platform == "linux":
+                env: Mapping[str, str], read_only: Sequence[Path] = (),
+                writable: Sequence[Path] = (), **kwargs: Any) -> subprocess.Popen:
+        if self.fences_read_only:
             from steward_harness.runtime.ownership import popen
-            _user, uid, gid, _home = self._resolved_identity()
+            _user, uid, gid, home = self._resolved_identity()
+            # A read-only run reads; it does not act on the account's behalf.
+            # The account's Git and GitHub credentials are what would let it
+            # publish, so they are not there to read.
+            # The account's user manager would run work outside the fence.
+            hidden = (*self._read_only_hidden(Path(home)), Path(f"/run/user/{uid}")) if read_only else ()
             try:
-                return popen(command, cwd, env, uid=uid, gid=gid, **kwargs)
+                return popen(command, cwd, env, uid=uid, gid=gid, read_only=read_only,
+                             writable=writable, inaccessible=hidden, **kwargs)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise ExecutionBoundaryUnavailable(f"host-UID ownership unavailable: {exc}") from exc
+        if read_only:
+            raise ExecutionBoundaryUnavailable("no operating-system read-only fence on this host")
         return subprocess.Popen(list(command), cwd=cwd, env=env,
                                 **self._identity_kwargs(), **kwargs)
 
@@ -638,13 +672,22 @@ class UntrustedExecutionBroker:
         *,
         cwd: Path,
         env: Mapping[str, str],
+        read_only: Sequence[Path] = (),
+        writable: Sequence[Path] = (),
         **kwargs: Any,
     ) -> subprocess.Popen[bytes]:
+        """Start a provider; `read_only` paths are mounted read-only for it.
+
+        `writable` re-opens paths beneath them that the provider itself must
+        write: its native home and scratch.
+        """
         self._require_boundary()
         return self._launch(
             list(command),
             cwd=cwd,
             env=self._provider_environment(env),
+            read_only=read_only,
+            writable=writable,
             **kwargs,
         )
 

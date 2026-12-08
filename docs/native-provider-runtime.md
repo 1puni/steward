@@ -465,7 +465,23 @@ The Codex App Server uses the configured native home without blanket suppression
 of native goals, skills or agents. With a native home, Claude/GLM do not run in
 safe mode and do not suppress settings. Writable turns allow the native Agent
 tool alongside search, file, and shell tools. The native sandbox and request-specific permission mode remain
-enforced. Read-only turns retain their limited tool grants.
+enforced. A read-only Claude/GLM turn on an owned host (Linux with an execution
+user) is bounded by the operating system, not by a list of commands: its
+invocation unit mounts the whole filesystem read-only, re-opens only the
+provider's own home and scratch and a private /tmp, and makes the account's Git,
+GitHub CLI and SSH credentials (and any `execution.read_only_hidden`)
+inaccessible. It may run any command, so `git -C
+<checkout>` reads, unit state and logs it can read work, while touching a
+checkout, the world or anything else the account owns, committing, planting a
+file or link, or publishing with the account's credentials fails, provided
+every credential the account can read is a conventional store or declared in
+`execution.read_only_hidden`; the network itself is open. The provider's
+credential store is re-opened so a token refresh can be saved, so a fenced run
+needs that store apart from its native home: a GLM-style routed store inside
+the launch home is, and a Claude OAuth home holding its own `.credentials.json`
+is not until `provider.native_credential_homes` separates it. Until then such a
+run keeps the provider sandbox and its limited tool grants. Elsewhere read-only turns keep their limited tool grants
+inside the provider sandbox.
 
 For writable Claude/GLM conversation turns and ordinary tasks,
 `autoMemoryDirectory` points to `<current-worktree>/memories/<provider>` and

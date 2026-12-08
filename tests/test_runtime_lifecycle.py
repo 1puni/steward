@@ -268,6 +268,107 @@ def test_claude_command_enforces_native_sandbox_and_scoped_tools(
         assert _request(tmp_path).prompt not in command
 
 
+def test_fenced_read_only_run_is_bounded_by_the_operating_system(tmp_path: Path, monkeypatch) -> None:
+    """Where the OS mounts the working directory read-only, no command list is needed."""
+    monkeypatch.setattr(UntrustedExecutionBroker, "fences_read_only", property(lambda self: True))
+    controller = ProcessController(UntrustedExecutionBroker(
+        UntrustedExecutionConfig(user="steward", group="steward",
+                                 home="/var/lib/steward-agent")))
+    runtime = ClaudeRuntime(controller=controller, native_home=tmp_path)
+    read_only = runtime._command(_request(tmp_path), None, fenced=True)
+
+    assert read_only[read_only.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--allowed-tools" not in read_only
+    assert json.loads(read_only[read_only.index("--settings") + 1])["sandbox"] == {"enabled": False}
+    assert not runtime._fenced(_request(tmp_path, "workspace-write"))
+    launch = tmp_path / "home" / ".steward-owner-x"
+    separate = {"CLAUDE_CONFIG_DIR": str(launch), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(tmp_path / "creds")}
+    routed = {**separate, "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(launch / ".steward-routed-auth")}
+    containing = {**separate, "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(tmp_path / "home")}
+    assert runtime._fenced(_request(tmp_path), separate)
+    assert runtime._fenced(_request(tmp_path), routed)
+    # Re-opening a store that contains the native home would re-open every launch home.
+    assert not runtime._fenced(_request(tmp_path), containing)
+
+
+def test_fenced_run_reopens_only_provider_dirs_and_the_execution_tmpdir(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(UntrustedExecutionBroker, "fences_read_only", property(lambda self: True))
+    controller = ProcessController(UntrustedExecutionBroker(UntrustedExecutionConfig(
+        user="steward", group="steward", home="/var/lib/steward-agent", tmpdir="/var/tmp/agent")))
+    runtime = ClaudeRuntime(controller=controller, native_home=tmp_path)
+    seen = {}
+
+    def run(command, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeExecutionError("stop here")
+
+    monkeypatch.setattr(controller, "run", run)
+    launch = tmp_path / "launch"
+    environment = {"CLAUDE_CONFIG_DIR": str(launch), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(launch / "auth"),
+                   "CLAUDE_CODE_TMPDIR": str(launch / "tmp"), "TMPDIR": "/controller/tmp"}
+    with pytest.raises(RuntimeExecutionError):
+        runtime._execute(_request(tmp_path), None, environment)
+
+    assert seen["read_only"] == (Path("/"),)
+    assert set(seen["writable"]) == {launch, launch / "auth", launch / "tmp", Path("/var/tmp/agent")}
+
+
+def test_unfenced_host_refuses_a_read_only_mount_rather_than_running_unbounded(tmp_path: Path) -> None:
+    from steward_harness.runtime.execution import ExecutionBoundaryUnavailable
+
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig())
+    assert not broker.fences_read_only
+    with pytest.raises(ExecutionBoundaryUnavailable):
+        broker.popen([sys.executable, "-c", "pass"], cwd=tmp_path, env={}, read_only=(tmp_path,))
+
+
+def test_read_only_run_hides_conventional_declared_and_linked_credentials(tmp_path: Path) -> None:
+    home, provisioned = tmp_path / "home", tmp_path / "github-auth" / "org"
+    provisioned.mkdir(parents=True)
+    (home / ".config").mkdir(parents=True)
+    (home / ".config" / "gh").symlink_to(provisioned)
+    broker = UntrustedExecutionBroker(UntrustedExecutionConfig(
+        read_only_hidden=(str(tmp_path / "github-auth"),)))
+
+    hidden = broker._read_only_hidden(home)
+
+    assert home / ".config" / "gh" in hidden and provisioned in hidden
+    assert tmp_path / "github-auth" in hidden and home / ".ssh" in hidden
+
+
+def test_read_only_hidden_must_be_absolute() -> None:
+    with pytest.raises(ValueError):
+        UntrustedExecutionConfig(read_only_hidden=("relative",))
+
+
+def test_only_fenced_units_get_private_tmp_and_no_new_privileges(monkeypatch, tmp_path) -> None:
+    from steward_harness.runtime import ownership
+
+    captured = []
+    monkeypatch.setattr(ownership, "prerequisites", lambda: None)
+    monkeypatch.setattr(ownership, "process_identity", lambda pid: "start")
+    monkeypatch.setattr(ownership, "OwnedProcess", lambda argv, **kw: captured.append(argv))
+    monkeypatch.setattr(ownership.tempfile, "mkdtemp", lambda **kw: str(tmp_path / f"s{len(captured)}"))
+    for index in range(2):
+        (tmp_path / f"s{index}").mkdir()
+    ownership.popen(["true"], tmp_path, {}, uid=1, gid=1)
+    ownership.popen(["true"], tmp_path, {}, uid=1, gid=1, read_only=[Path("/")])
+    plain, fenced = captured
+    assert "NoNewPrivileges=yes" not in plain and "PrivateTmp=yes" not in plain
+    assert "NoNewPrivileges=yes" in fenced and "PrivateTmp=yes" in fenced and "ReadOnlyPaths=/" in fenced
+
+
+def test_invocation_unit_mounts_the_fence() -> None:
+    from steward_harness.runtime.ownership import _mount_properties
+
+    assert _mount_properties([Path("/srv/org")], [Path("/srv/org/.native")], [Path("/home/a/.ssh")]) == [
+        "-p", "ReadOnlyPaths=/srv/org", "-p", "ReadWritePaths=-/srv/org/.native",
+        "-p", "InaccessiblePaths=-/home/a/.ssh"]
+    for bad in (Path("relative"), Path("/with space")):
+        with pytest.raises(ValueError):
+            _mount_properties([bad], [], [])
+
+
 def test_dropped_identity_grants_unrestricted_workspace(tmp_path: Path) -> None:
     """A dropped OS identity is what makes unrestricted workspace execution safe.
 
