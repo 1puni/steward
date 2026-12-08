@@ -735,12 +735,12 @@ class ClaudeRuntime:
                 command,
                 cwd=request.cwd,
                 storage_paths=(Path(environment["CLAUDE_CONFIG_DIR"]), request.cwd),
-                # The provider still writes its own home and scratch, even
-                # where they sit beneath the read-only working directory.
-                read_only=(request.cwd,) if self._fenced(request) else (),
+                # Nothing the account owns is writable to a read-only run
+                # except the provider's own home and scratch.
+                read_only=(Path("/"),) if self._fenced(request) else (),
                 writable=tuple(Path(environment[name]) for name in (
-                    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR")
-                    if name in environment) if self._fenced(request) else (),
+                    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR",
+                    "TMPDIR") if environment.get(name)) if self._fenced(request) else (),
                 env=environment,
                 timeout_seconds=request.timeout_seconds,
                 on_stdout_line=stream.consume,

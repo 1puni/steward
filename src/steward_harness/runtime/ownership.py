@@ -161,10 +161,13 @@ def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str
           *, uid: int, gid: int, read_only: Sequence[Path] = (), writable: Sequence[Path] = (),
           inaccessible: Sequence[Path] = (), **kwargs: Any) -> OwnedProcess:
     prerequisites()
-    fence = _mount_properties(read_only, writable, inaccessible)
     scratch = Path(tempfile.mkdtemp(prefix='steward-exec-', dir='/run'))
     unit = 'steward-exec-' + uuid.uuid4().hex + '.service'
     try:
+        # A fenced unit keeps its own payload directory writable (the launcher
+        # removes it) and gets a private /tmp rather than a read-only one.
+        fence = _mount_properties(read_only, (*writable, scratch) if read_only else writable,
+                                  inaccessible) + (['-p', 'PrivateTmp=yes'] if read_only else [])
         payload = scratch / 'invocation.json'
         payload.write_text(json.dumps(dict(argv=list(command), cwd=str(cwd),
                                           env=dict(environment), uid=uid, gid=gid,
