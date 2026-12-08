@@ -351,9 +351,11 @@ def test_only_fenced_units_get_private_tmp_and_no_new_privileges(monkeypatch, tm
     monkeypatch.setattr(ownership.tempfile, "mkdtemp", lambda **kw: str(tmp_path / f"s{len(captured)}"))
     for index in range(2):
         (tmp_path / f"s{index}").mkdir()
-    ownership.popen(["true"], tmp_path, {}, uid=1, gid=1)
+    ownership.popen(["true"], tmp_path, {}, uid=1, gid=1, groups=[0, 4, 1])
     ownership.popen(["true"], tmp_path, {}, uid=1, gid=1, read_only=[Path("/")])
     plain, fenced = captured
+    # The launcher gets the controller's resolved list, never group 0.
+    assert json.loads((tmp_path / "s0" / "invocation.json").read_text())["groups"] == [1, 4]
     assert "NoNewPrivileges=yes" not in plain and "PrivateTmp=yes" not in plain
     assert "NoNewPrivileges=yes" in fenced and "PrivateTmp=yes" in fenced and "ReadOnlyPaths=/" in fenced
 

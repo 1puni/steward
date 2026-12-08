@@ -37,7 +37,8 @@ def launch(payload: Path) -> None:
     child = os.fork()
     if child == 0:
         os.close(controller_fd)
-        os.setgroups([])
+        # The controller resolved the account's groups; never group 0.
+        os.setgroups([group for group in invocation.get('groups', ()) if group != 0])
         os.setgid(invocation['gid'])
         os.setuid(invocation['uid'])
         os.umask(0o077)

@@ -159,7 +159,7 @@ def test_standalone_launcher_rejects_expired_controller_before_execution(tmp_pat
     assert not scratch.exists()
 
 
-def test_owned_launch_preserves_literal_provider_environment_and_drops_groups(broker):
+def test_owned_launch_preserves_literal_provider_environment_and_takes_account_groups(broker):
     import json
     execution, root = broker
     credential = 'literal $HOME %n "quote"\nnext line'
@@ -170,7 +170,9 @@ def test_owned_launch_preserves_literal_provider_environment_and_drops_groups(br
     )
     stdout, stderr = process.communicate(timeout=15)
     assert process.returncode == 0, stderr
-    assert json.loads(stdout) == [pwd.getpwnam('nobody').pw_uid, [], str(root), credential, None]
+    nobody = pwd.getpwnam('nobody')
+    groups = sorted(set(os.getgrouplist('nobody', nobody.pw_gid)) - {0})
+    assert json.loads(stdout) == [nobody.pw_uid, groups, str(root), credential, None]
 
 
 @pytest.mark.parametrize('text', [False, True])

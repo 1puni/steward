@@ -158,7 +158,7 @@ def _mount_properties(read_only: Sequence[Path], writable: Sequence[Path],
 
 
 def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str],
-          *, uid: int, gid: int, read_only: Sequence[Path] = (), writable: Sequence[Path] = (),
+          *, uid: int, gid: int, groups: Sequence[int] = (), read_only: Sequence[Path] = (), writable: Sequence[Path] = (),
           inaccessible: Sequence[Path] = (), **kwargs: Any) -> OwnedProcess:
     prerequisites()
     scratch = Path(tempfile.mkdtemp(prefix='steward-exec-', dir='/run'))
@@ -173,6 +173,7 @@ def popen(command: Sequence[str], cwd: str | Path, environment: Mapping[str, str
         payload = scratch / 'invocation.json'
         payload.write_text(json.dumps(dict(argv=list(command), cwd=str(cwd),
                                           env=dict(environment), uid=uid, gid=gid,
+                                          groups=sorted(set(groups) - {0}),
                                           controller_pid=os.getpid(), controller_start=process_identity(os.getpid()))))
         argv = ['systemd-run', '--quiet', '--pipe', '--wait', '--collect',
                 '--unit=' + unit,

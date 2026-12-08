@@ -242,7 +242,8 @@ class UntrustedExecutionBroker:
             # The account's user manager would run work outside the fence.
             hidden = (*self._read_only_hidden(Path(home)), Path(f"/run/user/{uid}")) if read_only else ()
             try:
-                return popen(command, cwd, env, uid=uid, gid=gid, read_only=read_only,
+                return popen(command, cwd, env, uid=uid, gid=gid, groups=self._account_groups(),
+                             read_only=read_only,
                              writable=writable, inaccessible=hidden, **kwargs)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise ExecutionBoundaryUnavailable(f"host-UID ownership unavailable: {exc}") from exc
@@ -744,8 +745,9 @@ class UntrustedExecutionBroker:
             _user, uid, gid, _home = self._resolved_identity()
             if os.geteuid() != 0 or uid == 0 or gid == 0:
                 raise ExecutionBoundaryUnavailable("direct Git requires a distinct non-root identity")
+            # This audited lane runs with no supplementary groups at all.
             return run_metadata(args, cwd=cwd, timeout=timeout, home=self.home,
-                                identity=self._identity_kwargs())
+                                identity={**self._identity_kwargs(), "extra_groups": ()})
         return self.run(hardened_git_argv(*args), cwd=cwd, timeout=timeout,
                         extra_env=extra_env, input_text=input_text)
 
@@ -811,4 +813,17 @@ class UntrustedExecutionBroker:
         if not self.enabled:
             return {}
         _user, uid, gid, _home = self._resolved_identity()
-        return {"user": uid, "group": gid, "extra_groups": (), "umask": 0o077}
+        # The same groups every launch receives, so the boundary self-check
+        # probes exactly the identity that runs.
+        return {"user": uid, "group": gid, "extra_groups": self._account_groups(), "umask": 0o077}
+
+    def _account_groups(self) -> list[int]:
+        """The configured execution account's own supplementary groups, never group 0.
+
+        Resolved by the configured name, once per launch, and handed to the
+        launcher, which makes no account lookup of its own. The boundary
+        self-check runs once at startup: a group added later takes effect at
+        the next launch without a new check until the controller restarts.
+        """
+        user, _uid, gid, _home = self._resolved_identity()
+        return sorted(set(os.getgrouplist(user, gid)) - {0})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import subprocess
@@ -227,13 +228,35 @@ def test_agent_git_failure_reaches_the_operator_redacted_and_bounded(
     assert len(message) < 1200
 
 
-def test_identity_kwargs_drop_supplementary_groups(tmp_path: Path) -> None:
+def test_identity_kwargs_carry_the_accounts_own_groups(tmp_path: Path) -> None:
+    """The self-check and unowned launches use the groups the launcher gives model-run code."""
+    import pwd as _pwd
     broker = _current_user_broker(tmp_path)
     kwargs = broker._identity_kwargs()
+    account = _pwd.getpwuid(os.getuid())
 
     assert kwargs["user"] == os.getuid()
-    assert kwargs["extra_groups"] == ()
+    assert kwargs["extra_groups"] == sorted(set(os.getgrouplist(account.pw_name, kwargs["group"])) - {0})
+    assert 0 not in kwargs["extra_groups"]
     assert kwargs["umask"] == 0o077
+
+
+def test_direct_git_metadata_lane_keeps_no_supplementary_groups(tmp_path: Path, monkeypatch) -> None:
+    """The audited metadata lane refuses any group list, so it is given none."""
+    from steward_harness.runtime import execution, git_metadata
+
+    broker = _current_user_broker(tmp_path)
+    seen = {}
+    monkeypatch.setattr(execution.sys, "platform", "linux")
+    monkeypatch.setattr(execution.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(broker, "_require_boundary", lambda: None)
+    monkeypatch.setattr(broker, "_resolved_identity", lambda: ("agent", 1001, 1001, str(tmp_path)))
+    monkeypatch.setattr(broker, "_account_groups", lambda: [1001, 4])
+    monkeypatch.setattr(git_metadata, "run_metadata", lambda *a, **k: seen.update(k) or "ok")
+
+    broker.run_controller_git(("rev-parse", "--show-toplevel"), cwd=tmp_path, timeout=5)
+
+    assert seen["identity"]["extra_groups"] == ()
 
 
 def test_steward_broker_collects_one_controller_filesystem_contract(
@@ -527,7 +550,8 @@ def test_real_child_process_runs_as_non_root_identity(tmp_path: Path) -> None:
     lines = result.stdout.splitlines()
     assert result.returncode == 0
     assert lines[0] == str(account.pw_uid)
-    assert lines[1] == "[]"
+    # The account's own groups, never root's and never the controller's.
+    assert sorted(json.loads(lines[1])) == sorted(set(os.getgrouplist(account.pw_name, account.pw_gid)) - {0})
 
 
 def test_git_transport_services_run_as_the_agent_without_credentials(
