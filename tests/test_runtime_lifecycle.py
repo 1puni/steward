@@ -11,6 +11,13 @@ from pathlib import Path
 
 import pytest
 
+from claude_stream_fixtures import (
+    EVENTS as CAPTURED_EVENTS,
+    ROOT_COMMAND as CAPTURED_ROOT_COMMAND,
+    SESSION_ID as CAPTURED_SESSION,
+    STATUS as CAPTURED_STATUS,
+    WAKEUP_COMMAND,
+)
 from steward_harness.config.schema import UntrustedExecutionConfig
 from steward_harness.runtime.contracts import (
     RuntimeExecutionError,
@@ -21,7 +28,7 @@ from steward_harness.runtime.contracts import (
 )
 from steward_harness.runtime.execution import UntrustedExecutionBroker
 from steward_harness.runtime.process import ProcessController
-from steward_harness.runtime.providers.claude import ClaudeRuntime, _ClaudeLifecycle
+from steward_harness.runtime.providers.claude import ClaudeInputStream, ClaudeRuntime, _ClaudeLifecycle
 from steward_harness.runtime.providers.codex_app_server import CodexAppServerRuntime
 
 _ZAI = "https://api.z.ai/api/anthropic"
@@ -226,6 +233,101 @@ def test_late_native_task_notice_does_not_replace_terminal_result():
     lifecycle.consume_event(json.loads(_result()))
     lifecycle.consume_event(json.loads(_task_notification()))
     assert lifecycle.finish()[0] == "did the thing"
+
+
+class _Wire:
+    """The adapter's stdin end of the native command queue."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict] = []
+        self.closed = False
+
+    def write(self, text: str) -> None:
+        assert not self.closed
+        self.messages.append(json.loads(text))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _post_turn_wait(tmp_path: Path) -> tuple[ClaudeInputStream, _Wire, str, list[str]]:
+    """The adapter as the captured turn began: its offered prompt is the root command.
+
+    Claude Code 2.1.337 wrote the retained stdout (tests/claude_stream_fixtures.py)
+    for a turn that ended with a background command and a scheduled wakeup still
+    pending. The adapter chose the root command's UUID then, and chooses another
+    now, so that one identity is substituted; everything else is as captured.
+    """
+    started: list[str] = []
+    request = RuntimeRequest(
+        execution_id="post-turn-wait", resolved=resolve_model("glm", "fast"),
+        provider_session_id=None, prompt="work", cwd=tmp_path, timeout_seconds=300,
+        sandbox_mode="workspace-write", on_session_started=started.append,
+    )
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, "GLM"))
+    wire = _Wire()
+    stream.connect(wire)
+    root = wire.messages[-1]["uuid"]
+    return stream, wire, root, started
+
+
+def _captured(root: str, events=CAPTURED_EVENTS) -> list[str]:
+    return [line.replace(CAPTURED_ROOT_COMMAND, root) for line in events]
+
+
+def test_captured_post_turn_wait_completes_with_the_last_native_result(tmp_path: Path) -> None:
+    stream, wire, root, started = _post_turn_wait(tmp_path)
+    assert sum(1 for line in CAPTURED_EVENTS if '"keep_alive"' in line) >= 1
+    for line in _captured(root):
+        stream.consume(line)
+    stream.finish()
+    assert wire.closed
+    # The background command's notice and the wakeup each opened a native turn
+    # after the heartbeat; the last of them is the execution's word.
+    assert stream.lifecycle.finish() == (CAPTURED_STATUS, CAPTURED_SESSION, "claude-sonnet-4-6")
+    assert started == [CAPTURED_SESSION], "a heartbeat or a later init started another session"
+    assert stream.results == stream.completed == {root, WAKEUP_COMMAND}
+
+
+def test_captured_heartbeat_after_the_result_keeps_that_result(tmp_path: Path) -> None:
+    # The same turn, cut where the real one was: the result, its completion,
+    # and the first heartbeat, which ended the turn as an invalid identity.
+    events = CAPTURED_EVENTS[: [i for i, line in enumerate(CAPTURED_EVENTS) if '"keep_alive"' in line][0] + 1]
+    stream, wire, root, _ = _post_turn_wait(tmp_path)
+    for line in _captured(root, events):
+        stream.consume(line)
+    stream.finish()
+    assert wire.closed and stream.lifecycle.finish() == (
+        CAPTURED_STATUS, CAPTURED_SESSION, "claude-sonnet-4-6")
+
+
+def test_heartbeat_alone_completes_no_turn(tmp_path: Path) -> None:
+    stream, wire, root, _ = _post_turn_wait(tmp_path)
+    for line in _captured(root, CAPTURED_EVENTS[:3]):  # queued, started, init
+        stream.consume(line)
+    for _ in range(3):
+        stream.consume('{"type":"keep_alive"}')
+    assert not wire.closed and not stream.results and not stream.completed
+    assert stream.expected_results == {root}, "the root command's own expectation, nothing from the heartbeat"
+    with pytest.raises(RuntimeExecutionError, match="before correlated command completion"):
+        stream.finish()
+    with pytest.raises(RuntimeExecutionError, match="before a successful terminal result"):
+        stream.lifecycle.finish()
+
+
+@pytest.mark.parametrize("heartbeat", [
+    '{"type":"keep_alive"}',
+    '{"type":"keep_alive","sessionId":"%s"}' % _SESSION,
+])
+def test_lifecycle_itself_still_demands_identity_on_every_event(heartbeat):
+    # The stream drops the heartbeat before the lifecycle sees it. The lifecycle
+    # keeps no exemption of its own: a camelCase identity is none to it.
+    lifecycle = _lifecycle()
+    with pytest.raises(RuntimeExecutionError, match="did not start with system init"):
+        lifecycle.consume_event(json.loads(heartbeat))
+    lifecycle.consume_event(json.loads(_init()))
+    with pytest.raises(RuntimeExecutionError, match="invalid persistent session identity"):
+        lifecycle.consume_event(json.loads(heartbeat))
 
 
 def _request(

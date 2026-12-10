@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 
 def ownership_answer(tasks, task_id, question, repositories):
@@ -18,18 +19,25 @@ def ownership_answer(tasks, task_id, question, repositories):
     except ValueError as error:
         return f"Task query rejected: {error}"
     _, requester, _ = tasks.read(task_id)
+    exact_id = bool(re.fullmatch(r"task-[0-9a-f]{32}", query["text"]))
     matches = []
     for task in tasks.all():
         if task.repository != repository or task.task_id == task_id:
             continue
         status = task.status.value
-        if status in {"done", "cancelled"} or not all(
+        if exact_id:
+            if str(task.task_id) != query["text"]:
+                continue
+        elif status in {"done", "cancelled"} or not all(
             word in task.title.casefold() for word in query["text"].casefold().split()
         ):
             continue
         matches.append({
             "task_id": str(task.task_id), "title": task.title, "status": status,
             "accepted_revision": task.revision,
+            **({"created_at": task.created_at, "updated_at": task.updated_at,
+                "account_commit": task.work_sha, "disposition": task.disposition}
+               if exact_id else {}),
             "ownership": ("unowned" if task.owner is None else
                           "same conversation" if task.owner == requester.owner else
                           "another conversation"),
@@ -38,7 +46,8 @@ def ownership_answer(tasks, task_id, question, repositories):
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "repository": repository, "text": query["text"],
         "tasks": matches[:10], "truncated": len(matches) > 10,
-        "scope": "Accepted unfinished tasks matching all title words; excludes this task. "
+        "scope": ("Exact accepted task ID, including completed or cancelled work; metadata only. "
+                  if exact_id else "Accepted unfinished tasks matching all title words; ") + "Excludes this task. "
                  "No matches does not establish that no differently titled work owns the finding. "
                  "Ownership can change after this read; controller acceptance still checks actions.",
     }

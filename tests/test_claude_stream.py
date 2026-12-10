@@ -246,6 +246,95 @@ def test_background_notice_cannot_repeat_an_offered_result(tmp_path):
         result(stream, root, text="again")
 
 
+def heartbeat(stream, **fields):
+    stream.consume(json.dumps({"type": "keep_alive", **fields}))
+
+
+def test_heartbeat_is_not_notice_of_finished_work(tmp_path):
+    # Claude Code 2.1.337 pulses while it waits, after a turn, for background
+    # work or a wakeup. Only a task_notification may open a continuation.
+    stream, _, root, _ = start(tmp_path)
+    result(stream, root, text="first account")
+    command(stream, root, "completed")
+    heartbeat(stream)
+    assert not stream.notified
+    with pytest.raises(RuntimeExecutionError, match="no offered command identity"):
+        unattributed(stream, "stray")
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"session_id": SESSION}, {"sessionId": SESSION}, {"startup_mark": "after_init"},
+])
+def test_heartbeat_names_no_session_or_this_one(tmp_path, fields):
+    """As captured the frame is bare; the other spellings are tolerated, not expected."""
+    sessions, senders = [], []
+    request = RuntimeRequest(
+        execution_id="heartbeat", resolved=resolve_model("glm", "fast"), provider_session_id=None,
+        prompt="work", cwd=tmp_path, timeout_seconds=5,
+        on_session_started=sessions.append, on_input_ready=senders.append,
+    )
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, "glm"))
+    wire = Wire()
+    stream.connect(wire)
+    root = wire.messages[0]["uuid"]
+    # A heartbeat cannot seed an identity before the native command/init does.
+    if "session_id" in fields or "sessionId" in fields:
+        with pytest.raises(RuntimeExecutionError, match="session identity"):
+            heartbeat(stream, **fields)
+    else:
+        heartbeat(stream, **fields)
+    assert not sessions and not senders
+    assert stream.session_id is None
+    command(stream, root, "queued")
+    command(stream, root, "started")
+    emit(stream, type="system", subtype="init", model="glm")
+    assert sessions == [SESSION] and len(senders) == 1
+    heartbeat(stream, **fields)
+    emit(stream, type="assistant", message={"content": [{"type": "text", "text": "still here"}]})
+    heartbeat(stream, **fields)
+    result(stream, root)
+    command(stream, root, "completed")
+    assert wire.closed and sessions == [SESSION]
+    stream.finish()
+    assert stream.lifecycle.finish() == ("findings", SESSION, "glm")
+
+
+@pytest.mark.parametrize("fields", [
+    {"session_id": "22222222-2222-4222-8222-222222222222"},
+    {"sessionId": "22222222-2222-4222-8222-222222222222"},
+    {"session_id": "", "sessionId": SESSION},
+    {"sessionId": "not-a-session"},
+    {"session_id": 7},
+    {"session_id": None},
+    {"sessionId": None},
+    {"session_id": SESSION, "sessionId": "22222222-2222-4222-8222-222222222222"},
+    {"session_id": SESSION, "sessionId": None},
+])
+def test_heartbeat_naming_another_or_malformed_session_fails_closed(tmp_path, fields):
+    stream, wire, root, _ = start(tmp_path)
+    sent = len(wire.messages)
+    with pytest.raises(RuntimeExecutionError, match="session identity") as caught:
+        heartbeat(stream, **fields)
+    assert caught.value.session_id == SESSION
+    assert not wire.closed and len(wire.messages) == sent
+    assert stream.session_id == SESSION, "a refused heartbeat moved nothing"
+
+
+def test_heartbeat_in_text_only_inference_opens_nothing(tmp_path):
+    request = RuntimeRequest(
+        execution_id="text", resolved=resolve_model("claude", "fast"), provider_session_id=None,
+        prompt="answer", cwd=tmp_path, timeout_seconds=5, text_only=True,
+    )
+    stream = ClaudeInputStream(request, _ClaudeLifecycle(None, "Claude"))
+    wire = Wire()
+    stream.connect(wire)
+    for _ in range(2):
+        heartbeat(stream)
+    assert stream.session_id is None and not wire.closed
+    with pytest.raises(RuntimeExecutionError):
+        stream.finish()
+
+
 def test_background_notice_cannot_complete_an_unfinished_offered_command(tmp_path):
     stream, _, _, _ = start(tmp_path)
     notice(stream)
@@ -568,11 +657,22 @@ def bare(tmp_path, provider="glm"):
     return stream
 
 
-def test_a_cli_without_the_native_command_queue_is_named_as_too_old(tmp_path):
+def test_a_result_before_any_command_reports_the_result_itself(tmp_path):
+    """A success result with no command_lifecycle names the CLI's own words.
+
+    An old CLI is one cause; a turn the CLI ended on its own is another (the
+    2026-11-09 operator turn: five seconds, no model output). The operator
+    can only tell them apart if the error carries the result, not a verdict.
+    """
     stream = bare(tmp_path)
     emit(stream, type="system", subtype="init", model="glm")
-    with pytest.raises(RuntimeExecutionError, match="predates the native command queue"):
-        emit(stream, type="result", subtype="success", result="GLM_OK", usage={})
+    with pytest.raises(RuntimeExecutionError) as caught:
+        emit(stream, type="result", subtype="success", result="GLM_OK", num_turns=0,
+             duration_ms=4100, usage={})
+    text = str(caught.value)
+    assert "before any command started" in text
+    assert "subtype='success'" in text and "num_turns=0" in text and "GLM_OK" in text
+    assert "predates the native command queue" in text
 
 
 def test_a_failed_turn_reports_its_own_cause_before_any_identity(tmp_path):

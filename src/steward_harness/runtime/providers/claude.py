@@ -91,7 +91,22 @@ _ANTHROPIC_SELECTORS = (
 )
 
 
-def _declines_turn(message: str) -> bool:
+def _result_summary(event: Mapping[str, Any]) -> str:
+    """The result event's own account, compact enough for an error message."""
+    parts = []
+    for key in ("subtype", "is_error", "num_turns", "duration_ms", "duration_api_ms", "stop_reason"):
+        if key in event:
+            parts.append(f"{key}={event[key]!r}")
+    errors = event.get("errors")
+    if isinstance(errors, list) and errors:
+        parts.append("errors=" + "; ".join(str(e) for e in errors)[:300])
+    result = event.get("result")
+    if isinstance(result, str):
+        parts.append(f"result={result[:300]!r}")
+    return ", ".join(parts) or "an empty result event"
+
+
+def _declines_turn(provider: str, message: str) -> bool:
     """Whether Claude is declining this turn rather than failing at it.
 
     An expired sign-in or exhausted quota says nothing about the work: another
@@ -106,7 +121,14 @@ def _declines_turn(message: str) -> bool:
     and if nobody can take it the lifecycle still reports every provider's own
     words rather than one provider's raw message.
     """
-    text = message.casefold()
+    text = message.strip().casefold()
+    if (
+        provider.casefold() == "glm"
+        and text.startswith("api error: request rejected (429)")
+        and "[1308]" in text
+        and "usage limit reached" in text
+    ):
+        return True
     return any(
         marker in text
         for marker in (
@@ -302,7 +324,7 @@ class _ClaudeLifecycle:
         here or fails, and is never replayed from scratch by someone else.
         """
         text = f"{self.provider}: {message}"[:_MAX_RESPONSE_CHARS]
-        if _declines_turn(message) and not self._acted:
+        if _declines_turn(self.provider, message) and not self._acted:
             return RuntimeUnavailable(text)
         return RuntimeExecutionError(text, session_id=self.session_id)
 
@@ -446,6 +468,10 @@ class ClaudeInputStream:
         # identity. Native queue events can precede system/init, so hold their
         # identity separately until the ordinary lifecycle establishes it.
         event = self.lifecycle.decode(line)
+        if event.get("type") == "keep_alive":
+            # A liveness heartbeat carries no lifecycle; see _keep_alive.
+            self._keep_alive(event)
+            return
         if self.request.text_only:
             reject_claude_tools(event)
             if event.get("type") == "assistant" and self.attest:
@@ -475,9 +501,17 @@ class ClaudeInputStream:
                     if (failure := self.lifecycle.result_failure(event)) is not None:
                         raise failure
                     if not self.started:
+                        # Nothing ran: the CLI answered before any queued command
+                        # started. Report what it answered. A version that lacks
+                        # the native command queue is one cause; a turn the CLI
+                        # ended on its own (context handling, an early exit) is
+                        # another, and the operator can only tell them apart from
+                        # the result's own words.
                         raise RuntimeExecutionError(
-                            f"{self.lifecycle.provider} emitted a result without command_lifecycle "
-                            "events: this Claude Code predates the native command queue; upgrade it",
+                            f"{self.lifecycle.provider} emitted a result before any command started "
+                            f"(no command_lifecycle events): {_result_summary(event)}. Either this "
+                            "Claude Code predates the native command queue, or the turn ended without "
+                            "running; check the CLI version and the result above",
                             session_id=self.session_id,
                         )
                 if event.get("type") == "result":
@@ -524,6 +558,28 @@ class ClaudeInputStream:
                          or (self.expected_results and self.results == self.expected_results))):
                 self.closed = True
                 self.writer.close()
+
+    def _keep_alive(self, event: dict[str, Any]) -> None:
+        """Accept Claude Code's liveness heartbeat; it carries no lifecycle.
+
+        After a turn the CLI keeps running while background commands, a queued
+        notice or a scheduled wakeup are pending, and about every 30 seconds it
+        writes `{"type":"keep_alive"}` so its reader knows it is alive. The
+        frame has no payload and names no session: one such frame ended a
+        28-minute turn as an invalid session identity, moments after its
+        final result. The CLI's own stream schema says receivers must ignore
+        it, so it is dropped here, before the lifecycle sees it. It is no
+        notice of finished work either: only a `task_notification` may open a
+        continuation. A frame that does name a session must name this one.
+        """
+        with self.lock:
+            for field in ("session_id", "sessionId"):
+                if field in event:
+                    identity = event[field]
+                    if (not isinstance(identity, str) or validated_uuid(identity) is None
+                            or self.session_id is None or identity != self.session_id):
+                        raise RuntimeExecutionError(
+                            "native heartbeat changed session identity", session_id=self.session_id)
 
     def _meter(self, event: dict[str, Any]) -> None:
         """Count a partial message's output; it carries no lifecycle.

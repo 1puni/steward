@@ -221,6 +221,33 @@ result. A real Claude Code project scanner does emit `dev_intent` before `init`,
 which is why the parser tolerates it; regressions live in
 `tests/test_runtime_lifecycle.py` and `tests/test_claude_stream.py`.
 
+Claude Code also writes a liveness heartbeat, `{"type":"keep_alive"}`, while
+it waits after a turn for a background command, a queued notice or a scheduled
+wakeup to settle. The frame has no payload and names no session, and its
+schema tells receivers to ignore it. The stream drops it before the lifecycle
+sees it: it establishes no session, completes no command, replaces no result
+and is not the notice that opens a continuation. The lifecycle keeps no
+exemption of its own, and a heartbeat that does name a session (`session_id`
+or `sessionId`) must name the already established turn's session. Both fields
+are checked when present; null, malformed, conflicting or premature identities
+fail closed. That wait belongs to the execution: it
+ends when the pending work settles, and a notification or wakeup that opens a
+native turn supplies the latest word.
+
+The first frame arrives about 30 seconds after the adapter closes stdin in a
+young session and at once in one older than 30 seconds. That is how a
+28-minute GLM turn on Claude Code 2.1.337 ended as "emitted an invalid
+persistent session identity" just after its final result, with two background
+commands and a wakeup pending. The `cost-state` and `queue-operation` records
+at the end of that turn's transcript are the CLI's shutdown flush, written
+when the failed execution was torn down; they never appear on stdout.
+
+Verified against Claude Code 2.1.337 with the
+[keep-alive probe](../experiments/native_sessions/README.md), which drives the
+shipped adapter through such a turn end; the regressions replay the stdout it
+retained. 2.1.281 wrote no heartbeat: it exited at the turn's result without
+waiting for the pending work. Re-run the probe after a Claude Code upgrade.
+
 The result's `user_message_uuid` is optional. If absent, the serial native
 command lifecycle identifies its root; a conflicting explicit identity fails.
 Cancellation, discarded commands, missing results, malformed protocol fields,

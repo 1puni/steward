@@ -187,7 +187,11 @@ parallel registry or snapshot directory is created.
 The configured repository set bounds the read. Results include up to ten accepted
 unfinished tasks whose titles contain every requested word, their observed status,
 accepted revision, and same-conversation/another-conversation/unowned labels.
-They omit task bodies, completed results and private owner identities. Empty text reads the first ten
+For an exact full task ID in `text`, the same tool instead returns that task's
+metadata even when completed or cancelled, including original dates and its
+retained account commit. This establishes retention and identity without exposing
+peer content. A missing account in an agent checkout alone does not establish loss.
+Both forms omit task bodies, completed results and private owner identities. Empty text reads the first ten
 unfinished tasks in that repository. Truncation is explicit; no matching title does
 not prove no differently titled task owns the finding. The timestamp describes the
 read, not a lease. Subsequent task actions still cross ordinary ownership and
